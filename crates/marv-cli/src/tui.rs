@@ -1162,10 +1162,12 @@ pub struct Bridge {
     mention_paths: Arc<Mutex<MentionPaths>>,
 }
 
-/// [`Bridge::mention_paths`]: the last list, when it was made, and whether a listing runs.
+/// [`Bridge::mention_paths`]: the last list, the added folders it covers (#307), when it was made, and whether a
+/// listing runs.
 #[derive(Default)]
 struct MentionPaths {
     list: Option<Arc<Vec<String>>>,
+    added: Vec<PathBuf>,
     at: Option<std::time::Instant>,
     listing: bool,
 }
@@ -3274,19 +3276,28 @@ impl SessionPort for Port {
         if let Some(list) = &cache.list {
             b.emit(UiEvent::MentionPaths(list.clone()));
         }
-        let fresh = cache.at.is_some_and(|at| at.elapsed() < MENTION_PATHS_FRESH);
+        // A folder added or gone since (#307) lists again at once.
+        let added = b.session.added_dirs();
+        let fresh = cache.at.is_some_and(|at| at.elapsed() < MENTION_PATHS_FRESH) && cache.added == added;
         if fresh || cache.listing {
             return;
         }
         cache.listing = true;
-        let (bridge, root, cache) = (self.0.clone(), b.root.clone(), b.mention_paths.clone());
+        let (bridge, root, home, cache) = (self.0.clone(), b.root.clone(), b.home.clone(), b.mention_paths.clone());
         tokio::spawn(async move {
-            let list = tokio::task::spawn_blocking(move || marv_session::mentions::list_mention_paths(&root)).await;
+            let dirs = added.clone();
+            let list = tokio::task::spawn_blocking(move || {
+                let mut list = marv_session::mentions::list_mention_paths(&root);
+                list.extend(marv_session::mentions::list_added_paths(&dirs, &home));
+                list
+            })
+            .await;
             let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
             held.listing = false;
             if let Ok(list) = list {
                 let list = Arc::new(list);
                 held.list = Some(list.clone());
+                held.added = added;
                 held.at = Some(std::time::Instant::now());
                 bridge.emit(UiEvent::MentionPaths(list));
             }

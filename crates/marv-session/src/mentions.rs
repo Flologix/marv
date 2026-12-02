@@ -5,8 +5,9 @@
 //! - **Parsing** ([`parse_mentions`]): an `@` at a word's start (the text's start, after whitespace or an opening
 //!   bracket/quote), then a quoted path or a run of non-spaces with trailing punctuation dropped (`see @a.rs.`). An `@`
 //!   inside a word is not a mention, so `a@b.com` stays an address.
-//! - **The same rules as `read_file`** ([`resolve_mention`]): inside the project (or a folder added with `--add-dir`,
-//!   [`MentionRoots::extra`], #307), checked after realpath so a symlink can't lead out; a secret's name (`.env*`,
+//! - **The same rules as `read_file`** ([`resolve_mention`]): inside the project, or a folder added with `--add-dir` or
+//!   `/add-dir` ([`MentionRoots::extra`], #307: by an absolute or `~/` path, as read_file takes them; the deepest root
+//!   that holds the path decides, and its own `.git` and secrets are refused), checked after realpath so a symlink can't lead out; a secret's name (`.env*`,
 //!   `*.pem`, `id_*`, `marv_sandbox::protected::is_secret_name`, which `read_file` would ask for) and `.git` are
 //!   refused rather than read without asking. A path that doesn't exist isn't a mention at all (`@alice` stays words).
 //! - **What's attached** ([`attach`]): a text file numbered as `read_file` shows it (`read_file::render`), at most
@@ -20,7 +21,8 @@
 //! - The message as typed (with its `@path`s) is what the transcript keeps; the transcript and the client get one
 //!   line ([`Attachments::line`]): `attached: src/a.rs (120 lines), src/ (14 entries)`.
 //! - The picker's list ([`list_mention_paths`]): the project's files and folders, `.gitignore` respected, at most
-//!   [`MAX_LISTED`] entries, secrets left out.
+//!   [`MAX_LISTED`] entries, secrets left out; then each added folder's ([`list_added_paths`]), under its `~/…` or
+//!   absolute path so they're told apart from the project's and resolve as typed.
 //! - Not yet: MCP resources (`@server:resource`; marv-mcp doesn't read resources, so `@server:x` is just a path that
 //!   isn't there), images (#175), and "send now" messages (sent into a running turn as typed).
 
@@ -47,8 +49,8 @@ pub const MAX_MENTIONS: usize = 20;
 /// Shown to the model as images are not attached yet (#175).
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "heic", "avif"];
 
-/// Where a mention may lead: the project, and the folders added with `--add-dir` (#307: empty until it lands; its
-/// folders go in `extra`, read under the same checks).
+/// Where a mention may lead: the project, and the folders added with `--add-dir` or `/add-dir` (#307, `extra`: the
+/// session's canonical paths), read under the same checks.
 #[derive(Debug, Clone)]
 pub struct MentionRoots {
     pub project: PathBuf,
@@ -157,8 +159,16 @@ pub struct Resolved {
 
 /// Resolves `path` under `read_file`'s rules. `Ok(None)` when it doesn't exist (not a mention, just an `@word`).
 pub fn resolve_mention(roots: &MentionRoots, path: &str) -> Result<Option<Resolved>, Refusal> {
+    // As read_file (`files::added_root`): a relative path is the project's; an absolute or `~/` one may be in an added
+    // folder, and the deepest root holding it decides (in a home-folder project an added folder lies inside it).
+    let expanded = marv_sandbox::paths::expand_home(path, &roots.home);
+    let mut candidates: Vec<&PathBuf> = std::iter::once(&roots.project)
+        .chain(roots.extra.iter().filter(|_| expanded.is_absolute()))
+        .filter(|root| !expanded.is_absolute() || marv_sandbox::paths::normalize(&expanded).starts_with(root))
+        .collect();
+    candidates.sort_by_key(|root| std::cmp::Reverse(root.as_os_str().len()));
     let mut found = None;
-    for root in std::iter::once(&roots.project).chain(&roots.extra) {
+    for root in candidates {
         match marv_sandbox::resolve_in_project(root, path, &roots.home) {
             Ok(absolute) => {
                 found = Some((root, absolute));
@@ -190,8 +200,8 @@ pub fn resolve_mention(roots: &MentionRoots, path: &str) -> Result<Option<Resolv
     }
     let mut shown = marv_sandbox::paths::project_path(root, &absolute);
     if root != &roots.project {
-        // An added folder's file is shown by its absolute path, which read_file takes too.
-        shown = absolute.display().to_string();
+        // An added folder's file is shown by its `~/…` or absolute path, which read_file takes too.
+        shown = crate::paths::shorten_home(&absolute, &roots.home);
     }
     if meta.is_dir() && shown != "." {
         shown.push('/');
@@ -360,6 +370,23 @@ fn listing(resolved: &Resolved) -> (String, String) {
 /// refused anyway). Sorted; at most [`MAX_LISTED`], the first the walk finds (a huge folder, the home folder as a
 /// project, stops there instead of walking everything).
 pub fn list_mention_paths(root: &Path) -> Vec<String> {
+    walk_paths(root)
+}
+
+/// The picker's entries for the session's added folders (#307): each folder itself, then its files and folders under
+/// its `~/…` (or absolute) path, walked like the project's and capped per folder.
+pub fn list_added_paths(added: &[PathBuf], home: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for dir in added {
+        let prefix = crate::paths::shorten_home(dir, home);
+        out.push(format!("{prefix}/"));
+        out.extend(walk_paths(dir).into_iter().map(|rel| format!("{prefix}/{rel}")));
+    }
+    out
+}
+
+/// One root's files and folders, project-relative, sorted, at most [`MAX_LISTED`].
+fn walk_paths(root: &Path) -> Vec<String> {
     let walker = ignore::WalkBuilder::new(root)
         .hidden(false)
         .require_git(false)
@@ -501,6 +528,35 @@ mod tests {
         assert_eq!(resolve_mention(&roots(&dir.0), &path), Err(Refusal::Outside));
         let with = MentionRoots { extra: vec![extra.0.clone()], ..roots(&dir.0) };
         assert_eq!(resolve_mention(&with, &path).unwrap().unwrap().shown, path);
+        // A relative path stays the project's; the added folder's .git and secrets are refused like the project's.
+        assert_eq!(resolve_mention(&with, "notes.md"), Ok(None));
+        std::fs::create_dir_all(extra.0.join(".git")).unwrap();
+        std::fs::write(extra.0.join(".git/config"), "x").unwrap();
+        std::fs::write(extra.0.join(".env"), "x").unwrap();
+        for secret in [".git/config", ".env"] {
+            let path = extra.0.join(secret).display().to_string();
+            assert_eq!(resolve_mention(&with, &path), Err(Refusal::Secret), "{secret}");
+        }
+        // By `~/…` when the folder is under the home, as the picker lists it.
+        let home = MentionRoots { home: extra.0.parent().unwrap().to_path_buf(), ..with.clone() };
+        let name = extra.0.file_name().unwrap().to_string_lossy().into_owned();
+        let out = attach(&format!("@~/{name}/notes.md"), &home).unwrap();
+        assert_eq!(out.items[0].path, format!("~/{name}/notes.md"));
+        assert!(out.block.contains("    1→hello"));
+    }
+
+    #[test]
+    fn lists_an_added_folder_under_its_own_path() {
+        let extra = temp("mention-list-extra");
+        std::fs::create_dir_all(extra.0.join("docs")).unwrap();
+        std::fs::write(extra.0.join("docs/a.md"), "").unwrap();
+        std::fs::write(extra.0.join(".env"), "").unwrap();
+        let home = extra.0.parent().unwrap();
+        let name = extra.0.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(
+            list_added_paths(std::slice::from_ref(&extra.0), home),
+            [format!("~/{name}/"), format!("~/{name}/docs/"), format!("~/{name}/docs/a.md")]
+        );
     }
 
     #[test]
