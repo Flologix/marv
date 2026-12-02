@@ -225,6 +225,46 @@ process {"action":"list"}
   subagent of woken     -         -         -         -
   subagent of radio     -         -         -         -
 
+wait {"conditions":[{"port":3000,"type":"port"}]}
+  person                runs      runs      runs      runs
+  headless              runs      runs      runs      runs
+  woken                 runs      runs      runs      runs
+  radio                 runs      runs      runs      runs
+  subagent              -         -         -         -
+  subagent of headless  -         -         -         -
+  subagent of woken     -         -         -         -
+  subagent of radio     -         -         -         -
+
+wait {"conditions":[{"cmd":"curl -sf localhost:3000/health","type":"command"}]}
+  person                ask       yolo      ask       yolo
+  headless              ask       yolo      ask       yolo
+  woken                 once      once      once      once
+  radio                 once      once      once      once
+  subagent              -         -         -         -
+  subagent of headless  -         -         -         -
+  subagent of woken     -         -         -         -
+  subagent of radio     -         -         -         -
+
+wait {"conditions":[{"type":"http","url":"https://example.com/"}]}
+  person                ask       ask       must      must
+  headless              ask       ask       must      must
+  woken                 once      once      must once must once
+  radio                 once      once      must once must once
+  subagent              -         -         -         -
+  subagent of headless  -         -         -         -
+  subagent of woken     -         -         -         -
+  subagent of radio     -         -         -         -
+
+wait {"conditions":[{"pr":12,"type":"github_check"}]}
+  person                runs      runs      runs      runs
+  headless              runs      runs      runs      runs
+  woken                 runs      runs      runs      runs
+  radio                 runs      runs      runs      runs
+  subagent              -         -         -         -
+  subagent of headless  -         -         -         -
+  subagent of woken     -         -         -         -
+  subagent of radio     -         -         -         -
+
 memory {"action":"add","scope":"project","text":"Tests run with cargo nextest."}
   person                ask       ask       must once must once
   headless              ask       ask       must once must once
@@ -266,6 +306,16 @@ ask_user {"questions":[{"header":"Database","options":[{"description":"the serve
   subagent of radio     -         -         -         -
 
 secret_request {"name":"FLY_TOKEN","purpose":"Deploy the app to Fly.io"}
+  person                runs      runs      runs      runs
+  headless              runs      runs      runs      runs
+  woken                 runs      runs      runs      runs
+  radio                 runs      runs      runs      runs
+  subagent              -         -         -         -
+  subagent of headless  -         -         -         -
+  subagent of woken     -         -         -         -
+  subagent of radio     -         -         -         -
+
+notify {"level":"done","title":"Tests pass"}
   person                runs      runs      runs      runs
   headless              runs      runs      runs      runs
   woken                 runs      runs      runs      runs
@@ -537,6 +587,46 @@ process {"action":"list"}
   subagent of woken     -         -         -         -
   subagent of radio     -         -         -         -
 
+wait {"conditions":[{"port":3000,"type":"port"}]}
+  person                runs      runs      runs      runs
+  headless              runs      runs      runs      runs
+  woken                 runs      runs      runs      runs
+  radio                 runs      runs      runs      runs
+  subagent              -         -         -         -
+  subagent of headless  -         -         -         -
+  subagent of woken     -         -         -         -
+  subagent of radio     -         -         -         -
+
+wait {"conditions":[{"cmd":"curl -sf localhost:3000/health","type":"command"}]}
+  person                ask       ask       ask       ask
+  headless              ask       ask       ask       ask
+  woken                 once      once      once      once
+  radio                 once      once      once      once
+  subagent              -         -         -         -
+  subagent of headless  -         -         -         -
+  subagent of woken     -         -         -         -
+  subagent of radio     -         -         -         -
+
+wait {"conditions":[{"type":"http","url":"https://example.com/"}]}
+  person                ask       ask       must      must
+  headless              ask       ask       must      must
+  woken                 once      once      must once must once
+  radio                 once      once      must once must once
+  subagent              -         -         -         -
+  subagent of headless  -         -         -         -
+  subagent of woken     -         -         -         -
+  subagent of radio     -         -         -         -
+
+wait {"conditions":[{"pr":12,"type":"github_check"}]}
+  person                runs      runs      runs      runs
+  headless              runs      runs      runs      runs
+  woken                 runs      runs      runs      runs
+  radio                 runs      runs      runs      runs
+  subagent              -         -         -         -
+  subagent of headless  -         -         -         -
+  subagent of woken     -         -         -         -
+  subagent of radio     -         -         -         -
+
 memory {"action":"add","scope":"project","text":"Tests run with cargo nextest."}
   person                ask       ask       must once must once
   headless              ask       ask       must once must once
@@ -578,6 +668,16 @@ ask_user {"questions":[{"header":"Database","options":[{"description":"the serve
   subagent of radio     -         -         -         -
 
 secret_request {"name":"FLY_TOKEN","purpose":"Deploy the app to Fly.io"}
+  person                runs      runs      runs      runs
+  headless              runs      runs      runs      runs
+  woken                 runs      runs      runs      runs
+  radio                 runs      runs      runs      runs
+  subagent              -         -         -         -
+  subagent of headless  -         -         -         -
+  subagent of woken     -         -         -         -
+  subagent of radio     -         -         -         -
+
+notify {"level":"done","title":"Tests pass"}
   person                runs      runs      runs      runs
   headless              runs      runs      runs      runs
   woken                 runs      runs      runs      runs

@@ -51,7 +51,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio_util::sync::CancellationToken;
 
 pub use marv_tools::process::MAX_LOG_LINES;
-pub use marv_tools::relay::MIN_PORT;
+pub use marv_tools::relay::{MIN_PORT, NetRow, listening_ports, parse_net_tcp};
 
 pub const MAX_PROCESSES: usize = 4;
 pub const MAX_PORTS: usize = 4;
@@ -96,40 +96,6 @@ impl ProcessManagerOptions {
             one_shot: false,
         }
     }
-}
-
-/// One row of `/proc/<pid>/net/tcp{,6}`: the local port, whether it's listening, and the socket's inode.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NetRow {
-    pub port: u16,
-    pub listening: bool,
-    pub inode: String,
-}
-
-pub fn parse_net_tcp(text: &str) -> Vec<NetRow> {
-    let mut rows = Vec::new();
-    for line in text.split('\n').skip(1) {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        // sl local_address rem_address st tx:rx tr:when retrnsmt uid timeout inode
-        if fields.len() < 10 {
-            continue;
-        }
-        let Some(port) = fields[1].split(':').nth(1).and_then(|p| u16::from_str_radix(p, 16).ok()) else { continue };
-        rows.push(NetRow { port, listening: fields[3] == "0A", inode: fields[9].to_string() });
-    }
-    rows
-}
-
-/// The listening ports in a net/tcp text (only sockets in `inodes` when given), forwardable ones, sorted, each once.
-pub fn listening_ports(text: &str, inodes: Option<&HashSet<String>>) -> Vec<u16> {
-    let mut ports: Vec<u16> = parse_net_tcp(text)
-        .into_iter()
-        .filter(|r| r.listening && r.port >= MIN_PORT && inodes.is_none_or(|set| set.contains(&r.inode)))
-        .map(|r| r.port)
-        .collect();
-    ports.sort_unstable();
-    ports.dedup();
-    ports
 }
 
 /// A name from the command: its words joined (`bun run dev` → `bun-run-dev`), short.

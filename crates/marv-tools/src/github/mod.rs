@@ -343,6 +343,26 @@ impl Github {
         }
         Ok(c)
     }
+
+    /// A read through this door on another tool's behalf (`wait`'s `github_check`, #323): classified like a call of
+    /// this tool with the project's host, refused unless it's a plain read (never a write or a sensitive path, which
+    /// would need the github tool's own ask), run the same way, and redacted the same way. What comes back is
+    /// GitHub's, so the caller tags its result `Provenance::Github`.
+    pub(crate) async fn read_for(
+        &self,
+        args: &[String],
+        ctx: &ToolContext,
+        timeout: Duration,
+    ) -> Result<CommandResult, ToolError> {
+        let env = self.env();
+        let host = project_host(&ctx.root, &env).await;
+        if !classify(args, &ClassifyContext::host(host.as_deref())).is_read() {
+            return Err(ToolError::new(format!("{} isn't a plain GitHub read.", gh_line(args))));
+        }
+        let mut result = run_gh(args, &ctx.root, &env, &ctx.cancel, timeout, &sandbox_writable(ctx)).await?;
+        result.output = redact(&result.output).text;
+        Ok(result)
+    }
 }
 
 #[async_trait]

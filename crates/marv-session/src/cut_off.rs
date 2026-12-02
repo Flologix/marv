@@ -152,10 +152,16 @@ pub(crate) struct SavingApprover {
 #[async_trait]
 impl Approver for SavingApprover {
     async fn approve(&self, request: ApprovalRequest) -> Decision {
-        // #304: the user's notification hooks hear that a person is asked (not `marv -p`'s approver: no one waits).
+        // #304, #324: the user's notification hooks and sinks hear that a person is asked (not `marv -p`'s approver:
+        // no one waits). A remembered "always" never gets here (the session's approver answers it first).
         if !self.session.one_shot() {
             let message = format!("Marv needs your approval: {} {}", request.tool, request.label);
-            self.session.notify_hooks(&message, "permission_prompt");
+            let event = if request.tool == "continue" && request.scope.key == "continue" {
+                crate::notify::Event::StepLimit
+            } else {
+                crate::notify::Event::ApprovalWaiting { tool: request.tool.clone() }
+            };
+            self.session.waiting(&message, "permission_prompt", Some(event));
         }
         let asked = Asked(&self.session, self.session.asking(&request));
         let decision = self.inner.approve(request).await;
@@ -164,7 +170,8 @@ impl Approver for SavingApprover {
     }
 }
 
-/// The client's asker (#305), telling the user's notification hooks (#304) that a question waits for the person:
+/// The client's asker (#305), telling the user's notification hooks (#304) and sinks (#324) that a question waits for
+/// the person:
 /// `ask_user`'s questions, or `exit_plan`'s plan to approve.
 pub(crate) struct NotifyingAsker {
     pub(crate) session: MarvSession,
@@ -182,7 +189,7 @@ impl marv_tools::Asker for NotifyingAsker {
                 None => "Marv has a question for you".to_string(),
             }
         };
-        self.session.notify_hooks(&message, "question");
+        self.session.waiting(&message, "question", Some(crate::notify::Event::QuestionWaiting));
         self.inner.ask(request).await
     }
 }

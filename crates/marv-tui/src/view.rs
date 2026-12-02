@@ -830,6 +830,14 @@ pub enum UiEvent {
     Processes(ProcessesView),
     /// `/exit`, or the engine is going away.
     Exit,
+    /// #324: a notification for the terminal (the bell sink): BEL and an OSC 9 notification, or OSC 777 where
+    /// `osc777`. The text is Marv's notifier's, made safe already (one line, no control characters); the App makes it
+    /// printable again anyway before it reaches the terminal.
+    Bell {
+        title: String,
+        body: String,
+        osc777: bool,
+    },
 }
 
 /// The mesh radio as the TUI shows it (marv-rs #124). Names are checked mesh names; titles and projects are another
@@ -1058,6 +1066,13 @@ pub trait SessionPort: Send + Sync {
     /// ctrl+k palette, the radio's roster, or a half-typed slash command. Called when it changes. While it's held,
     /// what's typed isn't a new prompt, so Herdr isn't told the agent is idle (a pane send types a prompt only).
     fn keyboard_held(&self, _held: bool) {}
+
+    /// #324: the terminal gained or lost focus (focus reporting): notifications set to `unfocused` go out only while
+    /// it hasn't.
+    fn focus(&self, _focused: bool) {}
+
+    /// #324: the person pressed a key (notifications set to `idle:<n>` wait for that long without one).
+    fn touched(&self) {}
 }
 
 #[cfg(test)]

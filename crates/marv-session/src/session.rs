@@ -590,6 +590,11 @@ pub struct SessionInit {
     /// (the prompt cache), even after `/radio off`; one that starts with it off offers them after `clear()` once it's
     /// on. Needs `mesh`, whose radio it reads after the first conversation.
     pub radio: Option<bool>,
+    /// Notifications (#324): the client's notifier, made from the user's own config (`"notify"`). With a sink on, the
+    /// session sends Marv's own events to it (a turn's end, an approval or question waiting, an error, a limit) and
+    /// offers the main agent the `notify` tool; fixed for the session (the tool list). `marv -p` sends the events too
+    /// but never the approval and question ones (its approver and answers are policies, nobody waits). Default none.
+    pub notify: Option<Arc<crate::notify::Notifier>>,
 }
 
 impl SessionInit {
@@ -669,6 +674,7 @@ impl SessionInit {
             herdr: None,
             tainted_at_start: false,
             radio: None,
+            notify: None,
         }
     }
 }
@@ -1028,6 +1034,8 @@ struct Inner {
     /// Whether this session offers the process tool (Marv #51; decided at construction: it changes the tool list and
     /// the prompt).
     process_on: bool,
+    /// Whether this session offers the notify tool (#324; decided at construction: a sink in the user's config).
+    notify_on: bool,
     /// The background processes. They belong to the session, not the conversation: they outlive turns, `clear()` and
     /// `resume()`, and stop on `close()`.
     processes: Option<ProcessManager>,
@@ -1362,8 +1370,16 @@ impl MarvSession {
         // Only where the backend runs a sandbox and its process door: not on macOS yet (#152).
         let backend = marv_sandbox::backend();
         let process_on = init.processes && backend.processes() && backend.available();
-        // The process tool is built in only where the session offers it: elsewhere the name is free (Marv).
-        let custom: Vec<ToolRef> = init.tools.iter().filter(|t| process_on || t.name() != "process").cloned().collect();
+        // #324: the notify tool only where a sink is on (the user's own config).
+        let notify_on = init.notify.as_ref().is_some_and(|n| n.settings().has_sinks());
+        // The process and notify tools are built in only where the session offers them: elsewhere the name is free
+        // (Marv).
+        let custom: Vec<ToolRef> = init
+            .tools
+            .iter()
+            .filter(|t| (process_on || t.name() != "process") && (notify_on || t.name() != marv_tools::notify::NOTIFY))
+            .cloned()
+            .collect();
         check_tool_names(&custom, init.plan, init.github).map_err(SessionError::Invalid)?;
         // The door's run and spawn work only with host_commands: its description says which, fixed for the session.
         if let Some(setup) = &mut init.herdr {
@@ -1396,6 +1412,13 @@ impl MarvSession {
             specs = specs.into_iter().map(marv_tools::bash::unsandboxed_spec).collect();
         }
         specs.retain(|s| process_on || s.name != "process");
+        specs.retain(|s| notify_on || s.name != marv_tools::notify::NOTIFY);
+        if let Some(notifier) = &init.notify {
+            notifier.set_project(&init.root);
+            if let Some(warn) = init.on_warning.clone() {
+                notifier.set_warn(warn);
+            }
+        }
         // web_fetch only where a fetch can be approved (`marv -p` without the web scope leaves it out), and web_search
         // with it (#302: one web switch; a search's results lead to fetches); fixed here.
         specs.retain(|s| init.web || !WEB_TOOLS.contains(&s.name.as_str()));
@@ -1530,6 +1553,7 @@ impl MarvSession {
             check_cache,
             project_checks: Arc::new(Checker::new(Arc::new(crate::checks::kind::ProjectChecksKind), None)),
             process_on,
+            notify_on,
             processes: init.process_manager.clone().or_else(|| {
                 process_on.then(|| {
                     let mut options = ProcessManagerOptions::new(&init.root);
@@ -2001,6 +2025,12 @@ impl MarvSession {
         if !not_sent.is_empty() {
             emit(SessionEvent::NotSent { texts: not_sent });
         }
+        // #324: how the turn ended, for a person who may be away. Not when they stopped it themselves.
+        if let Some(event) = crate::notify::turn_end_event(reason)
+            && let Some(notifier) = &self.inner.init.notify
+        {
+            notifier.event(event);
+        }
         emit(SessionEvent::TurnEnd { turn, reason });
         ended.store(true, Ordering::SeqCst);
         // #304: the person's turn again.
@@ -2033,6 +2063,16 @@ impl MarvSession {
             Arc::new(move |text| emit(SessionEvent::Notice { text })) as crate::event_hooks::HookNotice
         });
         Some(hooks)
+    }
+
+    /// Marv waits for the person (#304, #324): the user's notification hooks hear `message` (`kind`: Claude Code's
+    /// `notification_type`), and the notifier's sinks get `event`, Marv's own fixed words (the hooks run on the user's
+    /// machine and may read the request's label; a webhook or ntfy may not). Neither waits.
+    pub(crate) fn waiting(&self, message: &str, kind: &str, event: Option<crate::notify::Event>) {
+        self.notify_hooks(message, kind);
+        if let (Some(event), Some(notifier)) = (event, &self.inner.init.notify) {
+            notifier.event(event);
+        }
     }
 
     /// Runs the notification hooks (#304) in the background: Marv is waiting for the person (`kind`: Claude Code's
@@ -2653,14 +2693,18 @@ impl MarvSession {
         debug_assert_eq!(ctx.mode.auto_approval(), !unattended);
         // #305: only a turn the person started can put a question to them.
         if matches!(ctx.mode, marv_tools::CallMode::Person | marv_tools::CallMode::Headless) {
-            // #304: the notification hooks hear that a question waits for the person (not in a one-shot session: its
-            // asker answers from a file, no one waits).
+            // #304, #324: the notification hooks and the notifier's sinks hear that a question waits for the person (not
+            // in a one-shot session: its asker answers from a file, no one waits).
             ctx.asker = init.ask.clone().map(|inner| {
-                if init.one_shot || init.event_hooks.events.is_empty() {
+                if init.one_shot || (init.event_hooks.events.is_empty() && init.notify.is_none()) {
                     return inner;
                 }
                 Arc::new(crate::cut_off::NotifyingAsker { session: self.clone(), inner }) as Arc<dyn marv_tools::Asker>
             });
+        }
+        // #324: the notify tool's way out, the main agent's alone (a subagent's context is built without it).
+        if self.inner.notify_on {
+            ctx.notify = init.notify.clone().map(|n| n as Arc<dyn marv_tools::NotifyHost>);
         }
         ctx.skills = self.inner.skills.clone();
         ctx.memory = init.memory.as_ref().map(|(paths, _)| paths.for_tools());
@@ -4504,6 +4548,10 @@ impl MarvSession {
         if let Some(processes) = &self.inner.processes {
             processes.close_all().await;
         }
+        // #324: a notification on its way (the last turn's end) gets a moment to arrive.
+        if let Some(notifier) = &self.inner.init.notify {
+            notifier.settle(std::time::Duration::from_millis(1500)).await;
+        }
     }
 
     /// The project's root files as this session loaded them, and where they stood, for `/trust`.
@@ -4789,6 +4837,7 @@ impl MarvSession {
             .filter(|t| {
                 (init.plan || t.name() != "plan")
                     && (self.inner.process_on || t.name() != "process")
+                    && (self.inner.notify_on || t.name() != marv_tools::notify::NOTIFY)
                     && (init.github || t.name() != "github")
                     && (init.web || !WEB_TOOLS.contains(&t.name()))
             })
@@ -9680,6 +9729,39 @@ mod turn_tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(4), "{:?}", started.elapsed());
     }
 
+    /// #324: with a sink on, the main agent is offered `notify` and its call goes out; the turn's end goes out too,
+    /// in Marv's own words. Without one, there's no notify tool.
+    #[tokio::test]
+    async fn notifications_go_out_at_a_turns_end_and_the_model_may_send_one() {
+        let dirs = Dirs::new();
+        let mut hook = crate::notify::tests::Listener::start().await;
+        let settings = crate::notify::NotifySettings { webhook: Some(hook.url.clone()), ..Default::default() };
+        let notifier = crate::notify::Notifier::new(settings, false);
+        let provider = Scripted::new(vec![
+            use_tools(vec![call("n1", "notify", serde_json::json!({"title": "Halfway", "body": "Tests pass."}))]),
+            say("done"),
+        ]);
+        let session = scripted(&dirs, &provider, |init| init.notify = Some(notifier.clone()));
+        let events = collect(go(&session, "go")).await;
+        assert_eq!(end_reason(&events), TurnEndReason::Done(StopReason::End));
+        assert!(tool_names(&provider.requests()[0].1).contains(&"notify".to_string()));
+        let mut titles = Vec::new();
+        for _ in 0..2 {
+            let got = hook.next().await.expect("a notification");
+            let body: serde_json::Value = serde_json::from_str(&got.body).unwrap();
+            titles.push((body["title"].as_str().unwrap().to_string(), body["from"].as_str().unwrap().to_string()));
+        }
+        titles.sort();
+        assert_eq!(titles, [("Halfway".to_string(), "model".to_string()), ("Marv is done".to_string(), "marv".to_string())]);
+        session.close().await;
+
+        let provider = Scripted::new(vec![say("hi")]);
+        let session = scripted(&dirs, &provider, |_| {});
+        collect(go(&session, "go")).await;
+        assert!(!tool_names(&provider.requests()[0].1).contains(&"notify".to_string()));
+        session.close().await;
+    }
+
     // ---- lifecycle hooks (#304) ----
 
     fn lifecycle(list: Vec<(HookEvent, Option<&str>, String)>) -> Arc<crate::hooks::Hooks> {
@@ -9855,5 +9937,35 @@ mod turn_tests {
             std::fs::read_to_string(&log).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         let question = kinds.iter().find(|e| e["notification_type"] == "question").expect("a question notification");
         assert_eq!(question["message"], "Marv has a question for you: Which database?");
+    }
+
+    /// #304 + #324: one waiting question reaches both the notification hooks (with the question's text) and the
+    /// notifier's sinks (in Marv's own words only: a webhook never gets the model's question).
+    #[tokio::test]
+    async fn a_waiting_question_reaches_the_hooks_and_the_sinks() {
+        let dirs = Dirs::new();
+        let question = serde_json::json!({"questions": [{"question": "Which database?", "header": "DB", "options": [
+            {"label": "Postgres", "description": "Postgres it"}, {"label": "SQLite", "description": "SQLite it"}]}]});
+        let provider = Scripted::new(vec![use_tools(vec![call("c1", "ask_user", question)]), say("Ok.")]);
+        let log = dirs.dir.join("events");
+        let append = format!("cat >> '{0}'; echo >> '{0}'", log.display());
+        let mut hook = crate::notify::tests::Listener::start().await;
+        let settings = crate::notify::NotifySettings { webhook: Some(hook.url.clone()), ..Default::default() };
+        let notifier = crate::notify::Notifier::new(settings, false);
+        let session = scripted(&dirs, &provider, |i| {
+            i.ask = Some(Arc::new(Picks(vec![vec!["Postgres".into()]])));
+            i.event_hooks = lifecycle(vec![(HookEvent::Notification, None, append)]);
+            i.notify = Some(notifier.clone());
+        });
+        collect(go(&session, "set it up")).await;
+        session.close().await;
+        let mut bodies = Vec::new();
+        for _ in 0..2 {
+            let got = hook.next().await.expect("a notification");
+            bodies.push(serde_json::from_str::<serde_json::Value>(&got.body).unwrap());
+        }
+        let asked = bodies.iter().find(|b| b["title"] == "Marv has a question").expect("the question reached the sinks");
+        assert!(!asked.to_string().contains("Which database"), "{asked}");
+        assert!(std::fs::read_to_string(&log).unwrap().contains("\"notification_type\":\"question\""));
     }
 }

@@ -70,6 +70,9 @@ pub fn declined_because(reason: &str) -> String {
 /// marv-rs's `recall` (after Marv #63), last so the specs before it keep their places, and always there (offering it
 /// only after a compaction would change the tool list mid-session: the prompt cache). marv-rs's `web_search` (#302)
 /// sits next to web_fetch, where the model reads the web tools together; the session offers both or neither.
+/// marv-rs's `wait` (#323) follows process, which starts what it mostly waits for; `notify` (#324) follows ask_user,
+/// the other tool that reaches the person, and is offered only where the user configured a sink (the session drops
+/// it otherwise, as it drops process).
 /// `github` is offered only where the session has it ([`tool_specs_for`]). `apply_patch` (#66) isn't registered until
 /// it's built.
 pub fn builtin_tools() -> &'static [ToolRef] {
@@ -87,11 +90,13 @@ pub fn builtin_tools() -> &'static [ToolRef] {
             Arc::new(crate::write_file::WriteFile),
             Arc::new(crate::bash::Bash),
             Arc::new(crate::process::ProcessTool),
+            Arc::new(crate::wait::Wait::default()),
             Arc::new(crate::memory::Memory),
             Arc::new(crate::plan::Plan),
             Arc::new(crate::ask_user::AskUser),
             // #328: beside ask_user, the other way the model reaches the person.
             Arc::new(crate::secret_request::SecretRequest),
+            Arc::new(crate::notify::Notify),
             Arc::new(crate::exit_plan::ExitPlan),
             Arc::new(crate::agent::Agent),
             Arc::new(crate::recall::Recall),
@@ -920,12 +925,16 @@ mod tests {
                 "write_file",
                 "bash",
                 "process",
+                // marv-rs (#323): after process.
+                "wait",
                 "memory",
                 "plan",
                 // marv-rs #305 and #303 (exit_plan: never in a session's specs, only plan mode adds it).
                 "ask_user",
                 // marv-rs #328: beside ask_user.
                 "secret_request",
+                // marv-rs (#324): after ask_user.
+                "notify",
                 "exit_plan",
                 "agent",
                 // marv-rs, after Marv #63: last, always offered.
@@ -933,10 +942,10 @@ mod tests {
             ]
         );
         assert!(!tool_specs_for(false, true, true).iter().any(|s| s.name == "skill"));
-        assert_eq!(tool_specs_for(true, true, true).len(), 17);
+        assert_eq!(tool_specs_for(true, true, true).len(), 19);
         assert!(!tool_specs_for(true, true, true).iter().any(|s| s.name == "exit_plan"));
         assert!(!tool_specs_for(true, false, true).iter().any(|s| s.name == "plan"));
-        assert_eq!(tool_specs_for(true, false, true).len(), 16);
+        assert_eq!(tool_specs_for(true, false, true).len(), 18);
         // github only where it's offered (#47), the same values every time (cache).
         assert!(!tool_specs_for(true, true, false).iter().any(|s| s.name == "github"));
         assert_eq!(tool_specs_for(true, true, true), tool_specs_for(true, true, true));
@@ -1120,6 +1129,7 @@ mod tests {
             ("process", json!({"action": "stop", "name": "dev"})),
             ("process", json!({"action": "list"})),
             ("process", json!({"action": "serve", "path": "dist"})),
+            ("wait", json!({"conditions": [{"type": "port", "port": 3000}]})),
             ("memory", json!({"action": "add", "scope": "project", "text": "t"})),
             ("memory", json!({"action": "remove", "scope": "personal", "text": "t"})),
             ("plan", json!({"items": []})),
@@ -1129,6 +1139,7 @@ mod tests {
                 {"label": "a", "description": "a"}, {"label": "b", "description": "b"}]}]}),
             ),
             ("secret_request", json!({"name": "FLY_TOKEN", "purpose": "p"})),
+            ("notify", json!({"title": "t"})),
             ("exit_plan", json!({"plan": "p"})),
             ("agent", json!({"description": "d", "prompt": "p"})),
             ("recall", json!({"query": "q"})),
