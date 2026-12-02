@@ -168,6 +168,14 @@
 //!   `read_file` again after a truncated page is run with the next page's offset (for the runner only: the history keeps
 //!   the call's own bytes) and its result starts with [`read_on_note`] ([`crate::repetition::ReadPages`]). read_file's
 //!   own text stays Marv's (`Use offset=N to read more.` ends every truncated page already).
+//! - **Answer checkpoint** (marv-rs, #289): asked to "check my config", a model ran 32 commands over three minutes and
+//!   never replied, each step adding evidence that didn't change the answer. With `answer_checkpoint` N (the session's
+//!   main agent in the TUI: [`DEFAULT_ANSWER_CHECKPOINT`]; `marv -p` and the SDK: off unless `answerCheckpoint` or
+//!   `--answer-checkpoint` sets it, since unattended runs are often all bash; 0 off), once N calls have run since the
+//!   model last wrote text to the user, in a turn that changed no files, [`answer_checkpoint_note`] goes into the
+//!   history once a turn, after the step's `after_step` note. It's appended like every note (the system prompt is
+//!   untouched), so the cache holds. A turn whose calls changed a file (`ToolRun::changed`) is doing a task, not
+//!   answering a question: it never gets the note.
 //! - A tool's first poll happens right after launch (Marv: `runTool` is called synchronously), so
 //!   what it does first (an approval, a cancel) is seen before the next call of the group is shown.
 //! - The text-loop check position is reset on `Retry` too (Marv forgot it, so after a retry the
@@ -311,6 +319,17 @@ pub fn refused_call_note(reason: &str) -> String {
     let reason = reason.trim().trim_end_matches('.');
     format!(
         "Marv: not run. This exact call was refused for: {reason}. Change the arguments (only send the fields this action uses), or tell the user it can't be done."
+    )
+}
+
+/// #289: tool calls since the model last wrote to the user, in a turn that changed no files, before
+/// [`answer_checkpoint_note`] goes in. The session's main agent only (`AgentOptions::answer_checkpoint`).
+pub const DEFAULT_ANSWER_CHECKPOINT: u32 = 12;
+
+/// #289: the once-a-turn note after `calls` tool calls with no text to the user and no file changed.
+pub fn answer_checkpoint_note(calls: u32) -> String {
+    format!(
+        "(Automatic note from Marv, the program running you) You've run {calls} tool calls without answering. If you can already answer the user, answer now and offer to go deeper; otherwise say in one line what's still missing."
     )
 }
 
@@ -609,6 +628,8 @@ pub enum NoteKind {
     SelfSummary,
     /// `after_step`'s note (the typecheck, the project's checks).
     AfterStep,
+    /// [`answer_checkpoint_note`] (#289).
+    AnswerCheckpoint,
 }
 
 impl NoteKind {
@@ -626,6 +647,7 @@ impl NoteKind {
             Self::AnnouncedStep => "announced_step",
             Self::SelfSummary => "self_summary",
             Self::AfterStep => "after_step",
+            Self::AnswerCheckpoint => "answer_checkpoint",
         }
     }
 }
@@ -810,6 +832,9 @@ pub struct AgentOptions {
     /// marv-rs: when the run must be done (`marv -p --time-limit`): the time-left footer, the wrap-up note, and the
     /// stop at the deadline (the module doc's "Run deadline"). None: no limit.
     pub deadline: Option<std::time::Instant>,
+    /// #289: after this many tool calls with no text to the user, in a turn that changed no files,
+    /// [`answer_checkpoint_note`] goes in once. 0 (the default here; the session sets its main agent's): never.
+    pub answer_checkpoint: u32,
     /// marv-rs #303: a new tool list mid-run ([`Retool`]). None: the list is fixed for the run.
     pub retool: Option<Retool>,
 }
@@ -842,6 +867,7 @@ impl AgentOptions {
             debug_raw: false,
             send_now: None,
             deadline: None,
+            answer_checkpoint: 0,
             retool: None,
         }
     }
@@ -1179,6 +1205,10 @@ pub struct LoopState {
     reasoning_cut_off: bool,
     /// A repeated truncated `read_file` reads on ([`crate::repetition::ReadPages`]).
     read_pages: ReadPages,
+    /// #289: calls that ran since the model last wrote text to the user.
+    quiet_calls: u32,
+    /// #289: a call in this turn changed a file, or the answer checkpoint's note went in: no (more) note this turn.
+    checkpoint_done: bool,
 }
 
 impl LoopState {
@@ -1197,6 +1227,8 @@ impl LoopState {
             deadline_warned: false,
             reasoning_cut_off: false,
             read_pages: ReadPages::default(),
+            quiet_calls: 0,
+            checkpoint_done: false,
             options,
             queue: VecDeque::new(),
             finished: false,
@@ -1432,6 +1464,8 @@ impl LoopState {
             }
             Phase::Overflow(message, wrap_up) => self.overflow(message, wrap_up).await,
             Phase::AfterStep(runs) => {
+                self.quiet_calls += runs.len() as u32;
+                self.checkpoint_done |= runs.iter().any(|r| !r.changed.is_empty());
                 if let Some(after_step) = self.options.after_step.clone() {
                     let note = after_step(runs).await;
                     if self.aborted() {
@@ -1441,8 +1475,19 @@ impl LoopState {
                         self.push_note(NoteKind::AfterStep, &note);
                     }
                 }
+                self.answer_checkpoint();
                 self.next_step();
             }
+        }
+    }
+
+    /// #289: the once-a-turn nudge to answer, after `answer_checkpoint` calls with no text to the user and no file
+    /// changed.
+    fn answer_checkpoint(&mut self) {
+        let every = self.options.answer_checkpoint;
+        if every > 0 && !self.checkpoint_done && self.quiet_calls >= every {
+            self.checkpoint_done = true;
+            self.push_note(NoteKind::AnswerCheckpoint, &answer_checkpoint_note(self.quiet_calls));
         }
     }
 
@@ -1573,6 +1618,10 @@ impl LoopState {
                 }
                 if !reply.text.is_empty() {
                     self.emit(LoopEvent::Assistant { text: reply.text.clone() });
+                }
+                // #289: the user heard from the model: the answer checkpoint counts again from here.
+                if !reply.text.trim().is_empty() {
+                    self.quiet_calls = 0;
                 }
                 self.text_loops = 0;
                 match outcome {
@@ -2481,6 +2530,92 @@ mod tests {
             self.cancel.cancel();
             Box::pin(futures::stream::iter(self.events.clone()))
         }
+    }
+
+    /// #289: `steps` single-call steps (reads of `f0`, `f1`, …; `write_file` where `writes` says), then an answer.
+    fn quiet_run(steps: usize, writes: impl Fn(usize) -> bool) -> Arc<ScriptedProvider> {
+        let mut replies: Vec<Vec<ProviderEvent>> = (0..steps)
+            .map(|i| {
+                let name = if writes(i) { "write_file" } else { "read_file" };
+                use_tools(&[ToolCall { id: format!("c{i}"), name: name.into(), arguments: format!(r#"{{"path": "f{i}"}}"#) }])
+            })
+            .collect();
+        replies.push(say("Here's what I found."));
+        Arc::new(ScriptedProvider::new(replies))
+    }
+    /// A runner whose `write_file` changes its file, as the real one says (`ToolRun::changed`).
+    fn writing() -> FakeRunner {
+        FakeRunner {
+            run: Arc::new(|c, _| {
+                let path = arg(&c, "path").as_str().unwrap_or_default().to_string();
+                Box::pin(async move {
+                    let mut run = ok(format!("did {path}"), path.clone());
+                    if c.name == "write_file" {
+                        run.changed = vec![path];
+                    }
+                    Ok(run)
+                })
+            }),
+            parallel: |_| false,
+        }
+    }
+    fn checkpoint_notes(history: &History, events: &[LoopEvent]) -> (usize, usize) {
+        let in_history = snapshot(history)
+            .iter()
+            .filter(|t| matches!(t, ChatTurn::User { text } if text.contains("without answering")))
+            .count();
+        let logged = count(events, |e| matches!(e, LoopEvent::Note { kind: NoteKind::AnswerCheckpoint, .. }));
+        (in_history, logged)
+    }
+
+    #[tokio::test]
+    async fn thirteen_quiet_reads_get_the_answer_checkpoint_once_appended_after_the_twelfth() {
+        let provider = quiet_run(13, |_| false);
+        let h = history(vec![user("check my config")]);
+        let events = collect(AgentOptions { answer_checkpoint: 12, ..options(provider.clone(), &h, writing()) }).await;
+        assert_eq!(end(&events), Some(StopReason::End));
+        assert_eq!(checkpoint_notes(&h, &events), (1, 1));
+        // Appended after the 12th result, so the 13th request is the 12th's history plus the note: nothing rewritten.
+        let requests = provider.requests();
+        let (twelfth, thirteenth) = (&requests[11].0, &requests[12].0);
+        assert_eq!(thirteenth[..twelfth.len()], twelfth[..]);
+        assert!(
+            matches!(thirteenth.last(), Some(ChatTurn::User { text }) if *text == answer_checkpoint_note(12)),
+            "{thirteenth:?}"
+        );
+        assert_eq!(requests[12].1.system.as_deref(), Some("SYSTEM"), "the system prompt is untouched");
+        assert!(answer_checkpoint_note(12).contains("You've run 12 tool calls without answering. If you can already answer the user, answer now and offer to go deeper; otherwise say in one line what's still missing."));
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_changed_a_file_or_has_the_checkpoint_off_gets_no_note() {
+        let h = history(vec![user("fix it")]);
+        let events = collect(AgentOptions { answer_checkpoint: 12, ..options(quiet_run(13, |i| i == 3), &h, writing()) }).await;
+        assert_eq!(end(&events), Some(StopReason::End));
+        assert_eq!(checkpoint_notes(&h, &events), (0, 0));
+        // 0 turns it off (and is what a subagent or any other caller gets by default).
+        let h = history(vec![user("check my config")]);
+        let events = collect(options(quiet_run(13, |_| false), &h, writing())).await;
+        assert_eq!(checkpoint_notes(&h, &events), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn text_to_the_user_starts_the_count_again() {
+        let mut replies: Vec<Vec<ProviderEvent>> = Vec::new();
+        for i in 0..8 {
+            let mut step = use_tools(&[call(&format!("a{i}"), &format!("a{i}"))]);
+            if i == 4 {
+                step.insert(0, ProviderEvent::TextDelta("So far the config looks fine.".into()));
+            }
+            replies.push(step);
+        }
+        replies.push(say("Done."));
+        let h = history(vec![user("check")]);
+        let events =
+            collect(AgentOptions { answer_checkpoint: 5, ..options(Arc::new(ScriptedProvider::new(replies)), &h, writing()) })
+                .await;
+        // Calls 1-4 quiet, text with the 5th, then 5..8 is four more: never five in a row.
+        assert_eq!(checkpoint_notes(&h, &events), (0, 0));
     }
 
     #[tokio::test]

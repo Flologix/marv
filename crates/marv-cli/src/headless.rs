@@ -523,6 +523,17 @@ pub struct HeadlessOptions {
     pub answers: Option<std::path::PathBuf>,
     /// `--mode plan` (#303): the run explores read-only and its result carries the plan; nothing is carried out.
     pub plan: bool,
+    /// `--style` (#310): the output style for this run, over the config's `style`.
+    pub style: Option<String>,
+    /// `--answer-checkpoint` (#289), over the config's `answerCheckpoint`.
+    pub answer_checkpoint: Option<u32>,
+}
+
+/// #289: the answer checkpoint for `marv -p`: the flag, else the config's `answerCheckpoint`, else off. Unattended runs
+/// (Terminal-Bench tasks are often all bash) would get a misleading "answer the user now" nudge; only an explicit
+/// setting turns it on here.
+pub fn headless_answer_checkpoint(flag: Option<u32>, config: Option<u32>) -> u32 {
+    flag.or(config).unwrap_or(0)
 }
 
 /// Runs one headless turn and writes the result to stdout. Returns the exit code.
@@ -761,6 +772,10 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
         o.files_anywhere = true;
     }
     o.reasoning_effort = config.reasoning_effort;
+    o.answer_checkpoint = headless_answer_checkpoint(options.answer_checkpoint, config.answer_checkpoint);
+    // #310: `--style` over the config's; fixed for the run (one turn), so the prompt cache holds.
+    let style = options.style.clone().or(config.style.clone());
+    o.style = style.clone();
     // Fixed for the run, so the prompt cache holds; after Marv's own prompt (the cached prefix stays the TUI's).
     o.system_prompt = Some(marv_session::SystemPrompt::Append(match options.time_limit {
         Some(seconds) => format!("{HEADLESS_NOTE}\n\n{}", time_limit_note(seconds)),
@@ -784,6 +799,19 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
             return ExitCode::Error;
         }
     };
+    // #310: a style that isn't there is an error, not a silent run in another style.
+    if let Some(name) = &style
+        && session.style() != marv_session::styles::style_key(name)
+    {
+        eprintln!(
+            "There's no output style named \"{}\". There are: {}.",
+            printable(name),
+            session.styles().iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")
+        );
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), session.close()).await;
+        drop(mesh);
+        return ExitCode::Error;
+    }
     // The hooks (started by a resume already, else now) go with this prompt; one that failed is a line on stderr.
     session.run_start_hooks();
     // A quit signal (#196) doesn't wait for a slow hook: close() below kills it.
@@ -1074,6 +1102,14 @@ mod tests {
         for kind in [OpenRouter, Ollama, Zai, ChatGpt, Kimi, DeepSeek, Anthropic] {
             assert_eq!(headless_refusal(kind), None, "{kind:?}");
         }
+    }
+
+    #[test]
+    fn the_answer_checkpoint_is_off_in_marv_p_unless_set() {
+        assert_eq!(headless_answer_checkpoint(None, None), 0);
+        assert_eq!(headless_answer_checkpoint(None, Some(12)), 12);
+        assert_eq!(headless_answer_checkpoint(Some(5), Some(12)), 5);
+        assert_eq!(headless_answer_checkpoint(Some(0), Some(12)), 0);
     }
 
     #[test]

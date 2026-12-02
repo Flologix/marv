@@ -2354,6 +2354,7 @@ mod tests {
                 yolo: false,
                 context_length: None,
                 processes: 0,
+                style: None,
                 plan: false,
             },
             splash_ms,

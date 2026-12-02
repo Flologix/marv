@@ -113,6 +113,15 @@ pub struct Cli {
     #[arg(long = "time-limit", value_name = "SECONDS")]
     pub time_limit: Option<u64>,
 
+    /// In -p: the output style for this run: default (coding), general (research and writing), explain (teaching), or
+    /// one of yours in ~/.marv/styles (default: your config's "style").
+    #[arg(long = "style", value_name = "NAME")]
+    pub style: Option<String>,
+
+    /// In -p: after N tool calls with no word to the user, in a turn that changed no files, tell the model once to
+    /// answer if it can (0: never). Default: your config's answerCheckpoint, else off in -p.
+    #[arg(long = "answer-checkpoint", value_name = "N")]
+    pub answer_checkpoint: Option<u32>,
     /// In -p: answers for the model's questions (ask_user), as a JSON object keyed by each question's text, e.g.
     /// {"Which database?": "SQLite"} (a list for several picks). Without it, -p refuses the questions and the model
     /// decides itself.
@@ -388,6 +397,9 @@ mod tests {
         let opted = parse(&["-p", "x", "--approve", "web", "--approve-tainted", "--approve-protected"]);
         assert!(opted.approve_tainted && opted.approve_protected);
         assert!(!opted.trust_project && parse(&["-p", "x", "--trust-project"]).trust_project);
+        assert_eq!(parse(&["-p", "x", "--style", "general"]).style.as_deref(), Some("general"));
+        assert_eq!(parse(&["-p", "x"]).answer_checkpoint, None);
+        assert_eq!(parse(&["-p", "x", "--answer-checkpoint", "12"]).answer_checkpoint, Some(12));
         assert_eq!((cli.max_steps, cli.model.as_deref(), cli.continue_), (Some(0), Some("m"), true));
     }
 

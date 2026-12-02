@@ -405,6 +405,11 @@ pub struct SessionInit {
     pub skills: Vec<LoadedSkill>,
     /// Agent types the agent tool can start (default: the built-in ones, explore and general-purpose).
     pub agents: Vec<AgentType>,
+    /// The output styles `set_style` picks from (#310; default: the built-in ones).
+    pub styles: Vec<crate::styles::OutputStyle>,
+    /// The style the session starts with (`"style"` in the config, `marv -p --style`); `None`: `default`. A name not in
+    /// `styles` is a problem (shown), and the session starts with `default`.
+    pub style: Option<String>,
     pub memory: Option<(MemoryPaths, Memories)>,
     /// MCP servers, already starting; their tools join once they're ready.
     pub mcp: Option<McpHandle>,
@@ -451,6 +456,9 @@ pub struct SessionInit {
     pub compaction: marv_agent::compact::Version,
     /// `compactTailTokens` (#63): the v2 verbatim tail's budget; `None`: `min(15k, 15% of the threshold)`; 0: no tail.
     pub compact_tail_tokens: Option<u64>,
+    /// `answerCheckpoint` (#289): the main agent's answer checkpoint (`marv_agent::agent::answer_checkpoint_note`); 0:
+    /// off. Subagents never get it: their report is their answer.
+    pub answer_checkpoint: u32,
     /// The formatter the edit tools run after a change (#67). Default on (detect from the project's config).
     pub formatter: FormatterSetting,
     /// Snapshot the project before each turn's first change and after the turn (git commits under a hidden ref, #16),
@@ -554,6 +562,8 @@ impl SessionInit {
             project_files: None,
             skills: Vec::new(),
             agents: builtin_agents(),
+            styles: crate::styles::builtin_styles(),
+            style: None,
             memory: None,
             mcp: None,
             owns_mcp: false,
@@ -576,6 +586,7 @@ impl SessionInit {
             compact_tokens: Some(crate::config::DEFAULT_COMPACT_TOKENS),
             compaction: marv_agent::compact::Version::V1,
             compact_tail_tokens: None,
+            answer_checkpoint: marv_agent::agent::DEFAULT_ANSWER_CHECKPOINT,
             formatter: FormatterSetting::Auto,
             checkpoints: true,
             checkpoints_dir: None,
@@ -784,6 +795,10 @@ struct State {
     closed: bool,
     memories: Option<Memories>,
     system: String,
+    /// The output style (#310); `None`: `default`.
+    style: Option<crate::styles::OutputStyle>,
+    /// The style changed during a turn: the system prompt is rebuilt when the next turn starts.
+    system_stale: bool,
     sandbox: bool,
     yolo: bool,
     approve_sandboxed: bool,
@@ -1331,6 +1346,16 @@ impl MarvSession {
         checkpoints.set_session(&saved.id);
         let chain_id = saved.id.clone();
         let memories = init.memory.as_ref().map(|(_, m)| m.clone());
+        let style = match init.style.as_deref() {
+            None => None,
+            Some(name) => match crate::styles::find_style(&init.styles, name) {
+                Some(style) => (!style.is_default()).then(|| style.clone()),
+                None => {
+                    init.problems.push(format!("{} Marv starts with default.", unknown_style(name, &init.styles)));
+                    None
+                }
+            },
+        };
         let state = State {
             factory,
             provider,
@@ -1354,6 +1379,8 @@ impl MarvSession {
             closed: false,
             memories,
             system: String::new(),
+            style,
+            system_stale: false,
             sandbox: init.sandbox,
             yolo: init.yolo,
             approve_sandboxed: init.approve_sandboxed,
@@ -1585,6 +1612,44 @@ impl MarvSession {
     /// The system prompt this conversation sends (byte-stable until `clear()`).
     pub fn system_prompt(&self) -> String {
         self.state().system.clone()
+    }
+
+    /// The output styles `set_style` picks from (#310), `default` first.
+    pub fn styles(&self) -> &[crate::styles::OutputStyle] {
+        &self.inner.init.styles
+    }
+
+    /// The output style's name (#310): `default` unless one was chosen.
+    pub fn style(&self) -> String {
+        self.state().style.as_ref().map_or_else(|| crate::styles::DEFAULT_STYLE.to_string(), |s| s.name.clone())
+    }
+
+    /// Switches the output style (#310). It changes the system prompt, so the next request misses the provider's
+    /// prompt cache once (the history is kept as it is). Idle, the prompt is rebuilt now; during a turn the turn keeps
+    /// its prompt and the next one is rebuilt with the style. Returns the style's name; an unknown one changes nothing.
+    pub fn set_style(&self, name: &str) -> Result<String, SessionError> {
+        let styles = &self.inner.init.styles;
+        let style = crate::styles::find_style(styles, name).ok_or_else(|| SessionError::Invalid(unknown_style(name, styles)))?;
+        let chosen = style.name.clone();
+        let next = (!style.is_default()).then(|| style.clone());
+        {
+            let mut s = self.state();
+            if s.closed {
+                return Err(SessionError::Closed);
+            }
+            if s.style == next {
+                return Ok(chosen);
+            }
+            s.style = next;
+            if s.running {
+                s.system_stale = true;
+                return Ok(chosen);
+            }
+        }
+        let system = self.build_system();
+        self.state().system = system;
+        self.changed();
+        Ok(chosen)
     }
 
     pub fn usage(&self) -> UsageSnapshot {
@@ -1918,6 +1983,11 @@ impl MarvSession {
         let turn_specs = init.mcp.as_ref().map(|m| m.specs()).unwrap_or_default();
         self.state().turn_mcp_specs = turn_specs.clone();
         let mode = self.state().mode;
+        // #310: a style chosen during the last turn applies from this one.
+        if std::mem::take(&mut self.state().system_stale) {
+            let system = self.build_system();
+            self.state().system = system;
+        }
         let (specs, tools) = self.offered_in(mode);
         let (
             sandbox,
@@ -2362,6 +2432,10 @@ impl MarvSession {
         options.deadline = init.deadline;
         // The person's "send now" messages: the main agent's alone, at its step boundaries.
         options.send_now = self.state().send_now.clone();
+        // #289: a once-a-turn nudge to answer an open-ended question, appended to the history like every note. Not in
+        // plan mode (#303): its exploration is read-only by design and ends in exit_plan, so "answer now" would only
+        // cut the plan short; a plan approved mid-turn goes on with this turn's (off) setting.
+        options.answer_checkpoint = if mode == SessionMode::Plan { 0 } else { init.answer_checkpoint };
         options.retool = Some(Arc::new(move || retool.take_specs()));
 
         let mut reason = TurnEndReason::Done(StopReason::Error);
@@ -4083,9 +4157,9 @@ impl MarvSession {
         if let Some(SystemPrompt::Replace(text)) = &init.system_prompt {
             return text.clone();
         }
-        let (memory, radio) = {
+        let (memory, radio, style) = {
             let s = self.state();
-            (s.memories.clone(), s.radio_offered)
+            (s.memories.clone(), s.radio_offered, s.style.clone())
         };
         let mut tools: Vec<String> = self.inner.specs.iter().map(|s| s.name.clone()).collect();
         if radio {
@@ -4125,6 +4199,8 @@ impl MarvSession {
             unsandboxed: init.files_anywhere && !init.sandbox,
             // Measured once per process (`machine_limits`), so the cache holds.
             limits: (init.files_anywhere && !init.sandbox).then(crate::prompt::machine_limits).flatten(),
+            // #310: changed only by `set_style`, which rebuilds the prompt on purpose (one cache miss).
+            style,
         });
         // #124: one fixed section while this conversation offers radio_tx (never a roster, a name or a state).
         let base = if radio { format!("{base}{}", crate::radio::RADIO_PROMPT) } else { base };
@@ -4460,6 +4536,12 @@ impl MarvSession {
     pub fn conversation(&self) -> Vec<ChatTurn> {
         self.state().conversation.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
+}
+
+/// What an unknown style name says (#310), naming the ones there are.
+fn unknown_style(name: &str, styles: &[crate::styles::OutputStyle]) -> String {
+    let names: Vec<&str> = styles.iter().map(|s| s.name.as_str()).collect();
+    format!("There's no output style named \"{}\" (there are: {}).", marv_core::printable(name), names.join(", "))
 }
 
 #[cfg(test)]
@@ -7156,6 +7238,102 @@ mod turn_tests {
         assert_eq!(hanging.requests.load(Ordering::SeqCst), 1);
         collect(go(&session, "again")).await;
         assert_eq!(other.requests().len(), 1);
+    }
+
+    /// #310: switching style rebuilds the system prompt (one cache miss) and keeps the conversation; idle it's rebuilt
+    /// at once, during a turn the turn keeps its prompt and the next one gets the new style.
+    #[tokio::test]
+    async fn set_style_rebuilds_the_system_prompt_from_the_next_turn_and_keeps_the_history() {
+        let dirs = Dirs::new();
+        let provider = Scripted::new(vec![
+            say("One."),
+            say("Two."),
+            vec![
+                ProviderEvent::TextDelta("Thr".into()),
+                ProviderEvent::TextDelta("ee.".into()),
+                ProviderEvent::Done { reason: Some("stop".into()) },
+            ],
+            say("Four."),
+        ]);
+        let session = scripted(&dirs, &provider, |_| {});
+        assert_eq!(session.style(), "default");
+        collect(go(&session, "first")).await;
+        let coding = session.system_prompt();
+        assert!(!coding.contains("# Output style"));
+        // An unknown name changes nothing.
+        assert!(session.set_style("poems").unwrap_err().to_string().contains("no output style named \"poems\""));
+        assert_eq!(session.system_prompt(), coding);
+        // Idle: rebuilt at once, and the next request carries it with the whole history.
+        assert_eq!(session.set_style("General").unwrap(), "general");
+        assert_eq!(session.style(), "general");
+        let general = session.system_prompt();
+        assert!(general.contains("# Output style: general") && !general.contains("coding agent"), "{general}");
+        collect(go(&session, "second")).await;
+        let requests = provider.requests();
+        assert_eq!(requests[1].1.system.as_deref(), Some(general.as_str()));
+        assert_eq!(requests[1].0[..requests[0].0.len()], requests[0].0[..], "the history is kept as it was");
+        // During a turn: this turn keeps its prompt; the next one is rebuilt.
+        let mut turn = go(&session, "third");
+        let mut switched = false;
+        while let Some(e) = turn.next().await {
+            if kind(&e) == "text_delta" && !switched {
+                switched = true;
+                assert_eq!(session.set_style("explain").unwrap(), "explain");
+                assert_eq!(session.system_prompt(), general, "not mid-turn");
+            }
+        }
+        collect(go(&session, "fourth")).await;
+        let requests = provider.requests();
+        assert_eq!(requests[2].1.system.as_deref(), Some(general.as_str()));
+        let explain = requests[3].1.system.clone().unwrap();
+        assert!(explain.contains("# Output style: explain") && explain.contains("coding agent"), "{explain}");
+        // Back to default: the coding prompt, byte for byte.
+        session.set_style("default").unwrap();
+        assert_eq!(session.system_prompt(), coding);
+    }
+
+    /// #289: the main agent gets the answer checkpoint (12 by default): 13 quiet reads, the note once, in the history.
+    #[tokio::test]
+    async fn the_main_agent_gets_the_answer_checkpoint() {
+        let dirs = Dirs::new();
+        let mut steps: Vec<Vec<ProviderEvent>> = (0..13).map(|i| use_tools(vec![read(&format!("r{i}"))])).collect();
+        steps.push(say("Found it."));
+        let provider = Scripted::new(steps);
+        let session = scripted(&dirs, &provider, |_| {});
+        collect(go(&session, "check my config")).await;
+        let notes = |p: &Scripted| {
+            p.requests().last().unwrap().0.iter().filter(|t| text_of(t).contains("tool calls without answering")).count()
+        };
+        assert_eq!(notes(&provider), 1);
+        let mut steps: Vec<Vec<ProviderEvent>> = (0..13).map(|i| use_tools(vec![read(&format!("r{i}"))])).collect();
+        steps.push(say("Found it."));
+        let off = Scripted::new(steps);
+        let session = scripted(&dirs, &off, |i| i.answer_checkpoint = 0);
+        collect(go(&session, "check my config")).await;
+        assert_eq!(notes(&off), 0);
+        // Plan mode explores read-only by design: no nudge there.
+        let mut steps: Vec<Vec<ProviderEvent>> = (0..13).map(|i| use_tools(vec![read(&format!("r{i}"))])).collect();
+        steps.push(say("Here's the plan."));
+        let planning = Scripted::new(steps);
+        let session = scripted(&dirs, &planning, |i| i.mode = SessionMode::Plan);
+        collect(go(&session, "plan the config cleanup")).await;
+        assert_eq!(notes(&planning), 0);
+    }
+
+    #[test]
+    fn the_starting_style_comes_from_init_and_an_unknown_one_is_a_problem() {
+        let dirs = Dirs::new();
+        let provider = Scripted::new(vec![]);
+        let s = scripted(&dirs, &provider, |i| i.style = Some("explain".into()));
+        assert_eq!(s.style(), "explain");
+        assert!(s.system_prompt().contains("# Output style: explain"));
+        let s = scripted(&dirs, &provider, |i| i.style = Some("nope".into()));
+        assert_eq!(s.style(), "default");
+        assert!(
+            s.problems().iter().any(|p| p.contains("\"nope\"") && p.ends_with("Marv starts with default.")),
+            "{:?}",
+            s.problems()
+        );
     }
 
     #[tokio::test]
