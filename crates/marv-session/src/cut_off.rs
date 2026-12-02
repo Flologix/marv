@@ -152,6 +152,11 @@ pub(crate) struct SavingApprover {
 #[async_trait]
 impl Approver for SavingApprover {
     async fn approve(&self, request: ApprovalRequest) -> Decision {
+        // #304: the user's notification hooks hear that a person is asked (not `marv -p`'s approver: no one waits).
+        if !self.session.one_shot() {
+            let message = format!("Marv needs your approval: {} {}", request.tool, request.label);
+            self.session.notify_hooks(&message, "permission_prompt");
+        }
         let asked = Asked(&self.session, self.session.asking(&request));
         let decision = self.inner.approve(request).await;
         drop(asked);

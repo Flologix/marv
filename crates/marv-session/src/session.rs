@@ -65,7 +65,7 @@ use crate::diagnostics::turn::{
 use crate::diagnostics::{CheckResult, Diagnostic};
 use crate::event_queue::EventQueue;
 use crate::feedback::classify_reply;
-use crate::hooks::{HookCommand, HookRun};
+use crate::hooks::{HookCommand, HookEvent, HookRun};
 use crate::mcp_tools::{McpCallTool, McpHandle, McpToolAdapter, ToolSearchTool};
 use crate::memory::{Memories, MemoryPaths};
 use crate::mesh::{MeshAccess, MeshHandle, MeshTool, WireApprover};
@@ -471,6 +471,10 @@ pub struct SessionInit {
     /// for each conversation (the first, after `clear()`, on `resume()`), their output sent once at the start of its
     /// first message. Never in subagents. Default: none.
     pub hooks: Vec<HookCommand>,
+    /// Lifecycle hooks (#304): the user's own config's only (`crate::hooks::event_hooks`), never a project's. Run by
+    /// [`crate::event_hooks`] around tool calls (subagents' too), the person's messages, the turn's end, approvals,
+    /// compaction and the conversation's end. Default: none.
+    pub event_hooks: Arc<crate::hooks::Hooks>,
     /// A one-shot run (`marv -p`): the session ends with the reply, and its background processes with it (#86).
     /// Default false.
     pub one_shot: bool,
@@ -551,6 +555,7 @@ impl SessionInit {
             pre_approved: Vec::new(),
             writable: Vec::new(),
             hooks: Vec::new(),
+            event_hooks: Arc::default(),
             one_shot: false,
             web: true,
             herdr: None,
@@ -791,6 +796,8 @@ struct State {
     hook_stop: Option<CancellationToken>,
     /// The current round's task: `close()` waits for it.
     hook_task: Option<tokio::task::JoinHandle<()>>,
+    /// Notification hooks still running (#304): `close()` waits for them, briefly.
+    notifications: Vec<tokio::task::JoinHandle<()>>,
     /// The first turn's checkpoint prune (a `git gc` in Marv's own git dir, at most once a day): close() waits for it,
     /// so nothing still writes in the config folder once the session is closed.
     prune_task: Option<tokio::task::JoinHandle<()>>,
@@ -1301,6 +1308,7 @@ impl MarvSession {
             hooks_unsent: false,
             hook_stop: None,
             hook_task: None,
+            notifications: Vec::new(),
             prune_task: None,
             radio_offered: init.radio == Some(true) && init.mesh.is_some(),
             radio_requests: Vec::new(),
@@ -1709,6 +1717,64 @@ impl MarvSession {
         }
         emit(SessionEvent::TurnEnd { turn, reason });
         ended.store(true, Ordering::SeqCst);
+        // #304: the person's turn again.
+        if !self.inner.init.one_shot {
+            self.notify_hooks("Marv is waiting for your input", "idle_prompt");
+        }
+    }
+
+    /// The user's lifecycle hooks (#304) with this conversation's place: its id, the project folder, its saved file.
+    /// `emit`: where their notes for the user go. None without hooks.
+    /// A one-shot run (`marv -p`, `SessionInit::one_shot`).
+    pub(crate) fn one_shot(&self) -> bool {
+        self.inner.init.one_shot
+    }
+
+    pub(crate) fn event_hooks(&self, emit: Option<&Emit>) -> Option<crate::event_hooks::EventHooks> {
+        let init = &self.inner.init;
+        if init.event_hooks.events.is_empty() {
+            return None;
+        }
+        let session_id = self.id();
+        let site = crate::event_hooks::HookSite {
+            transcript_path: init.sessions.as_ref().map(|store| store.file(&init.root, &session_id)),
+            session_id,
+            cwd: init.root.clone(),
+        };
+        let mut hooks = crate::event_hooks::EventHooks::new(init.event_hooks.clone(), site);
+        hooks.notice = emit.map(|emit| {
+            let emit = emit.clone();
+            Arc::new(move |text| emit(SessionEvent::Notice { text })) as crate::event_hooks::HookNotice
+        });
+        Some(hooks)
+    }
+
+    /// Runs the notification hooks (#304) in the background: Marv is waiting for the person (`kind`: Claude Code's
+    /// `notification_type`). Nothing waits for them but `close()`, briefly; their notes go to the log.
+    pub(crate) fn notify_hooks(&self, message: &str, kind: &str) {
+        let Some(hooks) = self.event_hooks(None).filter(|h| h.has(HookEvent::Notification, None)) else { return };
+        let input = crate::event_hooks::fields([("message", message.into()), ("notification_type", kind.into())]);
+        let mut s = self.state();
+        if s.closed {
+            return;
+        }
+        s.notifications.retain(|task| !task.is_finished());
+        s.notifications.push(tokio::spawn(async move {
+            let outcome = hooks.run(HookEvent::Notification, None, input, &CancellationToken::new()).await;
+            for note in outcome.notes {
+                tracing::warn!("{note}");
+            }
+        }));
+    }
+
+    /// Runs the hooks of an event outside a turn (#304: preCompact, sessionEnd) and waits for them; they can't block
+    /// anything, and their notes go to the log.
+    async fn run_quiet_hooks(&self, event: HookEvent, fields: serde_json::Map<String, serde_json::Value>) {
+        let Some(hooks) = self.event_hooks(None).filter(|h| h.has(event, None)) else { return };
+        let outcome = hooks.run(event, None, fields, &CancellationToken::new()).await;
+        for note in outcome.notes {
+            tracing::warn!("{note}");
+        }
     }
 
     /// The automatic reports (#124, §7.3) on the radio requests the turn that just ended handled: `done` or `failed`
@@ -1815,6 +1881,31 @@ impl MarvSession {
         if stop.is_cancelled() {
             return TurnEndReason::Interrupted;
         }
+        // #304: the user's lifecycle hooks for this turn (the session's id now: a resume changes it).
+        let event_hooks = self.event_hooks(Some(emit));
+        // The person's message goes past their userPromptSubmit hooks first: one can refuse it (it isn't sent, and
+        // nothing is logged), or add context to it. A woken turn's line isn't the person's.
+        let mut prompt_hook = None;
+        if !woken.is_woken()
+            && let Some(hooks) = event_hooks.as_ref().filter(|h| h.has(HookEvent::UserPromptSubmit, None))
+        {
+            let outcome =
+                hooks.run(HookEvent::UserPromptSubmit, None, crate::event_hooks::fields([("prompt", text.into())]), stop).await;
+            hooks.tell(&outcome.notes);
+            if let Some(block) = &outcome.block {
+                emit(SessionEvent::Notice {
+                    text: format!("Your userPromptSubmit hook refused this message, so it wasn't sent: {}", block.text.trim()),
+                });
+                return TurnEndReason::Done(StopReason::Declined);
+            }
+            if stop.is_cancelled() {
+                return TurnEndReason::Interrupted;
+            }
+            let said: Vec<_> = outcome.context.iter().filter(|s| !s.text.trim().is_empty()).collect();
+            if !said.is_empty() {
+                prompt_hook = Some((crate::event_hooks::prompt_context(&said), outcome.taints()));
+            }
+        }
         // What this turn runs with, all read now: settings changed while it runs (configure(), or the model list
         // arriving and remaking the provider) apply from the next turn. That includes the factory, so a subagent
         // naming its own model gets it from the same provider as the turn, and its usage is counted (local or not) as
@@ -1892,6 +1983,11 @@ impl MarvSession {
         let message = match &mcp_note {
             Some(note) => format!("{note}\n\n{for_model}"),
             None => for_model.to_string(),
+        };
+        // #304: what the userPromptSubmit hooks added follows the person's words.
+        let message = match &prompt_hook {
+            Some((context, _)) => format!("{message}\n\n{context}"),
+            None => message,
         };
         // #124: the radio's messages are read only in the person's own turn (hop 0: a person typing resets the chain)
         // and in a turn the radio started (automatic approval off; its hop rises past the deepest message it reads).
@@ -1972,7 +2068,7 @@ impl MarvSession {
         }
         // Their output taints the session as it's sent (unless every hook that printed something is `trusted`): the user
         // chose the commands, not what they print (`bd ready` lists issue titles anyone can file).
-        if hook_runs.as_deref().is_some_and(crate::hooks::taints) {
+        if hook_runs.as_deref().is_some_and(crate::hooks::taints) || prompt_hook.as_ref().is_some_and(|(_, taints)| *taints) {
             self.inner.taint.mark(Provenance::Hook);
         }
         // Either is shown and logged now, before the request, like any taint.
@@ -2059,6 +2155,7 @@ impl MarvSession {
             always: always.clone(),
             sink: sink.clone(),
             mesh: init.mesh.clone().map(|mesh| MeshAccess { mesh, approver: self.wire_approver() }),
+            hooks: event_hooks.clone(),
         });
         let mut ctx = ToolContext::new(&init.root);
         let mut sandbox = marv_sandbox::Sandbox::from_env(sandbox);
@@ -2137,6 +2234,7 @@ impl MarvSession {
         if init.nested_instructions {
             runner.nested = Some(self.inner.nested.clone());
         }
+        runner.hooks = event_hooks.clone();
         let runner = Arc::new(runner);
 
         let mut options = AgentOptions::new(provider.clone(), history, system, specs, runner.clone(), stop.clone());
@@ -2246,72 +2344,103 @@ impl MarvSession {
 
         let mut reason = TurnEndReason::Done(StopReason::Error);
         let mut subagents = 0;
-        let mut events = std::pin::pin!(marv_agent::run_agent(options));
-        while let Some(event) = events.next().await {
-            if let Some(main) = lock(main).as_mut() {
-                main.event(&event);
-            }
-            self.state().note_changed(number, &event);
-            self.turn_progress(&event);
-            // After a call's result, or the mesh inbox read before the turn or between steps: anything but a delta.
-            let check_taint =
-                !matches!(event, LoopEvent::TextDelta(_) | LoopEvent::ThinkingDelta(_) | LoopEvent::ToolCallDelta { .. });
-            match &event {
-                LoopEvent::Usage(usage, _) => {
-                    self.state().last = Some(*usage);
-                    self.count(usage, factory.as_ref(), info.as_ref(), None);
+        let mut continues = 0;
+        loop {
+            let mut events = std::pin::pin!(marv_agent::run_agent(options.clone()));
+            while let Some(event) = events.next().await {
+                if let Some(main) = lock(main).as_mut() {
+                    main.event(&event);
                 }
-                // "Send now": in the transcript where the model read it, as the person's.
-                LoopEvent::SentNow { text } => {
-                    self.note(Role::User, text);
-                    self.state().radio_turn.sent_now = true;
-                }
-                LoopEvent::Assistant { text } => {
-                    self.note(Role::Assistant, text);
-                    if !text.trim().is_empty() {
-                        self.state().radio_turn.reply = Some(text.clone());
+                self.state().note_changed(number, &event);
+                self.turn_progress(&event);
+                // After a call's result, or the mesh inbox read before the turn or between steps: anything but a delta.
+                let check_taint =
+                    !matches!(event, LoopEvent::TextDelta(_) | LoopEvent::ThinkingDelta(_) | LoopEvent::ToolCallDelta { .. });
+                match &event {
+                    LoopEvent::Usage(usage, _) => {
+                        self.state().last = Some(*usage);
+                        self.count(usage, factory.as_ref(), info.as_ref(), None);
                     }
-                }
-                LoopEvent::ToolStart { call, .. } if call.name == "agent" => {
-                    let args = marv_agent::agent::agent_args(&call.arguments);
-                    subagents += 1;
-                    let subagent = format!("{turn}.{subagents}");
-                    record(TrajectoryRecord::SubagentStart {
-                        who: Who { turn: turn.into(), agent: "main".into() },
-                        subagent: subagent.clone(),
-                        call: call.id.clone(),
-                        agent_type: args.kind,
-                        description: args.description,
-                        prompt: args.prompt,
-                        isolation: args.isolation,
-                    });
-                    lock(subs).insert(call.id.clone(), recorder(&record, turn, &subagent));
-                }
-                LoopEvent::ToolEnd { call, run } => {
-                    // Where the result came from, for its saved page (#63) if a compaction pages it out.
-                    let worked = !run.result.is_error && !run.declined;
-                    self.state().provenance.insert(call.id.clone(), (run.provenance, worked));
-                    if run.declined {
-                        self.state().radio_turn.declined = Some(call.name.clone());
+                    // "Send now": in the transcript where the model read it, as the person's.
+                    LoopEvent::SentNow { text } => {
+                        self.note(Role::User, text);
+                        self.state().radio_turn.sent_now = true;
                     }
-                    // A subagent that failed before its loop started never sent Done.
-                    if let Some(mut sub) = lock(subs).remove(&call.id) {
-                        sub.finish(if run.result.is_error { "error" } else { "end" });
+                    LoopEvent::Assistant { text } => {
+                        self.note(Role::Assistant, text);
+                        if !text.trim().is_empty() {
+                            self.state().radio_turn.reply = Some(text.clone());
+                        }
                     }
+                    LoopEvent::ToolStart { call, .. } if call.name == "agent" => {
+                        let args = marv_agent::agent::agent_args(&call.arguments);
+                        subagents += 1;
+                        let subagent = format!("{turn}.{subagents}");
+                        record(TrajectoryRecord::SubagentStart {
+                            who: Who { turn: turn.into(), agent: "main".into() },
+                            subagent: subagent.clone(),
+                            call: call.id.clone(),
+                            agent_type: args.kind,
+                            description: args.description,
+                            prompt: args.prompt,
+                            isolation: args.isolation,
+                        });
+                        lock(subs).insert(call.id.clone(), recorder(&record, turn, &subagent));
+                    }
+                    LoopEvent::ToolEnd { call, run } => {
+                        // Where the result came from, for its saved page (#63) if a compaction pages it out.
+                        let worked = !run.result.is_error && !run.declined;
+                        self.state().provenance.insert(call.id.clone(), (run.provenance, worked));
+                        if run.declined {
+                            self.state().radio_turn.declined = Some(call.name.clone());
+                        }
+                        // A subagent that failed before its loop started never sent Done.
+                        if let Some(mut sub) = lock(subs).remove(&call.id) {
+                            sub.finish(if run.result.is_error { "error" } else { "end" });
+                        }
+                    }
+                    LoopEvent::Done(r) => reason = TurnEndReason::Done(*r),
+                    _ => {}
                 }
-                LoopEvent::Done(r) => reason = TurnEndReason::Done(*r),
-                _ => {}
-            }
-            emit(SessionEvent::Loop(event));
-            // marv-rs: a result that tainted the session (web, MCP, mesh, image) is shown and logged once.
-            if check_taint {
-                let sources = self.inner.taint.sources();
-                for source in sources.iter().skip(tainted) {
-                    record(TrajectoryRecord::Taint { turn: Some(turn.into()), source: *source });
-                    emit(SessionEvent::Tainted { source: *source });
+                emit(SessionEvent::Loop(event));
+                // marv-rs: a result that tainted the session (web, MCP, mesh, image) is shown and logged once.
+                if check_taint {
+                    let sources = self.inner.taint.sources();
+                    for source in sources.iter().skip(tainted) {
+                        record(TrajectoryRecord::Taint { turn: Some(turn.into()), source: *source });
+                        emit(SessionEvent::Tainted { source: *source });
+                    }
+                    tainted = sources.len();
                 }
-                tainted = sources.len();
             }
+            // #304: the turn ended with the model's answer: the user's stop hooks may send it back to work, with their
+            // reason as Marv's note (a user message, appended: the cache holds), at most `MAX_STOP_CONTINUES` times.
+            if reason != TurnEndReason::Done(StopReason::End) || stop.is_cancelled() {
+                break;
+            }
+            let Some(hooks) = event_hooks.as_ref().filter(|h| h.has(HookEvent::Stop, None)) else { break };
+            let input = crate::event_hooks::fields([("stop_hook_active", (continues > 0).into())]);
+            let outcome = hooks.run(HookEvent::Stop, None, input, stop).await;
+            hooks.tell(&outcome.notes);
+            let Some(block) = &outcome.block else { break };
+            if stop.is_cancelled() {
+                break;
+            }
+            if continues >= crate::hooks::MAX_STOP_CONTINUES {
+                emit(SessionEvent::Notice {
+                    text: format!(
+                        "Your stop hook asked Marv to keep going again, after {continues} times this turn: the turn ends here."
+                    ),
+                });
+                break;
+            }
+            continues += 1;
+            if outcome.taints() {
+                self.inner.taint.mark(Provenance::Hook);
+            }
+            let first = block.text.trim().lines().next().unwrap_or_default();
+            emit(SessionEvent::Notice { text: format!("Your stop hook asked Marv to keep going: {first}") });
+            marv_agent::compact::push_user(&mut lock(&options.history), &crate::event_hooks::keep_going(block));
         }
         reason
     }
@@ -2634,6 +2763,10 @@ impl MarvSession {
             return empty();
         }
         let v2 = self.state().compaction == marv_agent::compact::Version::V2;
+        // #304: the user's preCompact hooks, before the summary is asked for.
+        let kind = if trigger == CompactTrigger::Manual { "manual" } else { "auto" };
+        let fields = crate::event_hooks::fields([("trigger", kind.into()), ("custom_instructions", focus.unwrap_or("").into())]);
+        self.run_quiet_hooks(HookEvent::PreCompact, fields).await;
         self.summarize_level(&history, &history, tail, v2, focus, trigger, stop, provider, factory, info, None).await
     }
 
@@ -3251,6 +3384,9 @@ impl MarvSession {
     /// Saves the previous conversation first. Its taint ends with it (but for a networked process still running, or a
     /// Marv started tainted).
     pub async fn clear(&self) -> Result<(), SessionError> {
+        self.idle(&self.state())?;
+        // #304: the conversation that ends, as it was.
+        self.run_quiet_hooks(HookEvent::SessionEnd, crate::event_hooks::fields([("reason", "clear".into())])).await;
         {
             let transcript = self.transcript();
             let mut s = self.state();
@@ -3803,6 +3939,10 @@ impl MarvSession {
     /// Stops what's running, waits for it to wind down, flushes, and closes the MCP servers the session started.
     /// After it, `send()`, `compact()`, `clear()` and `resume()` fail; calling it again is fine.
     pub async fn close(&self) {
+        // #304: the conversation ends (once: a second close() finds the session closed).
+        if !self.state().closed {
+            self.run_quiet_hooks(HookEvent::SessionEnd, crate::event_hooks::fields([("reason", "other".into())])).await;
+        }
         let working = {
             let mut s = self.state();
             s.closed = true;
@@ -3822,6 +3962,11 @@ impl MarvSession {
         }
         // A backstop: the commands are bounded already (killed, then a short grace for their pipes).
         if let Some(task) = hook_task {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
+        }
+        // Notification hooks (#304) still running get a moment to finish: a turn's last one may have just started.
+        let notifications = std::mem::take(&mut self.state().notifications);
+        for task in notifications {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
         }
         // A turn's end saves its conversation (and arms a save timer): waiting for it means that save is part of
@@ -8496,5 +8641,158 @@ mod turn_tests {
         let started = std::time::Instant::now();
         session.close().await;
         assert!(started.elapsed() < std::time::Duration::from_secs(4), "{:?}", started.elapsed());
+    }
+
+    // ---- lifecycle hooks (#304) ----
+
+    fn lifecycle(list: Vec<(HookEvent, Option<&str>, String)>) -> Arc<crate::hooks::Hooks> {
+        let mut hooks = crate::hooks::Hooks::default();
+        for (event, matcher, command) in list {
+            let hook = HookCommand { command, timeout: crate::hooks::EVENT_DEFAULT_TIMEOUT, trusted: false };
+            hooks.events.entry(event).or_default().push(crate::hooks::EventHook { matcher: matcher.map(str::to_string), hook });
+        }
+        Arc::new(hooks)
+    }
+
+    fn notices(events: &[SessionEvent]) -> Vec<String> {
+        events.iter().filter_map(|e| if let SessionEvent::Notice { text } = e { Some(text.clone()) } else { None }).collect()
+    }
+
+    fn tool_outputs(events: &[SessionEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                SessionEvent::Loop(LoopEvent::ToolEnd { run, .. }) => Some(run.result.output.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_pre_tool_use_hook_blocks_a_call_and_the_model_reads_why() {
+        let dirs = Dirs::new();
+        let provider = Scripted::new(vec![use_tools(vec![read("c1")]), say("Ok.")]);
+        let seen = dirs.dir.join("input.json");
+        let deny = format!("cat > '{}'; echo 'reads are off today' >&2; exit 2", seen.display());
+        let session = scripted(&dirs, &provider, |i| {
+            i.event_hooks = lifecycle(vec![(HookEvent::PreToolUse, Some("Read"), deny)]);
+        });
+        let events = collect(go(&session, "read it")).await;
+        let output = &tool_outputs(&events)[0];
+        assert!(output.starts_with("Not run: the user's preToolUse hook blocked this call."), "{output}");
+        assert!(output.contains("reads are off today"), "{output}");
+        assert_eq!(end_reason(&events), TurnEndReason::Done(StopReason::End));
+        assert!(session.tainted().contains(&Provenance::Hook));
+        let input: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&seen).unwrap()).unwrap();
+        assert_eq!((input["hook_event_name"].as_str(), input["tool_name"].as_str()), (Some("PreToolUse"), Some("read_file")));
+        assert_eq!(input["session_id"], session.id().as_str());
+        assert!(input["tool_input"]["path"].is_string(), "{input}");
+        // The model's call is kept as it sent it (the cache): the history holds the original arguments.
+        let history = session.conversation();
+        assert!(history.iter().any(|t| matches!(t, ChatTurn::Assistant { tool_calls, .. } if tool_calls.iter().any(|c| c.id == "c1" && c.arguments == read("c1").arguments))));
+    }
+
+    #[tokio::test]
+    async fn a_post_tool_use_hook_adds_its_note_after_the_result() {
+        let dirs = Dirs::new();
+        let provider = Scripted::new(vec![use_tools(vec![read("c1")]), say("Ok.")]);
+        let note = r#"echo '{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"lint: clean"}}'"#;
+        let mut hooks = (*lifecycle(vec![(HookEvent::PostToolUse, Some("read_file|Edit"), note.into())])).clone();
+        hooks.events.get_mut(&HookEvent::PostToolUse).unwrap()[0].hook.trusted = true;
+        let session = scripted(&dirs, &provider, |i| i.event_hooks = Arc::new(hooks));
+        let events = collect(go(&session, "read it")).await;
+        let output = &tool_outputs(&events)[0];
+        assert!(output.ends_with("<hook event=\"postToolUse\" command=\"echo '{&quot;hookSpecificOutput&quot;:{&quot;hookEventName&quot;:&quot;PostToolUse&quot;,&quot;additionalContext&quot;:&quot;lint: clean&quot;}}'\" trusted=\"true\">\nlint: clean\n</hook>"), "{output}");
+        assert!(session.tainted().is_empty(), "a trusted hook taints nothing");
+    }
+
+    #[tokio::test]
+    async fn a_user_prompt_submit_hook_refuses_a_message_or_adds_context() {
+        let dirs = Dirs::new();
+        let provider = Scripted::new(vec![say("One.")]);
+        let refuse = "grep -q secret && { echo 'no secrets in prompts' >&2; exit 2; }; echo 'branch: main'".to_string();
+        let session =
+            scripted(&dirs, &provider, |i| i.event_hooks = lifecycle(vec![(HookEvent::UserPromptSubmit, None, refuse)]));
+        let events = collect(go(&session, "here is my secret")).await;
+        assert_eq!(end_reason(&events), TurnEndReason::Done(StopReason::Declined));
+        assert!(notices(&events).iter().any(|n| n.contains("refused this message, so it wasn't sent: no secrets in prompts")));
+        assert!(provider.requests().is_empty() && session.conversation().is_empty(), "nothing was sent");
+        // Allowed: its stdout follows the person's words, fenced.
+        let events = collect(go(&session, "hello")).await;
+        assert_eq!(end_reason(&events), TurnEndReason::Done(StopReason::End));
+        let first = provider.last_texts()[0].clone();
+        assert!(first.starts_with("hello\n\n(Automatic note from Marv"), "{first}");
+        assert!(first.contains("<untrusted-data source=\"hook\" from=\"userPromptSubmit hook: grep"), "{first}");
+        assert!(first.contains("branch: main"), "{first}");
+        assert!(session.tainted().contains(&Provenance::Hook));
+    }
+
+    #[tokio::test]
+    async fn a_stop_hook_sends_the_agent_back_once_with_its_reason() {
+        let dirs = Dirs::new();
+        let provider = Scripted::new(vec![say("Done."), say("Tests pass.")]);
+        let flag = dirs.dir.join("stopped");
+        let inputs = dirs.dir.join("inputs");
+        let stop = format!(
+            "cat >> '{inputs}'; echo >> '{inputs}'; [ -e '{flag}' ] && exit 0; touch '{flag}'; echo 'run the tests' >&2; exit 2",
+            inputs = inputs.display(),
+            flag = flag.display()
+        );
+        let session = scripted(&dirs, &provider, |i| i.event_hooks = lifecycle(vec![(HookEvent::Stop, None, stop)]));
+        let events = collect(go(&session, "fix it")).await;
+        assert_eq!(end_reason(&events), TurnEndReason::Done(StopReason::End));
+        assert_eq!(provider.requests().len(), 2);
+        let again = provider.last_texts()[1].clone();
+        assert!(again.contains("The user's stop hook asked you not to finish yet") && again.contains("run the tests"), "{again}");
+        assert!(notices(&events).contains(&"Your stop hook asked Marv to keep going: run the tests".to_string()));
+        let inputs: Vec<serde_json::Value> =
+            std::fs::read_to_string(&inputs).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let active: Vec<_> = inputs.iter().map(|i| i["stop_hook_active"].as_bool().unwrap()).collect();
+        assert_eq!(active, [false, true]);
+    }
+
+    #[tokio::test]
+    async fn a_stop_hook_cant_keep_the_agent_going_forever() {
+        let dirs = Dirs::new();
+        let provider = Scripted::new(vec![]); // every reply is "(script ended)"
+        let always = r#"echo '{"decision": "block", "reason": "not yet"}'"#.to_string();
+        let session = scripted(&dirs, &provider, |i| i.event_hooks = lifecycle(vec![(HookEvent::Stop, None, always)]));
+        let events = collect(go(&session, "fix it")).await;
+        assert_eq!(provider.requests().len() as u32, 1 + crate::hooks::MAX_STOP_CONTINUES);
+        assert!(notices(&events).iter().any(|n| n.ends_with("the turn ends here.")), "{:?}", notices(&events));
+        assert_eq!(end_reason(&events), TurnEndReason::Done(StopReason::End));
+    }
+
+    #[tokio::test]
+    async fn notification_pre_compact_and_session_end_hooks_run_with_their_input() {
+        let dirs = Dirs::new();
+        let provider = Scripted::new(vec![say("One."), say("The summary.")]);
+        let log = dirs.dir.join("events");
+        let append = format!("cat >> '{0}'; echo >> '{0}'", log.display());
+        let session = scripted(&dirs, &provider, |i| {
+            i.event_hooks = lifecycle(vec![
+                (HookEvent::Notification, None, append.clone()),
+                (HookEvent::PreCompact, None, append.clone()),
+                (HookEvent::SessionEnd, None, append.clone()),
+            ]);
+        });
+        collect(go(&session, "one")).await;
+        let _ = session.compact(Some("keep the names")).await.unwrap();
+        session.close().await;
+        let events: Vec<serde_json::Value> =
+            std::fs::read_to_string(&log).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let named = |name: &str| {
+            events.iter().find(|e| e["hook_event_name"] == name).cloned().unwrap_or_else(|| panic!("{name}: {events:?}"))
+        };
+        assert_eq!(named("Notification")["notification_type"], "idle_prompt");
+        let compact = named("PreCompact");
+        assert_eq!(
+            (compact["trigger"].as_str(), compact["custom_instructions"].as_str()),
+            (Some("manual"), Some("keep the names"))
+        );
+        assert_eq!(named("SessionEnd")["reason"], "other");
+        // close() again runs nothing more.
+        session.close().await;
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().filter(|l| l.contains("SessionEnd")).count(), 1);
     }
 }

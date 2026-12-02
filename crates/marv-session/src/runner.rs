@@ -89,11 +89,70 @@ pub struct SessionToolRunner {
     /// Nested instruction files this agent's conversation has had (#62): a read_file, edit_file or write_file result
     /// in a folder with its own `AGENTS.md` gets it as a note, once. None: never.
     pub nested: Option<Arc<crate::instructions::NestedInstructions>>,
+    /// The user's preToolUse and postToolUse hooks (#304; `subagent: true` in their input for a subagent's calls).
+    /// None: none run.
+    pub hooks: Option<crate::event_hooks::EventHooks>,
 }
 
 impl SessionToolRunner {
     pub fn new(ctx: ToolContext, tools: Arc<Vec<ToolRef>>) -> Self {
-        Self { ctx, tools, rewritten: Mutex::default(), nested: None }
+        Self { ctx, tools, rewritten: Mutex::default(), nested: None, hooks: None }
+    }
+
+    /// The user's preToolUse hooks on `call` (#304): `Err` with the model's result when one blocked it, else what they
+    /// said about asking. The arguments go to the hooks parsed, never written back into the call (prompt cache).
+    async fn pre_tool_use(
+        &self,
+        call: &ToolCall,
+        cancel: &CancellationToken,
+    ) -> Result<marv_tools::HookPermission, Box<ToolRun>> {
+        use crate::event_hooks::{blocked_call, fields, tool_input};
+        use crate::hooks::HookEvent;
+        let Some(hooks) = self.hooks.as_ref().filter(|h| h.has(HookEvent::PreToolUse, Some(&call.name))) else {
+            return Ok(marv_tools::HookPermission::None);
+        };
+        let input = fields([("tool_name", call.name.clone().into()), ("tool_input", tool_input(&call.arguments))]);
+        let outcome = hooks.run(HookEvent::PreToolUse, Some(&call.name), input, cancel).await;
+        hooks.tell(&outcome.notes);
+        let Some(block) = &outcome.block else { return Ok(outcome.permission) };
+        // The reason is the hook's output: fenced unless the hook is trusted, and the session is tainted by it.
+        if outcome.taints() {
+            self.ctx.taint.mark(Provenance::Hook);
+        }
+        let mut result = ToolOutput::error(blocked_call(block));
+        result.summary = "blocked by a hook".into();
+        let mut run = tool_run_from(ToolOutcome { result, label: call.name.clone() }, None);
+        self.ctx.secrets.redact_in(&mut run.result.output);
+        Err(Box::new(run))
+    }
+
+    /// The user's postToolUse hooks after `call` ran (#304): what they said, for the model, after the result.
+    async fn post_tool_use(&self, call: &ToolCall, run: &mut ToolRun, cancel: &CancellationToken) {
+        use crate::event_hooks::{after_call, fields, tool_input};
+        use crate::hooks::HookEvent;
+        let Some(hooks) = self.hooks.as_ref().filter(|h| h.has(HookEvent::PostToolUse, Some(&call.name))) else { return };
+        // Only a call that ran: not one declined, stopped or invalid.
+        if run.declined || run.invalid.is_some() || run.approval == ApprovalRecord::Interrupted {
+            return;
+        }
+        let response = serde_json::json!({"output": run.result.output, "is_error": run.result.is_error});
+        let input = fields([
+            ("tool_name", call.name.clone().into()),
+            ("tool_input", tool_input(&call.arguments)),
+            ("tool_response", response),
+        ]);
+        let outcome = hooks.run(HookEvent::PostToolUse, Some(&call.name), input, cancel).await;
+        hooks.tell(&outcome.notes);
+        let said: Vec<_> = outcome.context.iter().filter(|s| !s.text.trim().is_empty()).collect();
+        if said.is_empty() {
+            return;
+        }
+        if outcome.taints() {
+            self.ctx.taint.mark(Provenance::Hook);
+        }
+        let mut note = after_call(&said);
+        self.ctx.secrets.redact_in(&mut note);
+        run.result.output = format!("{}\n\n{note}", run.result.output);
     }
 
     /// The nested instruction files' note for a read_file, edit_file or write_file that worked (#62). The path is
@@ -139,7 +198,12 @@ impl ToolRunner for SessionToolRunner {
 
     async fn run(&self, call: ToolCall, cancel: CancellationToken) -> Result<ToolRun, MarvError> {
         let mut ctx = self.ctx.clone();
-        ctx.cancel = cancel;
+        // Whatever an earlier context said (a subagent's is copied from its `agent` call's): only this call's hooks.
+        ctx.hook_permission = match self.pre_tool_use(&call, &cancel).await {
+            Ok(permission) => permission,
+            Err(blocked) => return Ok(*blocked),
+        };
+        ctx.cancel = cancel.clone();
         let outcome = marv_tools::run_tool(&call, &ctx, &self.tools).await;
         let mut note = self.rewritten.lock().unwrap_or_else(|e| e.into_inner()).remove(&call.id);
         if let Some(nested) = self.nested_note(&call, &outcome) {
@@ -148,7 +212,9 @@ impl ToolRunner for SessionToolRunner {
                 None => nested,
             });
         }
-        Ok(tool_run_from(outcome, note.as_deref()))
+        let mut run = tool_run_from(outcome, note.as_deref());
+        self.post_tool_use(&call, &mut run, &cancel).await;
+        Ok(run)
     }
 }
 
@@ -305,6 +371,9 @@ pub struct SessionAgentHost {
     pub mesh: Option<crate::mesh::MeshAccess>,
     /// The session offers web_fetch (`SessionOptions::web`): a subagent never gets it where its parent doesn't.
     pub web: bool,
+    /// The user's lifecycle hooks (#304): a subagent's calls go past preToolUse and postToolUse like the main
+    /// agent's, and its end past subagentStop. None: none.
+    pub hooks: Option<crate::event_hooks::EventHooks>,
 }
 
 impl SessionAgentHost {
