@@ -18,6 +18,7 @@
 
 pub mod agents;
 pub mod approvals;
+pub mod background;
 pub mod checkpoints;
 pub mod checks;
 pub mod commands;

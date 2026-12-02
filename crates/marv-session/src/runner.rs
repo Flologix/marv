@@ -326,7 +326,9 @@ pub trait SubagentSink: Send + Sync {
     fn event(&self, call_id: &str, event: &LoopEvent);
 }
 
-/// What the `agent` tool needs from the session (Marv's `AgentHost` object built in `runTurn`).
+/// What the `agent` tool needs from the session (Marv's `AgentHost` object built in `runTurn`). Cloned for a background
+/// subagent's own task (#319): every field is shared or cheap.
+#[derive(Clone)]
 pub struct SessionAgentHost {
     pub agents: Arc<Vec<AgentType>>,
     /// Shown to the subagent ("~/Projects/app").
@@ -351,6 +353,8 @@ pub struct SessionAgentHost {
     /// The session offers web_fetch and web_search (`SessionOptions::web`): a subagent never gets them where its parent
     /// doesn't.
     pub web: bool,
+    /// #319: the session's subagents (ids, background runs, kept conversations), shared by every turn.
+    pub subagents: crate::background::Subagents,
 }
 
 impl SessionAgentHost {
@@ -379,6 +383,14 @@ impl AgentHost for SessionAgentHost {
 
     async fn run(&self, input: &AgentInput, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         crate::subagent::run_subagent(self, input, ctx).await
+    }
+
+    async fn start(&self, input: &AgentInput, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        crate::subagent::start_subagent(self, input, ctx).await
+    }
+
+    async fn send(&self, id: &str, message: &str, background: bool, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        crate::subagent::send_to_subagent(self, id, message, background, ctx).await
     }
 }
 

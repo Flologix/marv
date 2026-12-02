@@ -73,7 +73,9 @@ pub fn examples() -> Vec<Example> {
         ex("exit_plan", json!({"plan": "Add a cache.\n\n1. Read src/db.rs\n2. Add src/cache.rs"})),
         ex("agent", json!({"description": "find the bug", "prompt": "Find it."})),
         ex("agent", json!({"description": "fix the bug", "prompt": "Fix it.", "isolation": "worktree"})),
+        ex("agent", json!({"description": "side question", "prompt": "Find it.", "type": "explore", "run_in_background": true})),
         ex("recall", json!({"page": 1})),
+        ex("send_to_agent", json!({"id": "agent-1", "message": "And the tests?"})),
     ]
 }
 

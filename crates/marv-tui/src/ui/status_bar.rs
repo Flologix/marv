@@ -28,6 +28,21 @@ use unicode_width::UnicodeWidthStr;
 use super::theme;
 use crate::view::{StatusInfo, Totals};
 
+/// #319: the most background-subagent chips drawn above the prompt (Marv runs at most 4 at once).
+pub const MAX_AGENT_CHIPS: usize = 4;
+
+/// #319: a running background subagent's chip, one line above the prompt: ` ◇ agent-2 · explore · … · grep foo`,
+/// cut to the width. `/agents` lists them (and stops one).
+pub fn agent_chip(line: &str, width: u16) -> Line<'static> {
+    super::select::truncate_end(
+        Line::from(vec![
+            Span::styled(" ◇ ", Style::new().fg(theme::ACCENT)),
+            Span::styled(printable(line), Style::new().fg(theme::DIM)),
+        ]),
+        width,
+    )
+}
+
 /// #303: what the bar says while the session is in plan mode.
 pub const PLAN_MODE: &str = "plan mode";
 
@@ -319,6 +334,7 @@ mod tests {
             processes: 0,
             style: None,
             plan: false,
+            agents: Vec::new(),
         };
         let idle = StatusBar { info: Some(&info), ..Default::default() };
         assert_eq!(idle.left().to_string(), "yolo · /help · PgUp/PgDn · ctrl+c exit");

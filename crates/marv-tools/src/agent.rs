@@ -12,6 +12,9 @@
 //! - The preview makes every check `run_subagent` makes, so the user is never asked to approve one that can't run;
 //!   it warns that uncommitted changes won't be in the worktree.
 //! - Port note: the subagent's taint starts as the parent's (`TaintState::for_subagent`), without its approvals.
+//! - marv-rs #319: `run_in_background` returns at once with the subagent's id; its report reaches the main agent at a
+//!   later step boundary (`marv_agent::background`). Every subagent has an id its report names, and
+//!   [`crate::send_to_agent`] continues one with its context.
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -40,6 +43,9 @@ pub struct AgentInput {
     pub description: String,
     pub prompt: String,
     pub isolation: Option<Isolation>,
+    /// #319: start it and return at once; its report arrives later as a message.
+    #[serde(default)]
+    pub run_in_background: bool,
 }
 
 /// "general-purpose · Task 2: parser errors" (Marv's `agentLabel`, src/agent.ts).
@@ -55,8 +61,12 @@ pub const EXPLORE_SENTENCE: &str = " To search the code or answer a question abo
 /// (`crates/marv-cli/tests/oracle_rewording.rs` checks that this ends with it).
 pub const AGENT_DESCRIPTION: &str = concat!(
     "Hand a self-contained task to a subagent: a separate agent with a fresh context and its own tools, which does the task and returns only its final report. Several agent calls in a row run in parallel (up to 4 at once). The available types are listed in the system prompt.",
+    " Use one when the work branches off: a side question while you're mid-task (explore, in the background, and keep working), several independent asks (one each, in parallel), \"try A and B\" (two worktree agents, then compare), or a search that would touch many files. Not for a single file, a quick lookup, or anything that needs this conversation's context.",
     " To search the code or answer a question about it, use type \"explore\": it reads and searches only, so its results come back without filling your context."
 );
+
+/// #319: the sentence on divergence the oracle drops (`marv_oracle::runner::MARV_RS_TEXT`), as in [`AGENT_DESCRIPTION`].
+pub const DIVERGENCE_SENTENCE: &str = " Use one when the work branches off: a side question while you're mid-task (explore, in the background, and keep working), several independent asks (one each, in parallel), \"try A and B\" (two worktree agents, then compare), or a search that would touch many files. Not for a single file, a quick lookup, or anything that needs this conversation's context.";
 
 pub struct Agent;
 
@@ -77,7 +87,8 @@ impl Tool for Agent {
                 "type": {"type": "string", "description": "The agent type, from the list in the system prompt. Default \"general-purpose\"."},
                 "description": {"type": "string", "minLength": 1, "maxLength": MAX_DESCRIPTION_CHARS, "description": "A short name for the task, 3-5 words, e.g. \"Task 2: parser errors\"."},
                 "prompt": {"type": "string", "minLength": 1, "description": "The complete task. The subagent sees nothing else: include the goal, the relevant files, constraints, and what to report back."},
-                "isolation": {"type": "string", "enum": ["worktree"], "description": "Run it in its own git worktree on a new branch, so it can change files and build while other agents do too. You merge its branch afterwards."}
+                "isolation": {"type": "string", "enum": ["worktree"], "description": "Run it in its own git worktree on a new branch, so it can change files and build while other agents do too. You merge its branch afterwards."},
+                "run_in_background": {"type": "boolean", "description": "Return at once with the subagent's id and keep working; its report arrives as a message when it finishes."}
             },
             "required": ["description", "prompt"],
             "additionalProperties": false
@@ -130,7 +141,7 @@ impl Tool for Agent {
 
     async fn run(&self, input: &AgentInput, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let host = ctx.agent_host.as_ref().ok_or_else(|| ToolError::new(NO_SUBAGENTS))?;
-        host.run(input, ctx).await
+        if input.run_in_background { host.start(input, ctx).await } else { host.run(input, ctx).await }
     }
 }
 
@@ -140,7 +151,13 @@ mod tests {
 
     #[test]
     fn asks_only_for_a_worktree_and_labels_by_type() {
-        let mut input = AgentInput { agent_type: None, description: "Task 2".into(), prompt: "do it".into(), isolation: None };
+        let mut input = AgentInput {
+            agent_type: None,
+            description: "Task 2".into(),
+            prompt: "do it".into(),
+            isolation: None,
+            run_in_background: false,
+        };
         assert_eq!(Agent.label(&input), "general-purpose · Task 2");
         assert_eq!(Agent.needs_approval(&input), Some(false));
         input.isolation = Some(Isolation::Worktree);

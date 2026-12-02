@@ -464,6 +464,7 @@ fn status(model: &str) -> StatusInfo {
         processes: 0,
         style: None,
         plan: false,
+        agents: Vec::new(),
     }
 }
 

@@ -275,7 +275,27 @@ agent {"description":"fix the bug","isolation":"worktree","prompt":"Fix it."}
   subagent of woken     -         -         -         -
   subagent of radio     -         -         -         -
 
+agent {"description":"side question","prompt":"Find it.","run_in_background":true,"type":"explore"}
+  person                runs      runs      runs      runs
+  headless              runs      runs      runs      runs
+  woken                 runs      runs      runs      runs
+  radio                 runs      runs      runs      runs
+  subagent              -         -         -         -
+  subagent of headless  -         -         -         -
+  subagent of woken     -         -         -         -
+  subagent of radio     -         -         -         -
+
 recall {"page":1}
+  person                runs      runs      runs      runs
+  headless              runs      runs      runs      runs
+  woken                 runs      runs      runs      runs
+  radio                 runs      runs      runs      runs
+  subagent              -         -         -         -
+  subagent of headless  -         -         -         -
+  subagent of woken     -         -         -         -
+  subagent of radio     -         -         -         -
+
+send_to_agent {"id":"agent-1","message":"And the tests?"}
   person                runs      runs      runs      runs
   headless              runs      runs      runs      runs
   woken                 runs      runs      runs      runs
@@ -557,7 +577,27 @@ agent {"description":"fix the bug","isolation":"worktree","prompt":"Fix it."}
   subagent of woken     -         -         -         -
   subagent of radio     -         -         -         -
 
+agent {"description":"side question","prompt":"Find it.","run_in_background":true,"type":"explore"}
+  person                runs      runs      runs      runs
+  headless              runs      runs      runs      runs
+  woken                 runs      runs      runs      runs
+  radio                 runs      runs      runs      runs
+  subagent              -         -         -         -
+  subagent of headless  -         -         -         -
+  subagent of woken     -         -         -         -
+  subagent of radio     -         -         -         -
+
 recall {"page":1}
+  person                runs      runs      runs      runs
+  headless              runs      runs      runs      runs
+  woken                 runs      runs      runs      runs
+  radio                 runs      runs      runs      runs
+  subagent              -         -         -         -
+  subagent of headless  -         -         -         -
+  subagent of woken     -         -         -         -
+  subagent of radio     -         -         -         -
+
+send_to_agent {"id":"agent-1","message":"And the tests?"}
   person                runs      runs      runs      runs
   headless              runs      runs      runs      runs
   woken                 runs      runs      runs      runs

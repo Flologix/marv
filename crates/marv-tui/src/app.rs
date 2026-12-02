@@ -1970,6 +1970,14 @@ impl App {
                 && area.height > header + panel_height + 2,
         );
         let panel_height = panel_height + strip_height;
+        // #319: a chip per running background subagent, above the prompt (like the strip, not over setup or a picker).
+        let chips = if self.setup.is_none() && self.picker.is_none() {
+            self.status.agents.iter().take(status_bar::MAX_AGENT_CHIPS).cloned().collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let chips_height = (chips.len() as u16).min(area.height.saturating_sub(header + panel_height + 2));
+        let panel_height = panel_height + chips_height;
         // The plan sits between the transcript and the panel (in a subagent's view too: it's the main agent's plan).
         let plan = if area.height >= PLAN_MIN_WINDOW { plan_view::render(self.plan.as_deref(), width) } else { Vec::new() };
         let plan_height = (plan.len() as u16).min(area.height.saturating_sub(header + panel_height + 1));
@@ -2016,6 +2024,10 @@ impl App {
             buf.set_line(panel.x, panel.y, &line, panel.width);
         }
         let panel = Rect { y: panel.y + strip_height, height: panel.height - strip_height, ..panel };
+        for (row, line) in chips.iter().take(chips_height as usize).enumerate() {
+            buf.set_line(panel.x, panel.y + row as u16, &status_bar::agent_chip(line, panel.width), panel.width);
+        }
+        let panel = Rect { y: panel.y + chips_height, height: panel.height - chips_height, ..panel };
         let queue_height = queue_height.min(panel.height.saturating_sub(1));
         for (row, line) in queue.iter().take(queue_height as usize).enumerate() {
             buf.set_line(panel.x, panel.y + row as u16, line, panel.width);
@@ -2356,6 +2368,7 @@ mod tests {
                 processes: 0,
                 style: None,
                 plan: false,
+                agents: Vec::new(),
             },
             splash_ms,
             render: Default::default(),
@@ -3603,6 +3616,23 @@ mod tests {
         let before = h.calls().len();
         h.advance(5_000);
         assert_eq!(h.calls().len(), before, "closed: no more refreshes");
+    }
+
+    /// #319: a chip per running background subagent above the prompt; gone once it isn't listed.
+    #[test]
+    fn background_subagents_show_as_chips_above_the_prompt() {
+        let mut h = harness();
+        let agents = vec![
+            "agent-1 · explore · side question · shared folder · 2 tools · grep milk".to_string(),
+            "agent-2 · general-purpose · try B\u{1b}[31m · starting…".to_string(),
+        ];
+        h.event(UiEvent::StatusInfo(StatusInfo { agents, ..options(0).status }));
+        let frame = h.frame();
+        assert!(frame.contains("◇ agent-1 · explore · side question · shared folder · 2 tools · grep milk"), "{frame}");
+        assert!(frame.contains("◇ agent-2 · general-purpose · try B"), "{frame}");
+        assert!(!frame.contains('\u{1b}'), "the model's words go through printable()");
+        h.event(UiEvent::StatusInfo(options(0).status));
+        assert!(!h.frame().contains("◇ agent-1"));
     }
 
     #[test]

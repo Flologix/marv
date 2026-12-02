@@ -22,7 +22,7 @@ Marv is written in Rust and ships as one static binary. Nothing else runs it: no
 - **Output styles: not just code.** `/style general` turns Marv into a research and writing agent: it answers first, cites its sources with links, writes documents you can open, and stops assuming there's a repository to test. `/style explain` teaches as it works, saying why and adding short insights. Write your own as Markdown in `~/.marv/styles/` or `.marv/styles/` (Claude Code's output-style format); `"style"` in the config or `marv -p --style` picks one at start. See [Output styles](#output-styles).
 - **Skills.** Drop a `SKILL.md` into `.marv/skills/` (or `~/.marv/skills/`) and Marv loads it when a task matches, or run it yourself with `/<skill-name>`.
 - **GitHub with your `gh` login.** If you use the GitHub CLI, Marv runs it for you, outside the sandbox: reading PRs, CI runs and issues just works, anything that changes GitHub asks first, and `gh auth` and friends never run. See [Connect GitHub](#connect-github).
-- **Subagents.** Marv can hand a task to a fresh agent with its own context, which reports back when it's done, so the files it read don't fill up the conversation. Several can run in parallel, each in its own git worktree if they change files. Click one to watch its own transcript live. Agent types are Markdown files, compatible with Claude Code's.
+- **Subagents.** Marv can hand a task to a fresh agent with its own context, which reports back when it's done, so the files it read don't fill up the conversation. Several can run in parallel, each in its own git worktree if they change files. Marv starts them on its own when a request branches off (a side question mid-task, several separate asks), and can run one in the background and keep working: its report arrives at Marv's next step, or with your next message, and a line above the prompt shows each one running. Marv can ask a finished one a follow-up (`send_to_agent`) without starting over. Click one to watch its own transcript live. Agent types are Markdown files, compatible with Claude Code's.
 - **The mesh.** Sandboxed agents can talk to each other, to other Marvs on your machine, to agents in [Herdr](https://herdr.dev) panes, and to Claude Code or opencode, over wires you approve. Nothing is wired by default. The opt-in [radio](#the-radio-who-else-is-up) shows your other Marvs above the prompt, passes short messages between them, and lets one ask another to do something (`/ask`) and report back. See [The mesh](#the-mesh-talking-to-other-agents).
 - **Memory.** Marv remembers your preferences and project facts across sessions. Every change it makes to its memory needs your approval.
 - **Sessions.** Every conversation is saved; `marv -c` continues the last one, `/resume` picks an earlier one.
@@ -189,7 +189,7 @@ Sandboxed reads, edits and test runs go ahead on their own; a commit, the networ
 | `/config` | Show the current configuration |
 | `/think` | Let thinking models reason before answering: on by default (`/think on`, `/think off`) |
 | `/skills` | List available skills; run one with `/<skill-name> <request>` |
-| `/agents` | List the subagent types Marv can start |
+| `/agents` | List the subagent types Marv can start, and this session's subagents (`/agents stop <id>` stops a running one) |
 | `/memory` | Show what Marv remembers |
 | `/remember` | Save a note to memory (`/remember <note>`, or `/remember project: <note>`) |
 | `/forget` | Remove a memory (`/forget <text from it>`) |

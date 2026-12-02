@@ -39,6 +39,7 @@ pub mod registry;
 pub mod relay;
 pub mod repair;
 pub mod schema_repair;
+pub mod send_to_agent;
 pub mod serve;
 pub mod shown;
 pub mod skill;

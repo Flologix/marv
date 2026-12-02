@@ -15,19 +15,25 @@
 //! its prompt is built once, so its cache holds. Nested files come on demand as for the main agent, from a fresh
 //! record (its context starts empty: a file the main agent already had is news to it). In a worktree, the nested
 //! files are the worktree's.
+//!
+//! marv-rs #319: every subagent has an id its report names, and its conversation is kept for the session
+//! ([`crate::background::Subagents`]), so `send_to_agent` can continue it. `run_in_background` starts one on its own
+//! task under the session's stop ([`start_subagent`]); its report reaches the main loop at a later step boundary.
+//! [`send_to_subagent`] queues a message for a running one or resumes a finished one.
 
 use std::panic::AssertUnwindSafe;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::{FutureExt, StreamExt};
-use marv_agent::{AgentOptions, History, LoopEvent, run_agent};
-use marv_core::{ChatTurn, StopReason};
+use marv_agent::{AgentOptions, LoopEvent, run_agent};
+use marv_core::StopReason;
 use marv_tools::agent::{AgentInput, Isolation};
 use marv_tools::output::cut_for_call;
 use marv_tools::{AgentProgress, ApprovalRequest, Approver, Decision, Preview, ToolContext, ToolError, ToolOutput, ToolRef};
 
 use crate::agents::{AgentType, SUBAGENT_TOOLS, find_agent};
+use crate::background::{FollowUp, Launch, MAX_BACKGROUND};
 use crate::paths::{home_dir, shorten_home};
 use crate::prompt::{Listed, SubagentPromptInput, subagent_prompt};
 use crate::runner::{SessionAgentHost, SessionApprover, SessionToolRunner};
@@ -46,9 +52,9 @@ pub use marv_tools::agent::{NO_SUBAGENTS, NO_WORKTREES};
 pub fn stopped_text(reason: &str) -> String {
     match reason {
         "aborted" => "Interrupted by the user before it finished.".into(),
-        // Its history is gone once it ends, so "continue" can't resume it.
+        // No "continue" (the main agent's word for its own limit): send_to_agent goes on with its context (#319).
         "max_steps" => format!(
-            "It hit its {SUBAGENT_MAX_STEPS}-step limit before finishing. To go on, start a new subagent with what remains."
+            "It hit its {SUBAGENT_MAX_STEPS}-step limit before finishing. To go on, send_to_agent it what remains, or start a new subagent with it."
         ),
         "length" => "Its last reply was cut off by the model's output limit.".into(),
         "time_limit" => "The run's time limit was reached before it finished.".into(),
@@ -286,6 +292,9 @@ pub async fn preview(host: &SessionAgentHost, input: &AgentInput, ctx: &ToolCont
 struct Tally {
     call_id: Option<String>,
     sink: Arc<dyn crate::runner::SubagentSink>,
+    /// Its id and the session's registry, which shows a background subagent's line (#319).
+    id: String,
+    subagents: crate::background::Subagents,
     /// "worktree marv/x-1a2b" or "shared folder".
     place: String,
     tool_count: usize,
@@ -300,6 +309,7 @@ impl Tally {
         let line =
             format!("{} · {} · {}", self.place, plural(self.tool_count, "tool"), self.current.as_deref().unwrap_or("thinking…"));
         let steps = self.steps[self.steps.len().saturating_sub(MAX_STEPS_KEPT)..].to_vec();
+        self.subagents.progress(&self.id, &line);
         self.sink.progress(id, AgentProgress { line, steps });
     }
 }
@@ -316,17 +326,156 @@ fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "it panicked".into())
 }
 
-/// Runs a subagent (Marv's `runSubagent`): resolves its type, makes the worktree, runs `marv_agent::run_agent` with
-/// `SUBAGENT_MAX_STEPS`, forwards every loop event to the host's sink (`SessionEvent::Subagent`), reports progress,
-/// finishes the worktree however it ended, and returns [`subagent_report`].
+/// Runs a subagent (Marv's `runSubagent`) and waits for it: registers it ([`crate::background::Subagents::start`],
+/// under the turn's stop), then [`run_launch`].
 pub async fn run_subagent(host: &SessionAgentHost, input: &AgentInput, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
     let agent_type = resolve_type(&host.agents, input.agent_type.as_deref())?;
+    let launch = host.subagents.start(input, &format!("{} · {}", agent_type.name, input.description), false, &ctx.cancel);
+    Ok(run_waited(host, launch, ctx).await)
+}
+
+/// [`run_launch`] for a caller that waits on it: the registry learns it finished, and the report is the result.
+async fn run_waited(host: &SessionAgentHost, launch: Launch, ctx: &ToolContext) -> ToolOutput {
+    let id = launch.id.clone();
+    let (report, taint) = run_launch(host, launch, ctx).await;
+    host.subagents.finished(&id, taint, None);
+    report
+}
+
+/// #319: starts a subagent in the background and returns at once with its id. It runs on its own task under the
+/// session's stop (Esc stops the turn, not it), without the turn's checkpoint (/undo covers what a turn did, and it
+/// may outlive the turn: a worktree is the way to keep its changes apart), and its report goes to the main loop at a
+/// later step boundary.
+pub async fn start_subagent(host: &SessionAgentHost, input: &AgentInput, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+    let agent_type = resolve_type(&host.agents, input.agent_type.as_deref())?;
+    if host.subagents.background_running() >= MAX_BACKGROUND {
+        return Err(ToolError::new(format!(
+            "{MAX_BACKGROUND} background subagents are running already: wait for a report, or run this one without run_in_background."
+        )));
+    }
+    let label = format!("{} · {}", agent_type.name, input.description);
+    let launch = host.subagents.start(input, &label, true, &host.subagents.cancel);
+    let id = launch.id.clone();
+    spawn_background(host, launch, ctx);
+    let mut out = ToolOutput::ok(
+        format!(
+            "Started {id} ({label}) in the background. Its report will arrive as a message when it finishes: carry on with your own work meanwhile, and don't wait or poll for it."
+        ),
+        format!("started {id} in the background"),
+    );
+    out.provenance = marv_core::Provenance::Marv;
+    Ok(out)
+}
+
+/// #319 (`send_to_agent`): `message` for subagent `id`. A running one reads it at its next step; a finished one
+/// carries on from its kept conversation, waited on or (`background`) like [`start_subagent`].
+pub async fn send_to_subagent(
+    host: &SessionAgentHost,
+    id: &str,
+    message: &str,
+    background: bool,
+    ctx: &ToolContext,
+) -> Result<ToolOutput, ToolError> {
+    if background && host.subagents.background_running() >= MAX_BACKGROUND {
+        return Err(ToolError::new(format!(
+            "{MAX_BACKGROUND} background subagents are running already: wait for a report, or send this without run_in_background."
+        )));
+    }
+    let parent = if background { host.subagents.cancel.clone() } else { ctx.cancel.clone() };
+    match host.subagents.follow_up(id, message, background, &parent).map_err(ToolError::new)? {
+        FollowUp::Queued => {
+            let mut out = ToolOutput::ok(
+                format!("{id} is still running: it reads your message at its next step."),
+                format!("queued for {id}"),
+            );
+            out.provenance = marv_core::Provenance::Marv;
+            Ok(out)
+        }
+        FollowUp::Resume(launch) if background => {
+            spawn_background(host, launch, ctx);
+            let mut out = ToolOutput::ok(
+                format!("{id} carries on in the background. Its report will arrive as a message when it finishes."),
+                format!("{id} carries on in the background"),
+            );
+            out.provenance = marv_core::Provenance::Marv;
+            Ok(out)
+        }
+        FollowUp::Resume(launch) => Ok(run_waited(host, launch, ctx).await),
+    }
+}
+
+/// Runs `launch` on its own task; its report goes to the session's [`marv_agent::background::BackgroundReports`] as
+/// Marv's note. However it ends (a panic too), a report goes, so a run waiting for it (`marv -p`) never hangs.
+fn spawn_background(host: &SessionAgentHost, launch: Launch, ctx: &ToolContext) {
+    let host = host.clone();
+    let mut ctx = ctx.clone();
+    ctx.checkpoint = None;
+    host.subagents.reports.started();
+    tokio::spawn(async move {
+        let (id, label) = (launch.id.clone(), launch.label.clone());
+        let (output, taint) = match AssertUnwindSafe(run_launch(&host, launch, &ctx)).catch_unwind().await {
+            Ok((report, taint)) => (report.output, taint),
+            Err(panic) => (
+                format!("[{}]", from_marv(&format!("It stopped on an error: {}", panic_text(panic.as_ref())))),
+                Arc::new(ctx.taint.for_subagent()),
+            ),
+        };
+        host.subagents.finished(&id, taint, Some(background_note(&id, &label, &output)));
+    });
+}
+
+/// How a background subagent's report reaches the main agent: Marv's line naming it, then the report as the
+/// subagent's tool result would have been (its text fenced if it read outside text, Marv's lines marked).
+pub fn background_note(id: &str, label: &str, report: &str) -> String {
+    format!("[{}]\n{report}", from_marv(&format!("background subagent {id} ({label}) finished. Its report:")))
+}
+
+/// The line every report ends with: its id, and whether `send_to_agent` can continue it.
+fn id_line(id: &str, worktree: bool) -> String {
+    if worktree {
+        format!("[{}]", from_marv(&format!("this was subagent {id}.")))
+    } else {
+        format!("[{}]", from_marv(&format!("this was subagent {id}; send_to_agent can ask it more, with its context.")))
+    }
+}
+
+/// One run of a registered subagent (a first run or a follow-up): resolves its type, makes the worktree, runs
+/// `marv_agent::run_agent` with `SUBAGENT_MAX_STEPS` on its kept conversation, forwards every loop event to the host's
+/// sink (`SessionEvent::Subagent`), reports progress, finishes the worktree however it ended,
+/// and returns [`subagent_report`] with its id line, and its taint (kept for a follow-up). The caller tells the
+/// registry it finished.
+async fn run_launch(host: &SessionAgentHost, launch: Launch, ctx: &ToolContext) -> (ToolOutput, Arc<marv_sandbox::TaintState>) {
+    let mut ctx = ctx.clone();
+    ctx.cancel = launch.cancel.clone();
+    let ctx = &ctx;
+    let input = &launch.input;
+    let worktree_asked = input.isolation == Some(Isolation::Worktree);
+    let child_taint = Arc::new(ctx.taint.for_subagent());
+    let mut report = match resolve_type(&host.agents, input.agent_type.as_deref()) {
+        Ok(agent_type) => run_body(host, &launch, ctx, agent_type, &child_taint).await,
+        Err(e) => ToolOutput::error(e.0),
+    };
+    report.output = format!("{}\n\n{}", report.output, id_line(&launch.id, worktree_asked));
+    (report, child_taint)
+}
+
+async fn run_body(
+    host: &SessionAgentHost,
+    launch: &Launch,
+    ctx: &ToolContext,
+    agent_type: &AgentType,
+    child_taint: &Arc<marv_sandbox::TaintState>,
+) -> ToolOutput {
+    let input = &launch.input;
     let who = format!("{} · {}", agent_type.name, input.description);
 
     let worktree = match input.isolation {
         Some(Isolation::Worktree) => {
-            let base_dir = host.worktrees_dir.as_ref().ok_or_else(|| ToolError::new(NO_WORKTREES))?;
-            Some(create_worktree(&ctx.root, base_dir, &input.description).await?)
+            let Some(base_dir) = host.worktrees_dir.as_ref() else { return ToolOutput::error(NO_WORKTREES) };
+            match create_worktree(&ctx.root, base_dir, &input.description).await {
+                Ok(wt) => Some(wt),
+                Err(e) => return ToolOutput::error(e.0),
+            }
         }
         None => None,
     };
@@ -334,6 +483,8 @@ pub async fn run_subagent(host: &SessionAgentHost, input: &AgentInput, ctx: &Too
     let mut tally = Tally {
         call_id: ctx.call_id.clone(),
         sink: host.sink.clone(),
+        id: launch.id.clone(),
+        subagents: host.subagents.clone(),
         place: worktree.as_ref().map_or_else(|| "shared folder".into(), |w| format!("worktree {}", w.branch)),
         tool_count: 0,
         used: 0,
@@ -346,8 +497,9 @@ pub async fn run_subagent(host: &SessionAgentHost, input: &AgentInput, ctx: &Too
     // sending an error event) is caught, so the worktree is finished (its changes committed, its folder removed)
     // however the subagent ends: a reply, an error, ctrl+c, a "no", or a panic. The parent still gets what the
     // subagent had, and its branch.
-    let body =
-        AssertUnwindSafe(drive(host, input, ctx, agent_type, &who, worktree.as_ref(), &mut tally, &mut run)).catch_unwind().await;
+    let body = AssertUnwindSafe(drive(host, launch, ctx, agent_type, &who, worktree.as_ref(), child_taint, &mut tally, &mut run))
+        .catch_unwind()
+        .await;
     if let Err(panic) = body {
         run.reason = "error".into();
         run.error = Some(panic_text(panic.as_ref()));
@@ -365,18 +517,19 @@ pub async fn run_subagent(host: &SessionAgentHost, input: &AgentInput, ctx: &Too
     // marv-rs (#61): a report is cut like a long bash output (Marv's wasn't), and a cut one saved whole. Marv's own
     // lines are at its end, which the cut keeps.
     report.output = cut_for_call(&report.output, ctx, marv_core::Provenance::Subagent);
-    Ok(report)
+    report
 }
 
 /// The subagent's loop, folded into `tally` and `run`.
 #[allow(clippy::too_many_arguments)]
 async fn drive(
     host: &SessionAgentHost,
-    input: &AgentInput,
+    launch: &Launch,
     ctx: &ToolContext,
     agent_type: &AgentType,
     who: &str,
     worktree: Option<&Worktree>,
+    child_taint: &Arc<marv_sandbox::TaintState>,
     tally: &mut Tally,
     run: &mut SubagentRun,
 ) {
@@ -403,6 +556,12 @@ async fn drive(
         Arc::new(SessionApprover { inner, always: host.always.for_subagent(), cancel: ctx.cancel.clone() }) as Arc<dyn Approver>
     });
     let mut sub_ctx = subagent_context(ctx, who, worktree, approver);
+    // Its taint is the caller's (`child_taint`, which the caller keeps for a follow-up), plus what its own earlier
+    // runs read: a follow-up's conversation still holds that text.
+    sub_ctx.taint = child_taint.clone();
+    if let Some(before) = &launch.taint {
+        sub_ctx.taint.absorb(before);
+    }
     // marv-rs: a plug of its own (no wires), mounted in its sandbox, unplugged when it ends (docs/MESH.md). One that
     // can't be bound leaves it without the mesh, not without its task.
     // The read-only built-in explore gets none (`AgentType::gets_mesh`).
@@ -439,9 +598,16 @@ async fn drive(
         runner.nested = Some(Arc::new(crate::instructions::NestedInstructions::new(host.nested_trust.clone())));
     }
     let runner = Arc::new(runner);
-    let history: History = Arc::new(Mutex::new(vec![ChatTurn::User { text: input.prompt.clone() }]));
-    let mut options =
-        AgentOptions::new(host.provider_for(agent_type.model.as_deref()), history, system, specs, runner, ctx.cancel.clone());
+    let mut options = AgentOptions::new(
+        host.provider_for(agent_type.model.as_deref()),
+        launch.history.clone(),
+        system,
+        specs,
+        runner,
+        ctx.cancel.clone(),
+    );
+    // #319: `send_to_agent` while it runs: the main agent's message at its next step boundary.
+    options.send_now = Some(launch.send_now.clone());
     options.max_steps = SUBAGENT_MAX_STEPS;
     // No one can say "keep going" to a subagent: at its limit it gets one tools-off request to report what it finished
     // and what's left, so the parent reads a summary rather than only the limit (#59).
@@ -606,6 +772,8 @@ mod run_tests {
     use crate::agents::{AgentSource, general_purpose};
     use crate::runner::{AlwaysScopes, SubagentSink};
     use crate::worktree::tests::{Temp, init_repo, sh_git};
+    use marv_core::ChatTurn;
+    use std::sync::Mutex;
 
     type Requests = Arc<Mutex<Vec<(Vec<ChatTurn>, StreamOptions)>>>;
 
@@ -791,6 +959,7 @@ mod run_tests {
                 sink: Arc::new(Sink(seen.clone())),
                 mesh: None,
                 web: true,
+                subagents: crate::background::Subagents::default(),
             };
             (Arc::new(host), seen)
         }
@@ -808,6 +977,11 @@ mod run_tests {
 
     fn sandbox_off(ctx: &mut ToolContext) {
         ctx.sandbox = Arc::new(marv_sandbox::Sandbox::from_env(false));
+    }
+
+    /// A report without its last line, the id one (#319).
+    fn without_id(text: &str) -> &str {
+        text.rsplit_once("\n\n[Marv: this was subagent ").map_or(text, |(report, _)| report)
     }
 
     async fn run(call: ToolCall, ctx: &ToolContext) -> ToolOutcome {
@@ -834,7 +1008,10 @@ mod run_tests {
                 .await;
 
         assert_eq!(provider.requests()[0].0, vec![ChatTurn::User { text: "Find callers of foo".into() }]);
-        assert_eq!(out.result.output, "Found 3 callers.");
+        assert_eq!(
+            out.result.output,
+            "Found 3 callers.\n\n[Marv: this was subagent agent-1; send_to_agent can ask it more, with its context.]"
+        );
         assert_eq!(out.result.summary, "done · 0 tools · 1.2k tokens · \"Found 3 callers.\"");
         assert_eq!(out.label, "general-purpose · find callers");
         assert!(asker.asked().is_empty(), "a shared-folder dispatch doesn't ask");
@@ -917,7 +1094,8 @@ mod run_tests {
         // Its report: cut for the parent, saved under the agent call's id.
         let saved = store.join("s/a1.subagent.txt");
         // Its unsandboxed bash had the network, so it was tainted: its report comes quoted as a subagent's data.
-        assert!(out.result.output.contains("\nReport start.") && out.result.output.ends_with("Report end.\n</untrusted-data>"));
+        let output = without_id(&out.result.output);
+        assert!(output.contains("\nReport start.") && output.ends_with("Report end.\n</untrusted-data>"));
         assert!(out.result.output.contains(&format!("full output: {}", saved.display())));
         assert!(std::fs::read_to_string(&saved).unwrap().contains(&report));
     }
@@ -1044,6 +1222,45 @@ mod run_tests {
         assert!(f.root.0.join("made.txt").exists());
     }
 
+    /// #319: in the background it still asks the person, labeled, through the same approver: never a yes because
+    /// nobody is watching. A "no" stops it like any subagent, and its report says so.
+    #[tokio::test]
+    async fn a_background_subagent_asks_like_any_other_and_a_no_stops_it() {
+        let f = Fixture::new();
+        let provider = Scripted::new(vec![
+            use_tool("w1", "write_file", serde_json::json!({"path": "made.txt", "content": "hi\n"})),
+            say("I'll make it."),
+        ]);
+        let (host, _) = f.host(provider, vec![general_purpose()], true);
+        let subagents = host.subagents.clone();
+        let asker = Asker::new(|_| Decision::No);
+        let ctx = ctx_with(host, &asker, &f.root.0);
+        let out = run(
+            agent_call(serde_json::json!({"description": "make file", "prompt": "p", "run_in_background": true}), "a1"),
+            &ctx,
+        )
+        .await;
+        assert!(out.result.output.starts_with("Started agent-1 (general-purpose · make file) in the background."));
+        for _ in 0..400 {
+            if !subagents.reports.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let asked: Vec<_> = asker.asked().into_iter().map(|r| (r.tool, r.agent)).collect();
+        assert_eq!(asked, [("write_file".to_string(), Some("general-purpose · make file".to_string()))]);
+        assert!(!f.root.0.join("made.txt").exists());
+        let reports = subagents.reports.take();
+        assert_eq!(reports.len(), 1);
+        assert!(
+            reports[0].starts_with("[Marv: background subagent agent-1 (general-purpose · make file) finished. Its report:]\n"),
+            "{}",
+            reports[0]
+        );
+        assert!(reports[0].contains("The user declined its write_file made.txt"), "{}", reports[0]);
+        assert_eq!(subagents.reports.running(), 0);
+    }
+
     #[tokio::test]
     async fn in_yolo_mode_a_shared_folder_subagents_edits_run_without_asking() {
         let f = Fixture::new();
@@ -1157,7 +1374,7 @@ mod run_tests {
         assert_eq!(provider.requests().len(), 1);
         // The parent must learn the write didn't happen, not just read "I'll write made.txt now."
         assert_eq!(
-            out.result.output,
+            without_id(&out.result.output),
             "I'll write made.txt now.\n\n[Marv: The user declined its write_file made.txt, so it stopped there. Don't retry: wait for the user to say how to proceed.]"
         );
     }
@@ -1685,7 +1902,7 @@ mod run_tests {
         let mut ctx = ToolContext::new(&f.root.0);
         ctx.agent_host = Some(host);
         let runner = Arc::new(SessionToolRunner::new(ctx, Arc::new(marv_tools::builtin_tools().to_vec())));
-        let history: History = Arc::new(Mutex::new(vec![ChatTurn::User { text: "start two".into() }]));
+        let history: marv_agent::History = Arc::new(Mutex::new(vec![ChatTurn::User { text: "start two".into() }]));
         let options = AgentOptions::new(provider, history.clone(), "S".into(), vec![], runner, CancellationToken::new());
         run_agent(options).collect::<Vec<_>>().await;
         assert_eq!(max.load(std::sync::atomic::Ordering::SeqCst), 2);
@@ -1696,6 +1913,6 @@ mod run_tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(texts, ["A done", "B done"]);
+        assert_eq!(texts.iter().map(|t| without_id(t)).collect::<Vec<_>>(), ["A done", "B done"]);
     }
 }

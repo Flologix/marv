@@ -345,6 +345,12 @@ pub trait AgentHost: Send + Sync {
     async fn preview(&self, input: &crate::agent::AgentInput, ctx: &ToolContext) -> Result<Preview, ToolError>;
     /// Runs the subagent (`runSubagent`) and returns its final report.
     async fn run(&self, input: &crate::agent::AgentInput, ctx: &ToolContext) -> Result<ToolOutput, ToolError>;
+    /// #319: starts the subagent in the background and returns at once (its id); its report reaches the main agent
+    /// at a later step boundary.
+    async fn start(&self, input: &crate::agent::AgentInput, ctx: &ToolContext) -> Result<ToolOutput, ToolError>;
+    /// #319 (`send_to_agent`): `message` for the subagent `id`: queued for its next step if it's running, otherwise
+    /// it carries on from its kept conversation (in the background with `background`).
+    async fn send(&self, id: &str, message: &str, background: bool, ctx: &ToolContext) -> Result<ToolOutput, ToolError>;
 }
 
 /// The status of one plan item; at most one is `InProgress` at a time (the current item).

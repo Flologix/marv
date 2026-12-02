@@ -288,6 +288,29 @@ impl marv_provider::Provider for Scripted {
     }
 }
 
+/// Two scripted models in one: requests whose first message contains `marker` (a subagent's prompt) go to `sub`, the
+/// rest to `parent`. For subagents that run alongside their parent (#319's background ones), where one script's order
+/// would be a race.
+pub struct Routed {
+    pub parent: Arc<Scripted>,
+    pub sub: Arc<Scripted>,
+    pub marker: &'static str,
+}
+
+impl marv_provider::Provider for Routed {
+    fn name(&self) -> &str {
+        "scripted"
+    }
+    fn context_length(&self) -> Option<u64> {
+        None
+    }
+    fn stream(&self, history: &[marv_core::ChatTurn], options: marv_provider::StreamOptions) -> marv_provider::EventStream {
+        let is_sub = matches!(history.first(), Some(marv_core::ChatTurn::User { text }) if text.contains(self.marker));
+        let to: &Scripted = if is_sub { &self.sub } else { &self.parent };
+        marv_provider::Provider::stream(to, history, options)
+    }
+}
+
 /// A reply that says `text` and stops.
 pub fn say(text: &str) -> Vec<marv_core::ProviderEvent> {
     vec![marv_core::ProviderEvent::TextDelta(text.into()), marv_core::ProviderEvent::Done { reason: Some("stop".into()) }]

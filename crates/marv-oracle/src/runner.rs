@@ -312,6 +312,7 @@ pub fn canonical_request(body: &str) -> String {
         tools.retain(|t| t.pointer("/function/name").and_then(Value::as_str) != Some("web_fetch"));
         tools.iter_mut().filter_map(|t| t.pointer_mut("/function/description")).for_each(unword);
         tools.iter_mut().filter(|t| t.pointer("/function/name") == Some(&json!("process"))).for_each(unserve);
+        tools.iter_mut().filter(|t| t.pointer("/function/name") == Some(&json!("agent"))).for_each(unbackground);
     }
     strip_cache_control(&mut value);
     // marv-rs (#63 review) merges Marv's notes into a trailing user message instead of sending a second one: compare
@@ -372,7 +373,7 @@ fn drop_web(content: &mut Value) {
 }
 
 /// Built-in tools marv-rs offers and Marv doesn't: left out of both sides' tool lists before comparing.
-pub const MARV_RS_TOOLS: &[&str] = &["ask_user", "recall"];
+pub const MARV_RS_TOOLS: &[&str] = &["ask_user", "recall", "send_to_agent"];
 
 /// System-prompt sections marv-rs adds and Marv doesn't (deliberate differences, one place for all scenarios): the
 /// oracle drops them from both sides before comparing, so the rest of the prompt is still checked byte for byte. The
@@ -422,6 +423,18 @@ pub const MARV_RS_TEXT: &[(&str, &str)] = &[
     (" (and /tmp, which is private to this chat and keeps its files from one command to the next)", ""),
     // The process tool's `serve` action (`marv_tools::process::SERVE_SENTENCE`); its schema is taken back by `unserve`.
     (" serve (with path, and optionally port) serves a project folder such as dist as a static website, no command needed.", ""),
+    // #319: `send_to_agent` after recall, last in the tool list the prompt names; when to delegate, in the Agents section
+    // (`marv_session::prompt::AGENTS_DIVERGENCE`) and the agent tool's description
+    // (`marv_tools::agent::DIVERGENCE_SENTENCE`).
+    (", recall, send_to_agent. Look at the actual code", ". Look at the actual code"),
+    (
+        " Reach for one on your own, unasked, when the work branches off. A side question while you're mid-task: an explore agent with run_in_background, while you keep working. Several independent asks in one message: one agent each, in parallel. \"Try A and B\": two worktree agents, then compare. A search expected to touch many files: explore, rather than reading them all yourself. Not for a single file, a quick lookup, or anything that needs this conversation's context. A background agent's report arrives as a message at a later step (or with the user's next message): don't wait or poll for it. Each report names the agent's id: send_to_agent asks it a follow-up with its context intact.",
+        "",
+    ),
+    (
+        " Use one when the work branches off: a side question while you're mid-task (explore, in the background, and keep working), several independent asks (one each, in parallel), \"try A and B\" (two worktree agents, then compare), or a search that would touch many files. Not for a single file, a quick lookup, or anything that needs this conversation's context.",
+        "",
+    ),
     // `ask_user` (#305), between plan and agent in the tool list the prompt names.
     (", ask_user, agent,", ", agent,"),
 ];
@@ -449,6 +462,13 @@ fn unfence_content(content: &mut Value) {
         Value::String(text) => unfence_mcp_descriptions(text),
         Value::Array(parts) => parts.iter_mut().filter_map(|p| p.get_mut("text")).for_each(unfence_content),
         _ => {}
+    }
+}
+
+/// Takes marv-rs's `run_in_background` (#319) out of the agent tool's schema, as Marv's has none.
+fn unbackground(tool: &mut Value) {
+    if let Some(properties) = tool.pointer_mut("/function/parameters/properties").and_then(Value::as_object_mut) {
+        properties.remove("run_in_background");
     }
 }
 

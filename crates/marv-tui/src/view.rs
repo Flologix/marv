@@ -285,6 +285,9 @@ pub struct StatusInfo {
     pub style: Option<String>,
     /// #303: the session is in plan mode (shown, like yolo; shift+tab switches).
     pub plan: bool,
+    /// #319: one line per background subagent still running ("agent-2 · explore · side question · shared folder ·
+    /// 3 tools · grep foo"): the chips above the prompt. The model's words: drawn through `printable()`.
+    pub agents: Vec<String>,
 }
 
 /// One background process for the processes view (ctrl+p, or a click on "N running"). The command and output are the

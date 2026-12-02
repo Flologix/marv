@@ -35,6 +35,7 @@ approved and how its output is treated. A tool change shows up here as a diff.
 | `exit_plan` | read | user | authority | no | no |
 | `agent` | execute | subagent | workspace | no | yes |
 | `recall` | read | marv | authority | no | no |
+| `send_to_agent` | execute | subagent | workspace | no | no |
 
 ## Example calls
 
@@ -93,7 +94,9 @@ person approved ("always" on a tainted fetch) runs without asking, in a turn wit
 | `exit_plan {"plan":"Add a cache.\n\n1. Read src/db.rs\n2. Add src/cache.rs"}` | never | never | never | never | refused | no | user (authority) | no | - |
 | `agent {"description":"find the bug","prompt":"Find it."}` | never | never | never | never | refused | no | subagent (workspace) | no | - |
 | `agent {"description":"fix the bug","isolation":"worktree","prompt":"Fix it."}` | asks | asks | every time | every time | refused | no | subagent (workspace) | no | - |
+| `agent {"description":"side question","prompt":"Find it.","run_in_background":true,"type":"explore"}` | never | never | never | never | refused | no | subagent (workspace) | no | - |
 | `recall {"page":1}` | never | never | never | never | refused | no | marv (authority) | no | - |
+| `send_to_agent {"id":"agent-1","message":"And the tests?"}` | never | never | never | never | refused | no | subagent (workspace) | no | - |
 
 ### With the sandbox off
 
