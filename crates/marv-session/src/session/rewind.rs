@@ -332,6 +332,8 @@ impl MarvSession {
             s.pending_note = joined(point.pending_note.clone(), files_note);
             // The message that carried the session-start hooks' output is gone: the next one carries it.
             s.hooks_unsent |= point.hooks_sent;
+            // The session's own settings stay as they are now: its mode (told again below if the model last heard
+            // another) and its output style (#310, in the system prompt, which a rewind doesn't touch).
             s.mode_told = point.mode_told;
             s.listing = point.mcp.clone();
             // This point and the ones after it (in the order they were made: numbering can start over after a resume).

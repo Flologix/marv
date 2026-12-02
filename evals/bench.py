@@ -8,7 +8,8 @@
   python3 -I evals/bench.py --report evals/results/<run>  [<run> …]
 
 A task is a folder in evals/tasks: task.md (the request), repo/ (the starting files), check/ (hidden tests, copied in
-only after the agent finishes), solution/ (files that make the check pass, for --verify). A check may read the final
+only after the agent finishes), solution/ (files that make the check pass, for --verify), and optionally
+marv-config.json (config keys for Marv's runs of that task). A check may read the final
 reply (__eval_reply__.md) and the run's request count (__eval_run__.json), which bench.py writes in after the run. Each run gets a fresh git
 repository in a temp folder. The check is `bun test ./__eval__.test.js`, only ever in bubblewrap (no network, a cleared
 environment, an empty home, only the workspace writable): it runs code the model wrote.
@@ -310,9 +311,13 @@ def run_claude(ws, prompt, servers, logdir, a):
     return r
 
 
-def run_marv(ws, prompt, servers, logdir, a):
+def run_marv(ws, prompt, servers, logdir, a, task=None):
     cfg = Path(tempfile.mkdtemp(prefix="marv-bench-config-"))
     extra, extra_env = marv_config(a.marv_config)
+    # A task's own config keys (marv-config.json beside task.md), under --marv-config's: check-game-config turns on
+    # the answer checkpoint, which marv -p leaves off unless the config sets it (#289).
+    own = TASKS / task / "marv-config.json" if task else None
+    if own and own.exists(): extra = {**json.loads(own.read_text()), **extra}
     (cfg / "config.json").write_text(json.dumps({**extra, "provider": "openrouter", "model": a.marv_model, "apiKey": a.key}))
     if servers: (cfg / "mcp.json").write_text(json.dumps({"mcpServers": servers}))
     env = {k: v for k, v in os.environ.items() if k not in ("OPENROUTER_API_KEY", "MARV_MODEL", "MARV_MAX_STEPS")}
@@ -480,7 +485,8 @@ class Run:
                    task=task, rep=rep, label=self.a.label, pass_=False, tools=Counter())
         started = time.time()
         try:
-            res.update(globals()[RUNNERS[harness]](ws, prompt, servers, logdir, self.a))
+            extra = {"task": task} if harness == "marv" else {}
+            res.update(globals()[RUNNERS[harness]](ws, prompt, servers, logdir, self.a, **extra))
         except subprocess.TimeoutExpired:
             res["reason"] = "timeout"
         res["ms"] = int((time.time() - started) * 1000)

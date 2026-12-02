@@ -36,6 +36,8 @@ pub struct Loaded {
     pub skills: Vec<LoadedSkill>,
     /// Always has the built-in types (explore, general-purpose), unless an agent file replaces one.
     pub agents: Vec<AgentType>,
+    /// Always has the built-in output styles (#310), and the person's and a trusted project's.
+    pub styles: Vec<crate::styles::OutputStyle>,
     pub memory: Option<(MemoryPaths, Memories)>,
     pub mcp_servers: Vec<McpServerConfig>,
     /// Files that couldn't be read, and why.
@@ -66,6 +68,7 @@ pub async fn load_sources(
     let read = load_project(root, home, config_dir, user, project, trust);
     let mut problems = read.skill_problems;
     problems.extend(read.agent_problems);
+    problems.extend(read.style_problems);
     let mcp_servers = if user || project {
         let loaded = load_mcp_config(root, config_dir, env, Include { personal: user, project });
         problems.extend(loaded.problems);
@@ -85,6 +88,7 @@ pub async fn load_sources(
         instructions: read.instructions,
         skills: read.skills,
         agents: read.agents,
+        styles: read.styles,
         memory,
         mcp_servers,
         problems,

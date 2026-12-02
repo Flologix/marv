@@ -119,7 +119,7 @@ impl SavedSession {
                 for turn in &self.conversation {
                     let marv_core::ChatTurn::Tool { name, .. } = turn else { continue };
                     let source = match name.as_str() {
-                        "web_fetch" | "agent" => Provenance::Web,
+                        "web_fetch" | "web_search" | "agent" => Provenance::Web,
                         "github" => Provenance::Github,
                         n if n.starts_with("mcp") => Provenance::Mcp,
                         n if n.starts_with("mesh") => Provenance::Mesh,
