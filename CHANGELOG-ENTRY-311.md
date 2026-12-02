@@ -1,3 +1,0 @@
-### Added
-
-- **`/context` shows what fills the context window (#311).** One line and bar per part: the system prompt (Marv's own text, your project instructions, memory, the skills list, the rest), built-in tool definitions, MCP tool definitions per server, and the conversation (your messages, Marv's replies, tool results), with the free space left in the model's window and the five largest single items (a long file read, a big tool schema). Counts use the same estimate as compaction (about four characters a token), scaled to the provider's own count of the last request when it has one. `marv -p --output json` carries the same numbers as `usage.context`.
