@@ -23,6 +23,10 @@
 //! - marv-rs: an unknown name that is a tool's name with leaked markup or prose before it (`…<|tool_call>call:read_file`)
 //!   runs that tool, with a note (`repair::repair_tool_name`); anything else is still unknown.
 //!
+//! - #304: the user's `preToolUse` hooks answer through [`ToolContext::hook_permission`]: "ask" gates the call and
+//!   asks it `once` (no yolo, no `approveSandboxed`, no remembered "always"); "allow" runs an ordinary ask without
+//!   asking, as a pre-approved scope would, never one that is asked every time or must be asked.
+//!
 //! marv-rs additions (docs/SECURITY.md): a tainted session's egress (`ToolKind::Egress` or `uses_network`) and its
 //! writes that later conversations load (`Tool::persists`: memory, asked `once` too), and any write to a protected
 //! path are gated, skip yolo, and reach the approver with `must_ask` set; a result whose
@@ -39,7 +43,7 @@ use serde_json::Value;
 use crate::floor::{Floor, approval_floor, asked_every_time};
 use crate::repair::{repair_json_args, with_note};
 use crate::schema_repair::{RepairMode, repair_args, repair_note};
-use crate::types::{Approval, ApprovalRequest, Decision, DynTool, ToolContext, ToolOutput};
+use crate::types::{Approval, ApprovalRequest, Decision, DynTool, HookPermission, ToolContext, ToolOutput};
 
 /// A tool as the registry holds it.
 pub type ToolRef = Arc<dyn DynTool>;
@@ -317,7 +321,9 @@ pub async fn run_tool(call: &ToolCall, ctx: &ToolContext, available: &[ToolRef])
         // answers it every time.
         let tainted_sink = ctx.taint.is_tainted() && tool.persists(input, ctx);
         let must_ask = protected.is_some() || tainted_sink || (ctx.taint.must_ask(tool.kind(), network) && !prefix_approved);
-        let gated = must_ask || (!prefix_approved && approval_floor(tool.as_ref(), input, ctx) != Floor::NeverAsks);
+        // #304: a `preToolUse` hook's "ask" gates a call that would run without asking, too.
+        let hook_asks = ctx.hook_permission == HookPermission::Ask;
+        let gated = must_ask || hook_asks || (!prefix_approved && approval_floor(tool.as_ref(), input, ctx) != Floor::NeverAsks);
         let interrupted = |approval: Approval| {
             let mut result = ToolOutput::ok(INTERRUPTED, "interrupted");
             result.declined = true;
@@ -373,16 +379,18 @@ pub async fn run_tool(call: &ToolCall, ctx: &ToolContext, available: &[ToolRef])
                 let home_write = home_file_write(tool.kind(), &scope.key, ctx);
                 // A turn without automatic approval (#124, a turn the radio started) asks every call `once`: no
                 // remembered "always" and no worktree subagent's automatic yes answers it.
-                let once = asked_every_time(tool.as_ref(), input, ctx)
+                let floor_once = asked_every_time(tool.as_ref(), input, ctx)
                     || home_file_write_once(tool.kind(), &scope.key, ctx)
                     || tainted_sink;
+                // #304: a hook's "ask" is asked this time; no remembered "always" answers it.
+                let once = floor_once || hook_asks;
                 // Yolo: a call the tool vouches for runs without asking, confined (bash then can't touch .git).
                 // `approveSandboxed` (the default): bash in the sandbox without network runs the same way, in a turn the
                 // person started or a wake; yolo or not.
                 let yolo_runs = ctx.yolo && ctx.mode.auto_approval() && tool.auto_safe(input, ctx);
                 let sandboxed_runs =
                     ctx.approve_sandboxed && ctx.mode.runs_sandboxed_unasked() && tool.auto_sandboxed(input, ctx);
-                if (yolo_runs || sandboxed_runs) && !must_ask && !home_write {
+                if (yolo_runs || sandboxed_runs) && !must_ask && !home_write && !hook_asks {
                     if !checkpointed().await {
                         return interrupted(Approval::Interrupted);
                     }
@@ -390,6 +398,15 @@ pub async fn run_tool(call: &ToolCall, ctx: &ToolContext, available: &[ToolRef])
                     let project_read_only = !yolo_runs && ctx.mode.sandboxed_unasked_project_read_only();
                     let confined = ToolContext { confined: true, project_read_only, ..per_call };
                     return finish(tool.run(input, &confined).await, Some(Approval::Auto));
+                }
+                // #304: a `preToolUse` hook's "allow" answers what a pre-approved scope would: an ordinary ask. Never
+                // one asked every time, one that must be asked (tainted egress, a protected path) or a home-folder file
+                // change: those floors are a person's, whatever the hook says (guard: tests/guards/tests/hooks.rs).
+                if ctx.hook_permission == HookPermission::Allow && !floor_once && !must_ask && !home_write {
+                    if !checkpointed().await {
+                        return interrupted(Approval::Interrupted);
+                    }
+                    return finish(tool.run(input, &per_call).await, Some(Approval::Auto));
                 }
                 let Some(approver) = &ctx.approver else { return no_one_to_ask() };
                 let request = ApprovalRequest {

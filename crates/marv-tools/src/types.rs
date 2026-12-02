@@ -522,6 +522,25 @@ pub struct ToolContext {
     /// Where `web_search` sends a query (#302): the user's search settings and keys, from their config and
     /// environment. Default: none configured (DuckDuckGo's page).
     pub web_search: Arc<crate::web::search::SearchSettings>,
+    /// What the user's `preToolUse` hooks said about this call (#304), set by the session's runner per call. It can
+    /// lower an ordinary ask to a run, the way the user's own `"approve"` config does, or make a call ask; never more
+    /// (see [`HookPermission`]). A hook's "deny" never reaches here: the runner answers the call itself.
+    pub hook_permission: HookPermission,
+}
+
+/// A `preToolUse` hook's answer about a call that may run (#304). The hooks run outside the sandbox from the user's
+/// own config, so they speak for the user, but only as far as the user's config does:
+/// - `Allow` answers an ordinary ask with yes, like a pre-approved scope (`"approve"`): never a call that asks every
+///   time (`once`: a host command, a sandbox-off command, an unattended turn), never one with `must_ask` (tainted
+///   egress, a protected path, a tainted memory write), never a file change in the home folder.
+/// - `Ask` makes the call ask a person this time, even one that would run unasked (yolo, `approveSandboxed`, a read),
+///   and no remembered "always" answers it. With no one to ask it's refused, as any ask is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HookPermission {
+    #[default]
+    None,
+    Allow,
+    Ask,
 }
 
 /// A running call's one-line status on its card (the session sends it the way it sends a subagent's progress).
@@ -587,6 +606,7 @@ impl ToolContext {
             added: Vec::new(),
             secrets: Arc::default(),
             web_search: Arc::default(),
+            hook_permission: HookPermission::None,
         }
     }
 

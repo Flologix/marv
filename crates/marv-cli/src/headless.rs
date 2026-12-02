@@ -282,6 +282,9 @@ pub struct TurnUsage {
     pub cached_tokens: u64,
     pub completion_tokens: u64,
     pub cost: f64,
+    /// #311: what fills the context window once the turn has ended (`/context`'s numbers), for Marv OS per chat.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<marv_session::context::ContextBreakdown>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -447,6 +450,7 @@ impl Collector {
             cached_tokens: after.cached_tokens - before.cached_tokens,
             completion_tokens: after.completion_tokens - before.completion_tokens,
             cost: after.cost.unwrap_or(0.0) - before.cost.unwrap_or(0.0),
+            context: None,
         });
         HeadlessResult {
             reply: self.reply.clone().unwrap_or_default(),
@@ -471,6 +475,7 @@ pub async fn collect_and_output(
     format: OutputFormat,
     before: Totals,
     after: impl FnOnce() -> Totals,
+    context: impl FnOnce() -> marv_session::context::ContextBreakdown,
 ) -> ExitCode {
     use std::io::Write;
     let mut collector = Collector::default();
@@ -482,13 +487,23 @@ pub async fn collect_and_output(
         {
             eprintln!("{}", printable(message));
         }
+        // Marv's own lines for the transcript (a hook's note, #304; a refused message): stderr, so stdout stays the reply.
+        if let SessionEvent::Notice { text } = &event {
+            eprintln!("marv: {}", printable(text));
+        }
         if format == OutputFormat::StreamJson
             && let Some(line) = line
         {
             let _ = writeln!(out, "{line}");
         }
     }
-    let result = collector.result(&before, &after());
+    let mut result = collector.result(&before, &after());
+    // Only where it's printed: text output has no usage block.
+    if format != OutputFormat::Text
+        && let Some(usage) = &mut result.usage
+    {
+        usage.context = Some(context());
+    }
     match format {
         OutputFormat::Json => {
             let _ = writeln!(out, "{}", serde_json::to_string_pretty(&result).unwrap_or_default());
@@ -532,6 +547,8 @@ pub struct HeadlessOptions {
     pub plan: bool,
     /// `--style` (#310): the output style for this run, over the config's `style`.
     pub style: Option<String>,
+    /// `--image` (#175): image files sent with the prompt.
+    pub images: Vec<std::path::PathBuf>,
     /// `--answer-checkpoint` (#289), over the config's `answerCheckpoint`.
     pub answer_checkpoint: Option<u32>,
 }
@@ -564,6 +581,17 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
             return ExitCode::Error;
         }
     };
+    // #175: read (checked and re-encoded) before anything starts: a bad file is an error, never a run without it.
+    let mut images = Vec::with_capacity(options.images.len());
+    for path in &options.images {
+        match marv_session::images::read_file(path) {
+            Ok(image) => images.push(image),
+            Err(e) => {
+                eprintln!("marv: {}", printable(&e));
+                return ExitCode::Error;
+            }
+        }
+    }
     let asker = match &options.answers {
         Some(path) => match HeadlessAsker::from_file(path) {
             Ok(asker) => asker,
@@ -797,6 +825,8 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
     // #310: `--style` over the config's; fixed for the run (one turn), so the prompt cache holds.
     let style = options.style.clone().or(config.style.clone());
     o.style = style.clone();
+    o.image_model = config.image_model.clone();
+    o.images = config.images;
     // Fixed for the run, so the prompt cache holds; after Marv's own prompt (the cached prefix stays the TUI's).
     o.system_prompt = Some(marv_session::SystemPrompt::Append(match options.time_limit {
         Some(seconds) => format!("{HEADLESS_NOTE}\n\n{}", time_limit_note(seconds)),
@@ -808,6 +838,8 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
     // Session-start hooks (#108): from the user's own config file only; a project's naming some is told, never run.
     let refused;
     (o.hooks, refused) = marv_session::hooks::session_start_hooks(&root, &user_config, file.as_ref());
+    // Lifecycle hooks (#304): the same file, the same rule. They run in `-p` too (stop, preToolUse, …).
+    o.event_hooks = marv_session::hooks::event_hooks(file.as_ref());
     if let Some(refused) = refused {
         eprintln!("marv: {refused}");
     }
@@ -851,10 +883,16 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
     }
     // With -c the totals include the resumed conversation's: the turn's usage is what this turn added.
     let before = session.usage().totals;
-    let code = match session.send(&options.prompt, marv_session::SendOptions::default()) {
+    let code = match session.send(&options.prompt, marv_session::SendOptions { images, ..Default::default() }) {
         Ok(turn) => {
-            let after_session = session.clone();
-            let collected = collect_and_output(turn, options.output, before, move || after_session.usage().totals);
+            let (after_session, context_session) = (session.clone(), session.clone());
+            let collected = collect_and_output(
+                turn,
+                options.output,
+                before,
+                move || after_session.usage().totals,
+                move || context_session.context_breakdown(),
+            );
             tokio::select! {
                 code = collected => code,
                 // SIGHUP or SIGTERM (#196): the turn stops, and the session closes below (main sets the exit code).

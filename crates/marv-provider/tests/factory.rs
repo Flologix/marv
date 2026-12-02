@@ -30,7 +30,7 @@ fn openrouter(base_url: &str, thinking: bool) -> ProviderConfig {
 }
 
 fn hi() -> Vec<ChatTurn> {
-    vec![ChatTurn::User { text: "hi".into() }]
+    vec![ChatTurn::user("hi")]
 }
 
 async fn body_sent(thinking: bool, reasoning: Option<ReasoningSupport>) -> Value {

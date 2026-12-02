@@ -138,6 +138,7 @@ async fn run_mode(cli: Cli, mode: Mode, quit: signals::Quit) -> i32 {
                 time_limit: cli.time_limit,
                 add_dir: cli.add_dir,
                 style: cli.style,
+                images: cli.image,
                 answer_checkpoint: cli.answer_checkpoint,
                 answers: cli.answers,
                 plan: cli.mode.as_deref() == Some("plan"),

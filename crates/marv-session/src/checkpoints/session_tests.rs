@@ -68,7 +68,7 @@ impl Provider for Routed {
     fn stream(&self, history: &[ChatTurn], options: StreamOptions) -> EventStream {
         let first = history
             .iter()
-            .find_map(|t| if let ChatTurn::User { text } = t { Some(text.clone()) } else { None })
+            .find_map(|t| if let ChatTurn::User { text, .. } = t { Some(text.clone()) } else { None })
             .unwrap_or_default();
         let (_, script) = self.0.iter().find(|(key, _)| first.contains(key.as_str())).expect("a script for this prompt");
         script.stream(history, options)
@@ -179,7 +179,7 @@ async fn collect(mut turn: Turn) -> Vec<SessionEvent> {
 
 fn last_user_text(history: &[ChatTurn]) -> String {
     match history.last() {
-        Some(ChatTurn::User { text }) => text.clone(),
+        Some(ChatTurn::User { text, .. }) => text.clone(),
         other => panic!("not a user message: {other:?}"),
     }
 }
@@ -690,7 +690,7 @@ async fn a_resumed_conversation_hasnt_read_what_the_one_it_replaced_read() {
 use crate::session::rewind::{BEFORE_REWIND, FILES_CHANGED_NOTE, LEFT_NOTE, RewindFiles, RewindKind};
 
 fn user_texts(history: &[ChatTurn]) -> Vec<String> {
-    history.iter().filter_map(|t| if let ChatTurn::User { text } = t { Some(text.clone()) } else { None }).collect()
+    history.iter().filter_map(|t| if let ChatTurn::User { text, .. } = t { Some(text.clone()) } else { None }).collect()
 }
 
 /// Two turns: "first" writes a.txt "two", "second" writes b.txt. Saved in `dirs`' store.
@@ -903,4 +903,56 @@ async fn rewind_and_fork_are_refused_while_a_turn_runs() {
     // And with nothing to fork yet, it says so.
     let empty = make(&dirs, Arc::new(Hang), |init| init.sessions = Some(dirs.sessions()));
     assert!(empty.fork(None).await.unwrap_err().to_string().contains("Nothing to fork yet"));
+}
+
+// --- #175: images across /rewind and /fork ---
+
+fn images_of(history: &[ChatTurn]) -> Vec<marv_core::ImagePart> {
+    history.iter().flat_map(|t| if let ChatTurn::User { images, .. } = t { images.clone() } else { vec![] }).collect()
+}
+
+/// A first turn with an image, then a text one.
+async fn image_then_text(dirs: &Dirs, provider: &Scripted) -> (MarvSession, marv_core::ImagePart) {
+    let session = scripted(dirs, provider, |init| init.sessions = Some(dirs.sessions()));
+    let image = crate::images::prepare(&crate::images::tests::png_with_text(4, 4), "shot.png").unwrap();
+    let options = SendOptions { images: vec![image.clone()], ..SendOptions::default() };
+    collect(session.send("what's this?", options).unwrap()).await;
+    collect(go(&session, "and then?")).await;
+    session.flush().await;
+    (session, image)
+}
+
+/// A rewind that cuts the image's turn keeps it for the conversation it leaves ("… (before rewind)"), which owns its
+/// own copy: deleting the rewound session doesn't take the image from it.
+#[tokio::test]
+async fn a_rewind_past_an_image_keeps_it_for_the_conversation_left() {
+    let dirs = Dirs::new();
+    let provider = Scripted::new(vec![say("a square"), say("ok"), say("ok")]);
+    let (session, image) = image_then_text(&dirs, &provider).await;
+    let rewound = session.rewind(1, RewindKind::Conversation).await.unwrap();
+    assert!(images_of(&session.conversation()).is_empty(), "cut before the image's message");
+    let store = dirs.sessions();
+    let old = rewound.saved_as.unwrap();
+    store.remove(dirs.root(), &session.id()).await.unwrap();
+    let left = store.load(dirs.root(), &old).await.unwrap();
+    assert_eq!(images_of(&left.conversation), std::slice::from_ref(&image), "read back, bytes and all");
+    // Resumed, it sends the image again.
+    session.resume(ResumeTarget::Id(old)).await.unwrap().unwrap();
+    collect(go(&session, "again")).await;
+    assert_eq!(images_of(provider.requests().last().unwrap()), [image]);
+}
+
+/// A fork's turns name the original's images: it gets its own copies, so either session can be deleted alone.
+#[tokio::test]
+async fn a_fork_owns_copies_of_its_images() {
+    let dirs = Dirs::new();
+    let provider = Scripted::new(vec![say("a square"), say("ok")]);
+    let (session, image) = image_then_text(&dirs, &provider).await;
+    let forked = session.fork(None).await.unwrap();
+    let store = dirs.sessions();
+    store.remove(dirs.root(), &forked.from).await.unwrap();
+    assert_eq!(images_of(&store.load(dirs.root(), &forked.id).await.unwrap().conversation), std::slice::from_ref(&image));
+    let other = scripted(&dirs, &provider, |init| init.sessions = Some(dirs.sessions()));
+    other.resume(ResumeTarget::Id(forked.id.clone())).await.unwrap().unwrap();
+    assert_eq!(images_of(&other.conversation()), [image]);
 }
