@@ -3960,6 +3960,19 @@ impl MarvSession {
         if let Some(SystemPrompt::Replace(text)) = &init.system_prompt {
             return text.clone();
         }
+        let radio = self.state().radio_offered;
+        let base = system_prompt(&self.prompt_input());
+        // #124: one fixed section while this conversation offers radio_tx (never a roster, a name or a state).
+        let base = if radio { format!("{base}{}", crate::radio::RADIO_PROMPT) } else { base };
+        match &init.system_prompt {
+            Some(SystemPrompt::Append(more)) => format!("{base}\n\n{more}"),
+            _ => base,
+        }
+    }
+
+    /// What the main agent's system prompt is made from (`build_system`, and `/context`'s split of it).
+    fn prompt_input(&self) -> PromptInput {
+        let init = &self.inner.init;
         let (memory, radio) = {
             let s = self.state();
             (s.memories.clone(), s.radio_offered)
@@ -3968,7 +3981,7 @@ impl MarvSession {
         if radio {
             tools.push(crate::radio::RADIO_TX.into());
         }
-        let base = system_prompt(&PromptInput {
+        PromptInput {
             cwd: self.cwd(),
             tools,
             instructions: init.instructions.clone(),
@@ -4002,13 +4015,30 @@ impl MarvSession {
             unsandboxed: init.files_anywhere && !init.sandbox,
             // Measured once per process (`machine_limits`), so the cache holds.
             limits: (init.files_anywhere && !init.sandbox).then(crate::prompt::machine_limits).flatten(),
-        });
-        // #124: one fixed section while this conversation offers radio_tx (never a roster, a name or a state).
-        let base = if radio { format!("{base}{}", crate::radio::RADIO_PROMPT) } else { base };
-        match &init.system_prompt {
-            Some(SystemPrompt::Append(more)) => format!("{base}\n\n{more}"),
-            _ => base,
         }
+    }
+
+    /// `/context` (#311): what fills the context window now, by category, estimated the way compaction estimates
+    /// (`marv_core::estimate_tokens`) and scaled to the provider's own count of the last request when there is one.
+    /// What the next request would send: the system prompt, the tool specs on offer, and the conversation.
+    pub fn context_breakdown(&self) -> crate::context::ContextBreakdown {
+        let system = self.system_prompt();
+        let parts = match &self.inner.init.system_prompt {
+            // The caller's own prompt: none of Marv's sections are in it.
+            Some(SystemPrompt::Replace(_)) => crate::prompt::PromptParts { base: system.clone(), ..Default::default() },
+            _ => crate::prompt::prompt_parts(&self.prompt_input()),
+        };
+        let specs = self.offered().0;
+        let history = self.conversation();
+        let reported = self.state().last.map(|u| u.prompt_tokens + u.completion_tokens);
+        crate::context::breakdown(&crate::context::ContextInput {
+            system: &system,
+            parts: &parts,
+            specs: &specs,
+            history: &history,
+            reported,
+            context_length: self.context_length(),
+        })
     }
 
     /// Whether a conversation starting now starts with the radio on (#124): only a session that can be on it (the

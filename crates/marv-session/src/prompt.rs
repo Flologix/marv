@@ -383,16 +383,40 @@ fn project_section(instructions: Option<&str>) -> String {
     }
 }
 
-/// The main agent's system prompt.
-pub fn system_prompt(input: &PromptInput) -> String {
-    let base = format!(
+/// The prompt's opening: who Marv is, the working directory, the access facts and the tools.
+fn base_section(input: &PromptInput) -> String {
+    format!(
         "You are Marv, a coding agent running in the user's terminal.\n\nWorking directory: {}\nToday's date: {}{}\n\nYou can explore the project with these tools: {}. {BASE_TOOLS_TEXT}{}{BASE_REST_TEXT}",
         input.cwd,
         input.date,
         access_facts(input),
         input.tools.join(", "),
         if input.tools.iter().any(|t| t == "plan") { PLAN_SENTENCE } else { "" },
-    );
+    )
+}
+
+/// The pieces of [`system_prompt`] that `/context` (#311) names on their own, made by the same helpers so they match
+/// its bytes. What the prompt holds besides these (the fixed sections, agents, MCP, web) is "other".
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PromptParts {
+    pub base: String,
+    pub instructions: String,
+    pub memory: String,
+    pub skills: String,
+}
+
+pub fn prompt_parts(input: &PromptInput) -> PromptParts {
+    PromptParts {
+        base: base_section(input),
+        instructions: project_section(input.instructions.as_deref()),
+        memory: input.memory.as_ref().map(|m| format!("\n\n{}", memory_section(m))).unwrap_or_default(),
+        skills: skills_section(&input.skills),
+    }
+}
+
+/// The main agent's system prompt.
+pub fn system_prompt(input: &PromptInput) -> String {
+    let base = base_section(input);
     let agents = if input.agents.is_empty() {
         String::new()
     } else {

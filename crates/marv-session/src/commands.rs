@@ -103,6 +103,8 @@ pub enum CommandAction {
         text: String,
     },
     Memory,
+    /// `/context` (#311): the client shows [`crate::context::context_report`] of the session's breakdown.
+    Context,
     Compact {
         focus: Option<String>,
     },
@@ -303,6 +305,12 @@ pub fn commands() -> &'static [Command] {
                         .map_or_else(|| "No requests yet this session.".to_string(), |(t, last, c)| usage_report(t, last, c)),
                 )
             },
+        },
+        Command {
+            name: "context",
+            while_busy: true,
+            description: "Show what fills the context window",
+            run: |_, _| CommandAction::Context,
         },
         Command {
             name: "plan",

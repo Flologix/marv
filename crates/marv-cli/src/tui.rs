@@ -2118,6 +2118,10 @@ impl Bridge {
                 self.open_picker().await;
             }
             CommandAction::Memory => self.show_memory().await,
+            CommandAction::Context => {
+                let text = marv_session::context::context_report(&self.session.context_breakdown());
+                self.emit(UiEvent::Message(view::Message { markdown: true, ..message(Role::System, text) }));
+            }
             CommandAction::Remember { scope, text } => self.remember(scope, &text).await,
             CommandAction::Forget { text } => self.forget(&text).await,
             CommandAction::Compact { focus } => self.compact(focus),

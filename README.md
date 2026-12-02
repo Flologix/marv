@@ -193,6 +193,7 @@ Sandboxed reads, edits and test runs go ahead on their own; a commit, the networ
 | `/compact` | Summarize the conversation to free up context (`/compact <what to keep>`) |
 | `/plan` | Your Marv plan and the model allowance left (`/plan manage` opens the billing page; [Marv plan](#marv-plan)) |
 | `/cost` | Tokens used and cost so far, per model when more than one served the session |
+| `/context` | What fills the context window: the system prompt (instructions, memory, skills), tool definitions (MCP per server), messages and free space, plus the five largest items |
 | `/sandbox` | Show or set the command sandbox (`/sandbox on`, `/sandbox off`) |
 | `/yolo` | Run edits and sandboxed commands without asking (`/yolo on`, `/yolo off`) |
 | `/permissions` | What Marv may do without asking: this session's "always" answers, pre-approved scopes, yolo, the sandbox and doors, and what's saved in your config |
@@ -567,7 +568,7 @@ Two kinds of call ask a person every time, even in yolo, so `--approve` alone do
 |---|---|
 | `-p <prompt>` or `-p -` (stdin) | The prompt (required; `marv run <prompt>` is an alias, and `marv run` alone reads stdin) |
 | `--output text` | Print the final reply as text (default) |
-| `--output json` | Print a JSON object with `reply`, `reason`, `steps`, `usage` (and `refused`, when calls were) |
+| `--output json` | Print a JSON object with `reply`, `reason`, `steps`, `usage` (with `usage.context`: what fills the context window, as `/context` shows it) (and `refused`, when calls were) |
 | `--output stream-json` | Print a JSON line per event as it happens |
 | `--approve <name>` | Auto-approve calls in this scope (repeatable) |
 | `--approve-tainted` | Also approve egress in those scopes after the session read untrusted content |

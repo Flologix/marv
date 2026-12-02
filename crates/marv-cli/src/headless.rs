@@ -213,6 +213,9 @@ pub struct TurnUsage {
     pub cached_tokens: u64,
     pub completion_tokens: u64,
     pub cost: f64,
+    /// #311: what fills the context window once the turn has ended (`/context`'s numbers), for Marv OS per chat.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<marv_session::context::ContextBreakdown>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -361,6 +364,7 @@ impl Collector {
             cached_tokens: after.cached_tokens - before.cached_tokens,
             completion_tokens: after.completion_tokens - before.completion_tokens,
             cost: after.cost.unwrap_or(0.0) - before.cost.unwrap_or(0.0),
+            context: None,
         });
         HeadlessResult {
             reply: self.reply.clone().unwrap_or_default(),
@@ -384,6 +388,7 @@ pub async fn collect_and_output(
     format: OutputFormat,
     before: Totals,
     after: impl FnOnce() -> Totals,
+    context: impl FnOnce() -> marv_session::context::ContextBreakdown,
 ) -> ExitCode {
     use std::io::Write;
     let mut collector = Collector::default();
@@ -401,7 +406,13 @@ pub async fn collect_and_output(
             let _ = writeln!(out, "{line}");
         }
     }
-    let result = collector.result(&before, &after());
+    let mut result = collector.result(&before, &after());
+    // Only where it's printed: text output has no usage block.
+    if format != OutputFormat::Text
+        && let Some(usage) = &mut result.usage
+    {
+        usage.context = Some(context());
+    }
     match format {
         OutputFormat::Json => {
             let _ = writeln!(out, "{}", serde_json::to_string_pretty(&result).unwrap_or_default());
@@ -703,8 +714,14 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
     let before = session.usage().totals;
     let code = match session.send(&options.prompt, marv_session::SendOptions::default()) {
         Ok(turn) => {
-            let after_session = session.clone();
-            let collected = collect_and_output(turn, options.output, before, move || after_session.usage().totals);
+            let (after_session, context_session) = (session.clone(), session.clone());
+            let collected = collect_and_output(
+                turn,
+                options.output,
+                before,
+                move || after_session.usage().totals,
+                move || context_session.context_breakdown(),
+            );
             tokio::select! {
                 code = collected => code,
                 // SIGHUP or SIGTERM (#196): the turn stops, and the session closes below (main sets the exit code).
