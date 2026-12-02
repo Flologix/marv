@@ -28,6 +28,32 @@ pub struct SandboxCommand {
     pub env: Vec<(OsString, OsString)>,
     /// Paths the sandbox may leave behind: bwrap's empty placeholder mount points (a private `TMPDIR` for Seatbelt).
     pub leftovers: Vec<PathBuf>,
+    /// What the caller must write to the command's stdin (and then close) right after spawning it: bwrap's
+    /// `--args 0`, which carries the person's secrets (#328, [`PrivateEnv`]) so they're never in its argv. None: stdin
+    /// is the caller's (null).
+    pub stdin: Option<PrivateInput>,
+}
+
+/// Variables only the command may see (#328: the person's secrets, `MARV_SECRET_<NAME>`), never written where
+/// another process can read them: not in bwrap's argv (`/proc/<pid>/cmdline` is world-readable), only in the
+/// command's own environment. `Debug` shows only the names.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct PrivateEnv(pub Vec<(String, String)>);
+
+impl std::fmt::Debug for PrivateEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.0.iter().map(|(k, _)| k)).finish()
+    }
+}
+
+/// Bytes for a command's stdin that hold secrets ([`SandboxCommand::stdin`]). `Debug` shows only the length.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct PrivateInput(pub Vec<u8>);
+
+impl std::fmt::Debug for PrivateInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PrivateInput({} bytes)", self.0.len())
+    }
 }
 
 impl SandboxCommand {
@@ -135,6 +161,12 @@ pub trait SandboxBackend: Send + Sync + std::fmt::Debug {
     /// Variables this backend sets on top of [`Plan::env`], given the command's `TMPDIR` (none for bubblewrap).
     fn extra_env(&self, _tmp: &str) -> Vec<(String, String)> {
         Vec::new()
+    }
+    /// Hands `env` (#328: the person's secrets) to the command built by [`Self::command`] without putting it in an
+    /// argv. Default: the sandbox program's own environment, which it passes on (`sandbox-exec`); only the same user
+    /// can read a process's environment.
+    fn add_private_env(&self, command: &mut SandboxCommand, env: &PrivateEnv) {
+        command.env.extend(env.0.iter().map(|(k, v)| (k.into(), v.into())));
     }
     /// Whether the process door (background processes and their port relay) works in this backend's sandbox. Not
     /// yet on macOS (#152, spec §8 option C): the door isn't offered there.
@@ -326,6 +358,7 @@ mod tests {
             argv: vec!["bwrap".into(), "--".into(), "true".into()],
             env: vec![("PATH".into(), "/usr/bin".into())],
             leftovers: vec![],
+            stdin: None,
         };
         let cmd = command.to_command(Path::new("/work"));
         assert_eq!(cmd.get_program(), "bwrap");

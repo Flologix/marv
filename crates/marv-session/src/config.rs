@@ -230,6 +230,10 @@ pub struct FileConfig {
     /// `answerCheckpoint` (#289): tool calls with no text to the user, in a turn that changed no files, before Marv
     /// tells the model to answer if it can (once a turn); `0`: never. Unset: the TUI's 12, `marv -p`'s off.
     pub answer_checkpoint: Option<u32>,
+    /// `secrets` (#328): secrets `secret_request` reads without asking, by name: `command:…` (run on the host, like a
+    /// custom provider's key), `env:NAME`, or the value. Read only from this file, the user's own: no project file ever
+    /// fills it.
+    pub secrets: Option<BTreeMap<String, String>>,
 }
 
 /// `"webSearch": {"provider": "brave", "searxngUrl": "http://localhost:8888"}` (#302). Both optional: without a
@@ -694,6 +698,30 @@ impl FileConfig {
                 }
             },
         };
+        let secrets = match map.get("secrets") {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(entries)) => {
+                let mut out = BTreeMap::new();
+                for (name, value) in entries {
+                    match value.as_str().map(str::trim) {
+                        _ if !marv_tools::secrets::valid_name(name) => problems.push(format!(
+                            "secrets.{name}: a secret's name is upper-case letters, digits and _, starting with a letter (e.g. FLY_TOKEN)"
+                        )),
+                        Some(v) if !v.is_empty() && v != "command:" && v != "env:" => {
+                            out.insert(name.clone(), v.to_string());
+                        }
+                        _ => problems.push(format!(
+                            "secrets.{name}: expected \"command:<a command that prints it>\", \"env:<VARIABLE>\" or the value"
+                        )),
+                    }
+                }
+                Some(out)
+            }
+            Some(_) => {
+                problems.push("secrets: expected an object, like {\"FLY_TOKEN\": \"command:pass show fly/token\"}".into());
+                None
+            }
+        };
         let mcp_tools = match map.get("mcpTools") {
             None | Some(Value::Null) => None,
             Some(v) => match serde_json::from_value::<McpToolsSetting>(v.clone()) {
@@ -841,6 +869,7 @@ impl FileConfig {
             web_search,
             style: string("style", &mut problems),
             answer_checkpoint,
+            secrets,
         };
         if problems.is_empty() { Ok(config) } else { Err(problems.join("\n")) }
     }
@@ -913,6 +942,10 @@ impl FileConfig {
         put("herdr", self.herdr_peers.map(|n| serde_json::json!({"peers": n})));
         put("style", self.style.clone().map(Value::from));
         put("answerCheckpoint", self.answer_checkpoint.map(Value::from));
+        put(
+            "secrets",
+            self.secrets.as_ref().map(|s| Value::Object(s.iter().map(|(k, v)| (k.clone(), Value::from(v.clone()))).collect())),
+        );
         put("providers", self.providers.as_ref().map(crate::providers::to_value));
         put("llamaCpp", self.llama_cpp.as_ref().map(crate::local_model::LlamaCppSetting::to_value));
         put("braveApiKey", self.brave_api_key.clone().map(Value::from));
@@ -1226,6 +1259,19 @@ pub fn configured_secrets(file: Option<&FileConfig>, env: &Env, config: Option<&
         }
     }
     out
+}
+
+/// The session's store of the person's secrets (#328, `marv_tools::secrets`): the `"secrets"` of `file` (the user's
+/// own config, never a project's: there's no project layer), the `MARV_SECRET_<NAME>` variables of `env` (Marv's
+/// own environment), and how a config entry or a command the person typed is read: as a custom provider's key is
+/// (`env:` from `env`; `command:` on the host with the host door's environment, uncached, 30 s at most).
+pub fn user_secrets(file: Option<&FileConfig>, env: &Env) -> Arc<marv_tools::secrets::SecretStore> {
+    let configured = file.and_then(|f| f.secrets.clone()).unwrap_or_default();
+    let lookup = env.clone();
+    let resolve: Arc<marv_tools::secrets::ResolveSecret> = Arc::new(move |spec: &str| {
+        crate::providers::resolve_key("the secret", spec, &lookup, &crate::providers::run_key_command)
+    });
+    Arc::new(marv_tools::secrets::SecretStore::new(configured, env, Some(resolve)))
 }
 
 /// The key a provider option carries (an SDK caller's, or `marv -p`'s resolved one), for the same redaction.
@@ -2100,5 +2146,28 @@ mod tests {
         assert_eq!(f.to_value()["hooks"], raw["hooks"]);
         let bad = FileConfig::from_value(&json!({"hooks": {"sessionStart": [""]}})).unwrap_err();
         assert!(bad.contains("hooks.sessionStart[0]"), "{bad}");
+    }
+
+    // #328: the user's secrets survive a save; a bad name or an empty helper names itself; the store reads `env:` from
+    // Marv's environment and keeps only its `MARV_SECRET_*` variables.
+    #[tokio::test]
+    async fn secrets_survive_a_save_and_resolve_from_the_users_file_and_environment() {
+        let raw = json!({"secrets": {"FLY_TOKEN": "command:pass show fly/token", "NPM": "env:NPM_TOKEN"}});
+        let f = FileConfig::from_value(&raw).unwrap();
+        assert_eq!(f.to_value()["secrets"], raw["secrets"]);
+        let bad = FileConfig::from_value(&json!({"secrets": {"fly": "x-0123456789", "OK": "command:"}})).unwrap_err();
+        assert!(bad.contains("secrets.fly") && bad.contains("secrets.OK"), "{bad}");
+        assert!(FileConfig::from_value(&json!({"secrets": ["FLY"]})).unwrap_err().contains("secrets: expected an object"));
+        let env = Env::from([
+            ("NPM_TOKEN".to_string(), "npm-guard-0123456789".to_string()),
+            ("MARV_SECRET_GH".to_string(), "gh-guard-0123456789".to_string()),
+        ]);
+        let store = user_secrets(Some(&f), &env);
+        assert_eq!(store.configured("NPM"), Some("env:NPM_TOKEN"));
+        assert_eq!(store.resolve("env:NPM_TOKEN").await.as_deref(), Ok("npm-guard-0123456789"));
+        assert_eq!(store.resolve("command:printf 'abc-0123456789\\nmore'").await.as_deref(), Ok("abc-0123456789"));
+        assert!(store.resolve("command:exit 3").await.is_err());
+        assert_eq!(store.from_env("GH"), Some("gh-guard-0123456789"));
+        assert_eq!(store.from_env("NPM_TOKEN"), None);
     }
 }

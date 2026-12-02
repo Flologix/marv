@@ -39,6 +39,8 @@ pub mod registry;
 pub mod relay;
 pub mod repair;
 pub mod schema_repair;
+pub mod secret_request;
+pub mod secrets;
 pub mod serve;
 pub mod shown;
 pub mod skill;
@@ -65,7 +67,7 @@ pub use types::{
     AgentHost, AgentProgress, Approval, ApprovalRequest, Approver, AskAnswer, AskRequest, Asker, BeforeChange, Checkpoint,
     Decision, DiffKind, DiffLine, DiffShown, DynTool, MemoryPaths, NetworkFailures, PlanHost, PlanItem, PlanStatus, Preview,
     PreviewFile, ProcessForward, ProcessForwards, ProcessHost, ProcessInfo, ProcessState, Question, QuestionOption, Repaired,
-    Scope, Skill, StartResult, Tool, ToolContext, ToolError, ToolOutput, ToolProgress,
+    Scope, SecretAnswer, SecretAsk, SecretValue, Skill, StartResult, Tool, ToolContext, ToolError, ToolOutput, ToolProgress,
 };
 
 #[cfg(test)]

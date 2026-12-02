@@ -94,7 +94,14 @@ pub fn spill_whole(text: &str, dir: &Path, call_id: &str, source: Provenance) ->
 /// What a call's long result goes through: [`spill_cut`] into the session's folder (`ToolContext::tool_output`),
 /// or the plain cut where there's none or the save fails. `source`: where the text came from (the tool's provenance),
 /// kept in the file's name so a read gives it back ([`saved_provenance`]).
+///
+/// The secrets (Marv's and the person's, #328) are taken out first: the whole copy is saved in Marv's folder, and
+/// `run_tool`'s redaction only reaches the cut text.
 pub fn cut_for_call(text: &str, ctx: &ToolContext, source: Provenance) -> String {
+    let mut text = text.to_string();
+    ctx.secrets.redact_in(&mut text);
+    ctx.user_secrets.redact_in(&mut text);
+    let text = text.as_str();
     match &ctx.tool_output {
         Some(dir) => {
             spill_cut(text, dir, ctx.call_id.as_deref().unwrap_or("call"), source).unwrap_or_else(|_| cut_for_model(text))

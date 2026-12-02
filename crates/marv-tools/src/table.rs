@@ -59,6 +59,9 @@ pub fn examples() -> Vec<Example> {
         ex("bash", json!({"command": "cargo fetch", "network": true})),
         ex("bash", json!({"command": "git commit -m x", "git_write": true})),
         ex("bash", json!({"command": "ls ~", "sandbox": false})),
+        // #328: a command that names a secret asks every time, sandboxed and offline or not.
+        ex("bash", json!({"command": "./deploy.sh \"$MARV_SECRET_FLY_TOKEN\""})),
+        ex("bash", json!({"command": "flyctl deploy --access-token \"$MARV_SECRET_FLY_TOKEN\"", "network": true})),
         ex("process", json!({"action": "start", "command": "npm run dev"})),
         ex("process", json!({"action": "start", "command": "npm run dev", "network": true})),
         ex("process", json!({"action": "list"})),
@@ -70,6 +73,7 @@ pub fn examples() -> Vec<Example> {
             json!({"questions": [{"question": "Which database?", "header": "Database", "options": [
                 {"label": "Postgres", "description": "the server"}, {"label": "SQLite", "description": "a file"}]}]}),
         ),
+        ex("secret_request", json!({"name": "FLY_TOKEN", "purpose": "Deploy the app to Fly.io"})),
         ex("exit_plan", json!({"plan": "Add a cache.\n\n1. Read src/db.rs\n2. Add src/cache.rs"})),
         ex("agent", json!({"description": "find the bug", "prompt": "Find it."})),
         ex("agent", json!({"description": "fix the bug", "prompt": "Fix it.", "isolation": "worktree"})),
