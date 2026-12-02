@@ -199,6 +199,7 @@ Sandboxed reads, edits and test runs go ahead on their own; a commit, the networ
 | `/compact` | Summarize the conversation to free up context (`/compact <what to keep>`) |
 | `/plan` | Your Marv plan and the model allowance left (`/plan manage` opens the billing page; [Marv plan](#marv-plan)) |
 | `/cost` | Tokens used and cost so far, per model when more than one served the session |
+| `/context` | What fills the context window: the system prompt (instructions, memory, skills), tool definitions (MCP per server), messages and free space, plus the five largest items |
 | `/sandbox` | Show or set the command sandbox (`/sandbox on`, `/sandbox off`) |
 | `/yolo` | Run edits and sandboxed commands without asking (`/yolo on`, `/yolo off`) |
 | `/mode` | Plan mode: explore read-only, then approve a plan before any change (`/mode plan`, `/mode default`; shift+tab switches) |
@@ -533,6 +534,8 @@ The radio is a live channel between your Marvs on this machine. It's **off unles
 
 **Session-start hooks.** `"hooks": {"sessionStart": ["bd ready", {"command": "git status -s", "timeout": 5}]}` runs those commands, in order, whenever a conversation starts: when Marv starts (the TUI and `marv -p`), after `/clear` and on a resume (never in subagents). They run like your own shell command: bash, in the project folder, outside the sandbox, with your environment minus Marv's keys and secret-looking variables. Each has a timeout in seconds (default 15) and its output is cut to 8 KB. Their output goes to the model once, at the start of your first message, labelled with each command and quoted as data; the TUI shows one line per hook. Like a web page or an MCP result, hook output **taints the conversation**: from then on anything that can send data out asks first, even in yolo, because what a command prints (issue titles in `bd ready`, say) can come from anyone. Add `"trusted": true` to a hook (`{"command": "date", "trusted": true}`) when you vouch for its output; a hook that prints nothing taints nothing. A hook that fails or times out is a one-line note and never stops Marv from starting. Hooks are read **only from your own `~/.marv/config.json`**: a project's `.marv/config.json` naming `hooks` is refused with a startup note and never run, so cloning a repository can't make Marv run its commands.
 
+**Custom status line.** `"statusLine": {"command": "~/.marv/statusline.sh", "refreshMs": 1000}` fills the right side of the status bar with the first line your command prints (the left side, with yolo and the key hints, stays). The command gets one JSON object on stdin: `marvVersion`, `sessionId`, `cwd`, `provider`, `model`, `cost`, `context` (`used`, `limit`, `percent`), `yolo`, `mode` (`default` or `plan`), `style`, `busy` and `processes`. It runs like a hook (bash, the project folder, outside the sandbox), with a 1-second timeout (`timeoutMs` changes it); colours and other escape sequences are dropped. It runs when Marv starts and whenever something in that JSON changes, at most once per `refreshMs`; with `refreshMs` it also runs on that timer (for a clock or a git branch), without it an idle Marv runs nothing. If it fails, times out or prints nothing, the built-in bar comes back and the error is shown once. Like hooks, it's read **only from your own `~/.marv/config.json`**, never a project's.
+
 | Environment variable | Effect |
 |---|---|
 | `OPENROUTER_API_KEY` | Overrides the saved OpenRouter key |
@@ -607,7 +610,7 @@ Two kinds of call ask a person every time, even in yolo, so `--approve` alone do
 |---|---|
 | `-p <prompt>` or `-p -` (stdin) | The prompt (required; `marv run <prompt>` is an alias, and `marv run` alone reads stdin) |
 | `--output text` | Print the final reply as text (default) |
-| `--output json` | Print a JSON object with `reply`, `reason`, `steps`, `usage` (and `refused`, when calls were) |
+| `--output json` | Print a JSON object with `reply`, `reason`, `steps`, `usage` (with `usage.context`: what fills the context window, as `/context` shows it) (and `refused`, when calls were) |
 | `--output stream-json` | Print a JSON line per event as it happens |
 | `--approve <name>` | Auto-approve calls in this scope (repeatable) |
 | `--approve-tainted` | Also approve egress in those scopes after the session read untrusted content |

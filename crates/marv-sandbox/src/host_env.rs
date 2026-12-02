@@ -58,6 +58,14 @@ pub fn host_program(name: &str, path: Option<&str>, outside: &[&std::path::Path]
 mod tests {
     use super::*;
 
+    /// #328: a secret given to Marv as `MARV_SECRET_<NAME>` never reaches a host command (a hook, the status line, a
+    /// key helper, bash with sandbox: false): only a command naming it gets it, through `marv_tools::secrets`.
+    #[test]
+    fn marvs_secret_variables_stay_behind() {
+        assert!(secret_variable("MARV_SECRET_FLY_TOKEN", "fly-0123456789"));
+        assert!(secret_variable("MARV_SECRET_X1", "plain"));
+    }
+
     /// Marv's `tests/host-env.test.ts` environment.
     fn env() -> Vec<(String, String)> {
         [

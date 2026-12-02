@@ -339,6 +339,8 @@ pub struct App {
     splash: Option<Splash>,
     commands: Vec<CommandInfo>,
     status: StatusInfo,
+    /// #312: the user's status line command's last line, in place of the bar's right side.
+    status_line: Option<String>,
     welcome: WelcomeInfo,
     martian: MartianAnimation,
 
@@ -455,6 +457,7 @@ impl App {
             port,
             events,
             status: options.status.clone(),
+            status_line: None,
             welcome: options.welcome.clone(),
             options,
             phase,
@@ -869,6 +872,10 @@ impl App {
             }
             UiEvent::StatusInfo(status) => {
                 self.status = status;
+                self.dirty = true;
+            }
+            UiEvent::StatusLine(line) => {
+                self.status_line = line;
                 self.dirty = true;
             }
             UiEvent::Welcome(welcome) => {
@@ -2097,6 +2104,7 @@ impl App {
             confirm_exit: self.confirm_exit.is_some(),
             flash: self.flash.as_ref().map(|(text, _)| text.as_str()),
             usage: status_bar::usage_text(self.last_usage.as_ref(), &self.totals, self.status.context_length),
+            custom: self.status_line.as_deref(),
             busy,
             agents: self.agents_running,
             viewing: self.viewing.is_some(),
@@ -2138,7 +2146,7 @@ impl App {
         } else if let Some((_, view)) = self.approval.as_ref().filter(|_| self.setup.is_none()) {
             view.render(above_status, buf);
             // At an approval the bar is always busy and never asks to confirm an exit.
-            StatusBar { confirm_exit: false, busy: true, usage: None, ..bar }.render(status_area, buf);
+            StatusBar { confirm_exit: false, busy: true, usage: None, custom: None, ..bar }.render(status_area, buf);
         } else if let Some(setup) = &self.setup {
             setup.render(panel, buf);
         } else if let Some(palette) = &self.palette {

@@ -1577,6 +1577,11 @@ impl MarvSession {
     pub fn provider_name(&self) -> String {
         self.state().provider.name().to_string()
     }
+    /// The provider's id and the model, apart ("openrouter", "x/y"): the status line's JSON (#312).
+    pub fn provider_and_model(&self) -> (String, String) {
+        let s = self.state();
+        (s.factory.id().to_string(), s.factory.model().to_string())
+    }
     /// The model's context window in tokens, when known (Ollama's num_ctx, or OpenRouter's model list).
     pub fn context_length(&self) -> Option<u64> {
         let s = self.state();
@@ -4323,6 +4328,19 @@ impl MarvSession {
         if let Some(SystemPrompt::Replace(text)) = &init.system_prompt {
             return text.clone();
         }
+        let radio = self.state().radio_offered;
+        let base = system_prompt(&self.prompt_input());
+        // #124: one fixed section while this conversation offers radio_tx (never a roster, a name or a state).
+        let base = if radio { format!("{base}{}", crate::radio::RADIO_PROMPT) } else { base };
+        match &init.system_prompt {
+            Some(SystemPrompt::Append(more)) => format!("{base}\n\n{more}"),
+            _ => base,
+        }
+    }
+
+    /// What the main agent's system prompt is made from (`build_system`, and `/context`'s split of it).
+    fn prompt_input(&self) -> PromptInput {
+        let init = &self.inner.init;
         let (memory, radio, style, added) = {
             let s = self.state();
             (s.memories.clone(), s.radio_offered, s.style.clone(), s.added.clone())
@@ -4331,7 +4349,7 @@ impl MarvSession {
         if radio {
             tools.push(crate::radio::RADIO_TX.into());
         }
-        let base = system_prompt(&PromptInput {
+        PromptInput {
             cwd: self.cwd(),
             tools,
             instructions: init.instructions.clone(),
@@ -4371,13 +4389,40 @@ impl MarvSession {
             limits: (init.files_anywhere && !init.sandbox).then(crate::prompt::machine_limits).flatten(),
             // #310: changed only by `set_style`, which rebuilds the prompt on purpose (one cache miss).
             style,
-        });
-        // #124: one fixed section while this conversation offers radio_tx (never a roster, a name or a state).
-        let base = if radio { format!("{base}{}", crate::radio::RADIO_PROMPT) } else { base };
-        match &init.system_prompt {
-            Some(SystemPrompt::Append(more)) => format!("{base}\n\n{more}"),
-            _ => base,
         }
+    }
+
+    /// `/context` (#311): what fills the context window now, by category, estimated the way compaction estimates
+    /// (`marv_core::estimate_tokens`) and scaled to the provider's own count of the last request when there is one.
+    /// What the next request would send: the system prompt, the tool specs on offer, and the conversation.
+    pub fn context_breakdown(&self) -> crate::context::ContextBreakdown {
+        let system = self.system_prompt();
+        let parts = match &self.inner.init.system_prompt {
+            // The caller's own prompt: none of Marv's sections are in it.
+            Some(SystemPrompt::Replace(_)) => crate::prompt::PromptParts { base: system.clone(), ..Default::default() },
+            _ => {
+                let mut parts = crate::prompt::prompt_parts(&self.prompt_input());
+                // Rebuilt now, a piece can differ from what the conversation's prompt holds (a folder added since
+                // comes as a note in a message, #307; the date): one not found as it is counts as "other" instead.
+                for part in [&mut parts.base, &mut parts.instructions, &mut parts.added, &mut parts.memory, &mut parts.skills] {
+                    if !system.contains(part.as_str()) {
+                        part.clear();
+                    }
+                }
+                parts
+            }
+        };
+        let specs = self.offered().0;
+        let history = self.conversation();
+        let reported = self.state().last.map(|u| u.prompt_tokens + u.completion_tokens);
+        crate::context::breakdown(&crate::context::ContextInput {
+            system: &system,
+            parts: &parts,
+            specs: &specs,
+            history: &history,
+            reported,
+            context_length: self.context_length(),
+        })
     }
 
     /// Whether a conversation starting now starts with the radio on (#124): only a session that can be on it (the
@@ -4680,8 +4725,9 @@ impl MarvSession {
         if crate::mentions::parse_mentions(text).is_empty() {
             return None;
         }
-        // #307's added folders go in `extra` when they land.
-        let roots = crate::mentions::MentionRoots::new(&self.inner.init.root, crate::paths::home_dir());
+        // The session's added folders (#307) too, read under the same rules.
+        let mut roots = crate::mentions::MentionRoots::new(&self.inner.init.root, crate::paths::home_dir());
+        roots.extra = self.added_dirs();
         let text = text.to_string();
         tokio::task::spawn_blocking(move || crate::mentions::attach(&text, &roots)).await.ok().flatten()
     }
@@ -8835,6 +8881,24 @@ mod turn_tests {
     }
 
     // ---- @-mentions (#306) ----
+
+    /// #307: a file in an added folder is attached by its absolute path; outside every root it isn't.
+    #[tokio::test]
+    async fn at_mentions_reach_an_added_folder() {
+        let dirs = Dirs::new();
+        let other = dirs.project.parent().unwrap().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("spec.md"), "the spec\n").unwrap();
+        let provider = Scripted::new(vec![say("one"), say("two")]);
+        let s = scripted(&dirs, &provider, |_| {});
+        let path = other.join("spec.md").display().to_string();
+        collect(go(&s, &format!("read @{path}"))).await;
+        assert!(!text_of(provider.requests()[0].0.last().unwrap()).contains("the spec"));
+        s.add_dir(&other.display().to_string()).await.unwrap();
+        collect(go(&s, &format!("read @{path}"))).await;
+        let sent = text_of(provider.requests()[1].0.last().unwrap()).to_string();
+        assert!(sent.contains("    1→the spec"), "{sent}");
+    }
 
     #[tokio::test]
     async fn at_mentions_attach_the_file_after_the_message_fenced_and_the_transcript_keeps_what_was_typed() {
