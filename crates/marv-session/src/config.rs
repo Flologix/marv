@@ -195,6 +195,9 @@ pub struct FileConfig {
     pub checkpoints: Option<bool>,
     /// Session-start hooks (#108). Read only from this file, the user's own: no project file ever fills it.
     pub hooks: Option<crate::hooks::Hooks>,
+    /// `statusLine` (#312): the command whose output fills the TUI's status bar. Like `hooks`, read only from this
+    /// file, the user's own.
+    pub status_line: Option<crate::statusline::StatusLine>,
     /// After a turn, suggest the next message in the empty prompt (default on; Tab takes it).
     pub suggestions: Option<bool>,
     /// `updateCheck`: the TUI checks once a day for a newer Marv and says so (default on; marv-cli's `update`).
@@ -230,6 +233,12 @@ pub struct FileConfig {
     pub notify: Option<crate::notify::NotifySettings>,
     /// `style` (#310): the output style sessions start with (`crate::styles`); unset: `default`.
     pub style: Option<String>,
+    /// `imageModel` (#175): the model, on the same provider, that describes attached images when the session's model
+    /// can't read them (or always, with `images: "describe"`).
+    pub image_model: Option<String>,
+    /// `images` (#175): `"auto"` (default: the session's model sees an image itself when it can) or `"describe"`
+    /// (always the quarantined reader).
+    pub images: Option<crate::images::ImagesSetting>,
     /// `answerCheckpoint` (#289): tool calls with no text to the user, in a turn that changed no files, before Marv
     /// tells the model to answer if it can (once a turn); `0`: never. Unset: the TUI's 12, `marv -p`'s off.
     pub answer_checkpoint: Option<u32>,
@@ -802,9 +811,23 @@ impl FileConfig {
             .map_err(|e| problems.extend(e))
             .ok()
             .flatten();
+        let images = match map.get("images") {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_str().and_then(crate::images::ImagesSetting::parse) {
+                Some(setting) => Some(setting),
+                None => {
+                    problems.push("images: expected \"auto\" or \"describe\"".into());
+                    None
+                }
+            },
+        };
         let hooks = match map.get("hooks") {
             None | Some(Value::Null) => None,
             Some(v) => crate::hooks::Hooks::from_value(v).map_err(|e| problems.push(e)).ok(),
+        };
+        let status_line = match map.get("statusLine") {
+            None | Some(Value::Null) => None,
+            Some(v) => crate::statusline::StatusLine::from_value(v).map_err(|e| problems.push(e)).ok(),
         };
         let config = Self {
             provider,
@@ -833,6 +856,7 @@ impl FileConfig {
             checks: boolean("checks", &mut problems),
             checkpoints: boolean("checkpoints", &mut problems),
             hooks,
+            status_line,
             suggestions: boolean("suggestions", &mut problems),
             update_check: boolean("updateCheck", &mut problems),
             mcp_tools,
@@ -848,6 +872,8 @@ impl FileConfig {
             web_search,
             notify,
             style: string("style", &mut problems),
+            image_model: string("imageModel", &mut problems),
+            images,
             answer_checkpoint,
         };
         if problems.is_empty() { Ok(config) } else { Err(problems.join("\n")) }
@@ -890,6 +916,7 @@ impl FileConfig {
         put("checks", self.checks.map(Value::from));
         put("checkpoints", self.checkpoints.map(Value::from));
         put("hooks", self.hooks.as_ref().map(crate::hooks::Hooks::to_value));
+        put("statusLine", self.status_line.as_ref().map(crate::statusline::StatusLine::to_value));
         put("suggestions", self.suggestions.map(Value::from));
         put("updateCheck", self.update_check.map(Value::from));
         put("mcpTools", self.mcp_tools.and_then(|m| serde_json::to_value(m).ok()));
@@ -920,6 +947,8 @@ impl FileConfig {
         put("mesh", (!mesh.is_empty()).then_some(Value::Object(mesh)));
         put("herdr", self.herdr_peers.map(|n| serde_json::json!({"peers": n})));
         put("style", self.style.clone().map(Value::from));
+        put("imageModel", self.image_model.clone().map(Value::from));
+        put("images", self.images.map(|i| Value::from(i.as_str())));
         put("answerCheckpoint", self.answer_checkpoint.map(Value::from));
         put("providers", self.providers.as_ref().map(crate::providers::to_value));
         put("llamaCpp", self.llama_cpp.as_ref().map(crate::local_model::LlamaCppSetting::to_value));
@@ -986,6 +1015,10 @@ pub struct Config {
     pub herdr_peers: u32,
     /// `style` (#310): the output style sessions start with; `None`: `default`.
     pub style: Option<String>,
+    /// `imageModel` (#175); `None`: no reader model.
+    pub image_model: Option<String>,
+    /// `images` (#175): who sees an attached image.
+    pub images: crate::images::ImagesSetting,
     /// `answerCheckpoint` (#289) when the file sets it; 0: off. Unset, each front end picks its own: the TUI
     /// `marv_agent::agent::DEFAULT_ANSWER_CHECKPOINT` (a person is waiting for the answer), `marv -p` off (unattended
     /// runs such as Terminal-Bench are often all bash, where an "answer now" nudge would mislead).
@@ -1172,6 +1205,8 @@ pub fn resolve_config(file: Option<&FileConfig>, env: &Env) -> Config {
         radio_titles: file.and_then(|f| f.mesh_radio).is_none_or(|r| r.titles),
         herdr_peers: file.and_then(|f| f.herdr_peers).unwrap_or(DEFAULT_HERDR_PEERS),
         style: file.and_then(|f| f.style.clone()).filter(|s| !s.trim().is_empty()),
+        image_model: file.and_then(|f| f.image_model.clone()).filter(|m| !m.trim().is_empty()),
+        images: file.and_then(|f| f.images).unwrap_or_default(),
         answer_checkpoint: file.and_then(|f| f.answer_checkpoint),
         auth_file: env
             .get("MARV_CONFIG_DIR")
@@ -2112,5 +2147,16 @@ mod tests {
         assert_eq!(f.to_value()["hooks"], raw["hooks"]);
         let bad = FileConfig::from_value(&json!({"hooks": {"sessionStart": [""]}})).unwrap_err();
         assert!(bad.contains("hooks.sessionStart[0]"), "{bad}");
+    }
+
+    // #312: the status line survives a save the same way; a bad one names itself.
+    #[test]
+    fn the_status_line_survives_a_save_and_a_bad_one_is_rejected() {
+        let raw = json!({"provider": "ollama", "statusLine": {"command": "~/.marv/statusline.sh", "refreshMs": 1000}});
+        let f = FileConfig::from_value(&raw).unwrap();
+        assert_eq!(f.status_line.as_ref().unwrap().command, "~/.marv/statusline.sh");
+        assert_eq!(f.to_value()["statusLine"], raw["statusLine"]);
+        let bad = FileConfig::from_value(&json!({"statusLine": {"command": "x", "refreshMs": 1}})).unwrap_err();
+        assert!(bad.contains("statusLine.refreshMs"), "{bad}");
     }
 }

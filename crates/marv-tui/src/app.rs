@@ -341,6 +341,8 @@ pub struct App {
     splash: Option<Splash>,
     commands: Vec<CommandInfo>,
     status: StatusInfo,
+    /// #312: the user's status line command's last line, in place of the bar's right side.
+    status_line: Option<String>,
     welcome: WelcomeInfo,
     martian: MartianAnimation,
 
@@ -457,6 +459,7 @@ impl App {
             port,
             events,
             status: options.status.clone(),
+            status_line: None,
             welcome: options.welcome.clone(),
             options,
             phase,
@@ -698,7 +701,11 @@ impl App {
                 } else if self.phase == Phase::Main && self.setup.is_none() && self.approval.is_none() && self.picker.is_none() {
                     match &mut self.palette {
                         Some(palette) => palette.paste(&text),
-                        None => self.prompt.paste(&text),
+                        // #175: a dragged-in image file arrives as its path: it becomes an image chip.
+                        None => match pasted_image_path(&text) {
+                            Some(path) => self.port.attach_image(crate::view::ImageSource::Path(path)),
+                            None => self.prompt.paste(&text),
+                        },
                     }
                     self.dirty = true;
                 }
@@ -890,6 +897,10 @@ impl App {
                 self.status = status;
                 self.dirty = true;
             }
+            UiEvent::StatusLine(line) => {
+                self.status_line = line;
+                self.dirty = true;
+            }
             UiEvent::Welcome(welcome) => {
                 self.welcome = welcome;
                 self.dirty = true;
@@ -1040,6 +1051,11 @@ impl App {
                 // anything typed since, its paste chips kept.
                 self.prompt.give_back(&texts.join("\n"));
                 self.system("✻ Not sent: the turn ended before its next step. Your message is back in the prompt.");
+            }
+            // #175: an image read for the prompt.
+            UiEvent::ImageAttached(image) => {
+                self.prompt.attach_image(image);
+                self.dirty = true;
             }
             // #184: the queue changed (a message queued, edited, dropped or started).
             UiEvent::Queued(list) => {
@@ -1705,6 +1721,12 @@ impl App {
             if self.on_queue_key(key) {
                 return;
             }
+            // #175: ctrl+v reads the clipboard's image (a terminal's own paste, ctrl+shift+v, is text and arrives as a
+            // paste); it comes back as a chip, or a message says there was none.
+            if key.code == KeyCode::Char('v') && key.modifiers == KeyModifiers::CONTROL {
+                self.port.attach_image(crate::view::ImageSource::Clipboard);
+                return;
+            }
             let busy = self.busy();
             match self.prompt.on_key(key, busy, &self.commands) {
                 Some(PromptOutcome::Submit(text)) => self.submit(&text, now),
@@ -1792,6 +1814,16 @@ impl App {
     /// Marv's `handleSubmit`.
     fn submit(&mut self, raw: &str, now: Instant) {
         let text = raw.trim();
+        let images = self.prompt.images();
+        if !images.is_empty() && !text.starts_with('/') {
+            // #175: images go with a message of their own (even an empty one), never into the queue.
+            if self.busy() {
+                self.flash = Some(("Images go when the turn ends: press Enter then".into(), Instant::now() + NOTICE_MS));
+                self.dirty = true;
+                return;
+            }
+            return self.submit_now(text.to_string(), images, now);
+        }
         if text.is_empty() {
             // #184: idle with messages a stop kept queued, Enter on the empty prompt sends the oldest.
             if !self.busy()
@@ -1799,7 +1831,7 @@ impl App {
                 && let Some(next) = self.port.take_queued()
             {
                 self.queued.retain_first(&next);
-                self.submit_now(next, now);
+                self.submit_now(next, Vec::new(), now);
             }
             return;
         }
@@ -1818,7 +1850,7 @@ impl App {
             }
             return;
         }
-        self.submit_now(text.to_string(), now);
+        self.submit_now(text.to_string(), Vec::new(), now);
     }
 
     /// Enter while a turn runs (#184): the line leaves the prompt for the queue, listed above it, and goes when the turn
@@ -1834,9 +1866,14 @@ impl App {
         self.port.queue(text);
     }
 
-    /// Sends `text` (trimmed, not empty) as a new turn or a command: the prompt empties and remembers it.
-    fn submit_now(&mut self, text: String, now: Instant) {
+    /// Sends `text` (trimmed, not empty unless it has images) as a new turn or a command: the prompt empties and
+    /// remembers it. `/image` keeps the images already on the prompt (it adds one).
+    fn submit_now(&mut self, text: String, images: Vec<marv_core::ImagePart>, now: Instant) {
+        let kept = if text.starts_with("/image") { self.prompt.images() } else { Vec::new() };
         self.prompt.set("");
+        for image in kept {
+            self.prompt.attach_image(image);
+        }
         self.scroll.follow();
         if self.viewing.is_some() {
             self.open_view(None);
@@ -1853,9 +1890,16 @@ impl App {
         if text.starts_with('/') {
             self.port.run_command(text);
         } else {
-            self.add_message(message(Role::User, text.clone()));
+            // #175: the transcript shows each image as its chip.
+            let labels: Vec<String> = images.iter().map(marv_core::ImagePart::label).collect();
+            let shown = match labels.is_empty() {
+                true => text.clone(),
+                false if text.is_empty() => labels.join(" "),
+                false => format!("{text}\n{}", labels.join(" ")),
+            };
+            self.add_message(message(Role::User, shown));
             self.start_turn(now);
-            self.port.send(text);
+            self.port.send_images(text, images);
         }
     }
 
@@ -2120,6 +2164,7 @@ impl App {
             confirm_exit: self.confirm_exit.is_some(),
             flash: self.flash.as_ref().map(|(text, _)| text.as_str()),
             usage: status_bar::usage_text(self.last_usage.as_ref(), &self.totals, self.status.context_length),
+            custom: self.status_line.as_deref(),
             busy,
             agents: self.agents_running,
             viewing: self.viewing.is_some(),
@@ -2161,7 +2206,7 @@ impl App {
         } else if let Some((_, view)) = self.approval.as_ref().filter(|_| self.setup.is_none()) {
             view.render(above_status, buf);
             // At an approval the bar is always busy and never asks to confirm an exit.
-            StatusBar { confirm_exit: false, busy: true, usage: None, ..bar }.render(status_area, buf);
+            StatusBar { confirm_exit: false, busy: true, usage: None, custom: None, ..bar }.render(status_area, buf);
         } else if let Some(setup) = &self.setup {
             setup.render(panel, buf);
         } else if let Some(palette) = &self.palette {
@@ -2298,6 +2343,35 @@ fn next_reveal<'a>(shown: &str, full: &'a str, paced: bool) -> (&'a str, bool) {
     (&full[..end], end < full.len())
 }
 
+/// #175: a paste that is only an image file's absolute path (a file dragged onto the terminal: quoted, `\ `-escaped
+/// or a `file://` address), which the engine then reads. A relative path stays text: there's no telling where it is
+/// from here, and a path in a sentence is the person's words.
+fn pasted_image_path(text: &str) -> Option<String> {
+    let line = text.trim();
+    if line.contains('\n') || !has_image_extension(line.trim_matches(['\'', '"'])) {
+        return None;
+    }
+    let mut path = line.trim_matches(['\'', '"']).to_string();
+    if let Some(rest) = path.strip_prefix("file://") {
+        path = rest.replace("%20", " ");
+    }
+    let path = path.replace("\\ ", " ");
+    let absolute = path.starts_with('/') || path.starts_with("~/");
+    let exists = || match path.strip_prefix("~/") {
+        Some(rest) => std::env::var_os("HOME").is_some_and(|home| std::path::Path::new(&home).join(rest).is_file()),
+        None => std::path::Path::new(&path).is_file(),
+    };
+    (absolute && exists()).then_some(path)
+}
+
+/// The image extensions `marv_session::images` takes (this crate never imports the engine).
+fn has_image_extension(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| ["png", "jpg", "jpeg", "webp", "gif"].contains(&e.to_ascii_lowercase().as_str()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2359,6 +2433,8 @@ mod tests {
         Queue(String),
         LoadProcesses(Option<String>),
         StopProcess(String),
+        SendImages(String, Vec<String>),
+        AttachImage(crate::view::ImageSource),
         Rewind(u32, crate::view::RewindKind),
     }
 
@@ -2398,6 +2474,15 @@ mod tests {
         }
         fn send(&self, text: String) {
             self.calls.lock().unwrap().push(Call::Send(text));
+        }
+        fn send_images(&self, text: String, images: Vec<marv_core::ImagePart>) {
+            match images.is_empty() {
+                true => self.send(text),
+                false => self.calls.lock().unwrap().push(Call::SendImages(text, images.into_iter().map(|i| i.name).collect())),
+            }
+        }
+        fn attach_image(&self, source: crate::view::ImageSource) {
+            self.calls.lock().unwrap().push(Call::AttachImage(source));
         }
         fn send_now(&self, text: String) {
             self.calls.lock().unwrap().push(Call::SendNow(text));
@@ -4010,6 +4095,64 @@ mod tests {
         h.key(ESC);
         assert!(!h.app.exiting());
         assert!(h.frame().contains("Type a message"));
+    }
+
+    fn image(name: &str) -> marv_core::ImagePart {
+        marv_core::ImagePart {
+            media_type: "image/png".into(),
+            name: name.into(),
+            sha256: "0".repeat(64),
+            width: 10,
+            height: 10,
+            bytes: 120 * 1024,
+            data: std::sync::Arc::from("iVBORw0KGgo="),
+        }
+    }
+
+    /// #175: ctrl+v asks the engine for the clipboard's image; it comes back as a chip `[image: name, size]` that
+    /// Backspace removes; Enter sends the message with the images still on the prompt, and the transcript shows them.
+    #[test]
+    fn ctrl_v_attaches_the_clipboards_image_as_a_chip_sent_with_the_message() {
+        let mut h = harness();
+        h.ctrl('v');
+        assert_eq!(h.calls(), [Call::AttachImage(crate::view::ImageSource::Clipboard)]);
+        h.event(UiEvent::ImageAttached(image("clipboard")));
+        assert!(h.frame().contains("[image: clipboard, 120 KB]"), "{}", h.frame());
+        // Removable like any chip: Backspace over the space after it, then over the chip.
+        h.key(KeyCode::Backspace);
+        h.key(KeyCode::Backspace);
+        assert!(!h.frame().contains("[image:"), "{}", h.frame());
+        h.event(UiEvent::ImageAttached(image("shot.png")));
+        h.typed("what's wrong here?");
+        assert_eq!(h.calls()[1], Call::SendImages("what's wrong here?".into(), vec!["shot.png".into()]));
+        assert!(h.frame().contains("[image: shot.png, 120 KB]"), "the transcript shows it:\n{}", h.frame());
+        assert!(h.app.prompt.images().is_empty());
+        // An image alone is a message too.
+        h.event(UiEvent::TurnEnd { turn: String::new(), reason: TurnEndReason::Loop(StopReason::End) });
+        h.event(UiEvent::ImageAttached(image("b.png")));
+        h.key(ENTER);
+        assert_eq!(h.calls()[2], Call::SendImages(String::new(), vec!["b.png".into()]));
+    }
+
+    /// #175: a pasted absolute path to an image file (a file dragged onto the terminal) is read as an image; any other
+    /// paste stays text.
+    #[test]
+    fn a_dragged_in_image_file_becomes_an_attachment() {
+        let dir = std::env::temp_dir().join(format!("marv-tui-img-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("my shot.png");
+        std::fs::write(&file, b"x").unwrap();
+        let mut h = harness();
+        let pasted = format!("'{}'", file.display());
+        h.app.on_event(Event::Paste(pasted), h.now);
+        assert_eq!(h.calls(), [Call::AttachImage(crate::view::ImageSource::Path(file.display().to_string()))]);
+        h.app.on_event(Event::Paste(file.display().to_string().replace(' ', "\\ ")), h.now);
+        assert_eq!(h.calls().len(), 2);
+        h.app.on_event(Event::Paste("notes/plan.png".into()), h.now);
+        h.app.on_event(Event::Paste(dir.join("missing.png").display().to_string()), h.now);
+        assert_eq!(h.calls().len(), 2, "a relative or missing path stays text");
+        assert!(h.app.prompt.text().contains("notes/plan.png"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     // Marv tests/app.test.tsx "MCP logins (#18)": the code in a pasted callback never reaches the model, the

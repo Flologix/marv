@@ -20,7 +20,13 @@
 //! - **Sent once**, at the start of the conversation's first user message ([`hooks_note`]), never in the system prompt:
 //!   the system prompt stays byte-stable, so the cached prefix holds. The session runs them at the start, after
 //!   `clear()` and on `resume()`; never in subagents.
+//!
+//! The same `hooks` object holds the lifecycle hooks (#304: `preToolUse`, `postToolUse`, `userPromptSubmit`, `stop`,
+//! `subagentStop`, `notification`, `preCompact`, `sessionEnd`; [`HookEvent`], [`EventHook`]), read from the same file
+//! by the same rule ([`event_hooks`]) and run by [`crate::event_hooks`]. Claude Code's names (`PreToolUse`) and its
+//! nested `{ "matcher", "hooks": [...] }` form are accepted, so its config pastes in.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -57,6 +63,190 @@ impl HookCommand {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Hooks {
     pub session_start: Vec<HookCommand>,
+    /// The lifecycle hooks (#304), by event, each list in the config's order. Run by [`crate::event_hooks`].
+    pub events: BTreeMap<HookEvent, Vec<EventHook>>,
+}
+
+/// A lifecycle event a hook can run on (#304), named as Claude Code names it, so its hook scripts work here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum HookEvent {
+    /// Before a tool call runs: it can block the call (the reason goes to the model), allow an ordinary ask, or make
+    /// the call ask.
+    PreToolUse,
+    /// After a tool call ran: what it says goes to the model with the result.
+    PostToolUse,
+    /// A person's message, before it's sent: it can refuse it, or add context to it.
+    UserPromptSubmit,
+    /// The main agent is about to end its turn: it can send it back to work, at most [`MAX_STOP_CONTINUES`] times.
+    Stop,
+    /// A subagent is about to finish: the same, for the subagent.
+    SubagentStop,
+    /// Marv is waiting for the person: an approval, or the end of a turn.
+    Notification,
+    /// Before the conversation is compacted.
+    PreCompact,
+    /// The conversation ends: `/clear`, or Marv closing.
+    SessionEnd,
+}
+
+/// How many times the stop hooks may send the agent back to work in one turn (and a subagent in one run): a hook
+/// that always says "keep going" can't keep it going forever.
+pub const MAX_STOP_CONTINUES: u32 = 3;
+
+impl HookEvent {
+    pub const ALL: [Self; 8] = [
+        Self::PreToolUse,
+        Self::PostToolUse,
+        Self::UserPromptSubmit,
+        Self::Stop,
+        Self::SubagentStop,
+        Self::Notification,
+        Self::PreCompact,
+        Self::SessionEnd,
+    ];
+
+    /// The config file's key, like its other keys (`preToolUse`).
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::PreToolUse => "preToolUse",
+            Self::PostToolUse => "postToolUse",
+            Self::UserPromptSubmit => "userPromptSubmit",
+            Self::Stop => "stop",
+            Self::SubagentStop => "subagentStop",
+            Self::Notification => "notification",
+            Self::PreCompact => "preCompact",
+            Self::SessionEnd => "sessionEnd",
+        }
+    }
+
+    /// Claude Code's name (`PreToolUse`): the hook's `hook_event_name`, and accepted as the config key too, so a
+    /// Claude Code `hooks` block pastes in as it is.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::PreToolUse => "PreToolUse",
+            Self::PostToolUse => "PostToolUse",
+            Self::UserPromptSubmit => "UserPromptSubmit",
+            Self::Stop => "Stop",
+            Self::SubagentStop => "SubagentStop",
+            Self::Notification => "Notification",
+            Self::PreCompact => "PreCompact",
+            Self::SessionEnd => "SessionEnd",
+        }
+    }
+
+    /// Whether a `matcher` picks the calls it runs on (the tool events); the others run every time.
+    pub fn matches_tools(self) -> bool {
+        matches!(self, Self::PreToolUse | Self::PostToolUse)
+    }
+}
+
+/// A lifecycle hook (#304): a command, and for the tool events the tools it runs on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventHook {
+    /// A regular expression the whole tool name must match (`bash|edit_file`, or Claude Code's `Bash|Edit`: see
+    /// [`CC_TOOL_NAMES`]). `None`: every tool.
+    pub matcher: Option<String>,
+    pub hook: HookCommand,
+}
+
+/// A lifecycle hook's time limit when its entry gives none (Claude Code's default).
+pub const EVENT_DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Marv's tool names and what Claude Code calls them, so a Claude Code matcher (`Bash`, `Edit|Write`) picks the same
+/// calls here.
+pub const CC_TOOL_NAMES: &[(&str, &[&str])] = &[
+    ("bash", &["Bash"]),
+    ("edit_file", &["Edit", "MultiEdit"]),
+    ("write_file", &["Write"]),
+    ("read_file", &["Read"]),
+    ("grep", &["Grep"]),
+    ("glob", &["Glob"]),
+    ("web_fetch", &["WebFetch"]),
+    ("web_search", &["WebSearch"]),
+    ("agent", &["Task"]),
+    ("plan", &["TodoWrite"]),
+];
+
+/// The regular expression a matcher is read as: the whole name must match.
+fn matcher_regex(matcher: &str) -> Result<regex::Regex, regex::Error> {
+    regex::Regex::new(&format!("^(?:{matcher})$"))
+}
+
+/// Whether a hook with `matcher` runs on a call of `tool`: no matcher, an empty one or `*` runs on every tool;
+/// otherwise the whole name, or one of its Claude Code names, must match the regular expression.
+pub fn matcher_matches(matcher: Option<&str>, tool: &str) -> bool {
+    let Some(matcher) = matcher.map(str::trim).filter(|m| !m.is_empty() && *m != "*") else { return true };
+    // Checked when the config was read; one that doesn't compile matches nothing.
+    let Ok(re) = matcher_regex(matcher) else { return false };
+    let aliases = CC_TOOL_NAMES.iter().find(|(name, _)| *name == tool).map(|(_, cc)| *cc).unwrap_or_default();
+    re.is_match(tool) || aliases.iter().any(|cc| re.is_match(cc))
+}
+
+/// One command entry: a string, or `{ "command", "timeout", "trusted" }` (with Claude Code's `"type": "command"`).
+fn parse_command(entry: &Value, default_timeout: Duration, bad: &dyn Fn(&str) -> String) -> Result<HookCommand, String> {
+    let (command, timeout, trusted) = match entry {
+        Value::String(command) => (command.clone(), None, false),
+        Value::Object(o) => {
+            if let Some(kind) = o.get("type").filter(|t| !t.is_null())
+                && kind.as_str() != Some("command")
+            {
+                return Err(bad("type: only \"command\" hooks are supported"));
+            }
+            (
+                o.get("command").and_then(Value::as_str).map(str::to_string).unwrap_or_default(),
+                match o.get("timeout") {
+                    None | Some(Value::Null) => None,
+                    Some(t) => match t.as_u64() {
+                        Some(s) if (1..=MAX_TIMEOUT_S).contains(&s) => Some(Duration::from_secs(s)),
+                        _ => return Err(bad(&format!("timeout: expected seconds, 1 to {MAX_TIMEOUT_S}"))),
+                    },
+                },
+                match o.get("trusted") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => return Err(bad("trusted: expected a boolean")),
+                },
+            )
+        }
+        _ => return Err(bad("expected a command, or { \"command\": …, \"timeout\": seconds, \"trusted\": true }")),
+    };
+    if command.trim().is_empty() {
+        return Err(bad("expected a non-empty command"));
+    }
+    Ok(HookCommand { command, timeout: timeout.unwrap_or(default_timeout), trusted })
+}
+
+/// One event's list: each entry a command (a string, or an object with an optional `matcher`), or Claude Code's
+/// `{ "matcher": …, "hooks": [commands] }`.
+fn parse_event(event: HookEvent, list: &Value) -> Result<Vec<EventHook>, String> {
+    let key = event.key();
+    let Value::Array(list) = list else { return Err(format!("hooks.{key}: expected a list of hooks")) };
+    let mut hooks = Vec::new();
+    for (i, entry) in list.iter().enumerate() {
+        let bad = |why: &str| format!("hooks.{key}[{i}]: {why}");
+        let matcher = match entry.get("matcher") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(m)) => {
+                if matcher_regex(m).is_err() {
+                    return Err(bad("matcher: not a valid regular expression"));
+                }
+                Some(m.clone()).filter(|m| !m.trim().is_empty() && m.trim() != "*")
+            }
+            Some(_) => return Err(bad("matcher: expected a regular expression on the tool name")),
+        };
+        match entry.get("hooks") {
+            Some(Value::Array(inner)) => {
+                for (j, command) in inner.iter().enumerate() {
+                    let bad = |why: &str| format!("hooks.{key}[{i}].hooks[{j}]: {why}");
+                    let hook = parse_command(command, EVENT_DEFAULT_TIMEOUT, &bad)?;
+                    hooks.push(EventHook { matcher: matcher.clone(), hook });
+                }
+            }
+            Some(_) => return Err(bad("hooks: expected a list of commands")),
+            None => hooks.push(EventHook { matcher, hook: parse_command(entry, EVENT_DEFAULT_TIMEOUT, &bad)? }),
+        }
+    }
+    Ok(hooks)
 }
 
 impl Hooks {
@@ -65,63 +255,80 @@ impl Hooks {
         let Value::Object(map) = raw else {
             return Err("hooks: expected an object".into());
         };
-        // `sessionStart`, like the file's other keys; `session_start` (as #108 spelled it) works too.
-        let list = match map.get("sessionStart").or_else(|| map.get("session_start")) {
-            None | Some(Value::Null) => return Ok(Self::default()),
+        let mut events = BTreeMap::new();
+        for event in HookEvent::ALL {
+            if let Some(list) = map.get(event.key()).or_else(|| map.get(event.name())).filter(|l| !l.is_null()) {
+                let hooks = parse_event(event, list)?;
+                if !hooks.is_empty() {
+                    events.insert(event, hooks);
+                }
+            }
+        }
+        // `sessionStart`, like the file's other keys; `session_start` (as #108 spelled it) and Claude Code's
+        // `SessionStart` work too.
+        let list = match map.get("sessionStart").or_else(|| map.get("session_start")).or_else(|| map.get("SessionStart")) {
+            None | Some(Value::Null) => return Ok(Self { session_start: Vec::new(), events }),
             Some(Value::Array(list)) => list,
             Some(_) => return Err("hooks.sessionStart: expected a list of commands".into()),
         };
         let mut session_start = Vec::new();
         for (i, entry) in list.iter().enumerate() {
             let bad = |why: &str| format!("hooks.sessionStart[{i}]: {why}");
-            let (command, timeout, trusted) = match entry {
-                Value::String(command) => (command.clone(), None, false),
-                Value::Object(o) => (
-                    o.get("command").and_then(Value::as_str).map(str::to_string).unwrap_or_default(),
-                    match o.get("timeout") {
-                        None | Some(Value::Null) => None,
-                        Some(t) => match t.as_u64() {
-                            Some(s) if (1..=MAX_TIMEOUT_S).contains(&s) => Some(Duration::from_secs(s)),
-                            _ => return Err(bad(&format!("timeout: expected seconds, 1 to {MAX_TIMEOUT_S}"))),
-                        },
-                    },
-                    match o.get("trusted") {
-                        None | Some(Value::Null) => false,
-                        Some(Value::Bool(b)) => *b,
-                        Some(_) => return Err(bad("trusted: expected a boolean")),
-                    },
-                ),
-                _ => return Err(bad("expected a command, or { \"command\": …, \"timeout\": seconds, \"trusted\": true }")),
-            };
-            if command.trim().is_empty() {
-                return Err(bad("expected a non-empty command"));
+            // Claude Code's `{ "hooks": [commands] }` wrapper (its matcher picks the start's source: every start here).
+            match entry.get("hooks") {
+                Some(Value::Array(inner)) => {
+                    for (j, command) in inner.iter().enumerate() {
+                        let bad = |why: &str| format!("hooks.sessionStart[{i}].hooks[{j}]: {why}");
+                        session_start.push(parse_command(command, DEFAULT_TIMEOUT, &bad)?);
+                    }
+                }
+                _ => session_start.push(parse_command(entry, DEFAULT_TIMEOUT, &bad)?),
             }
-            session_start.push(HookCommand { command, timeout: timeout.unwrap_or(DEFAULT_TIMEOUT), trusted });
         }
-        Ok(Self { session_start })
+        Ok(Self { session_start, events })
     }
 
-    /// As saved: a plain command where nothing else differs from the defaults.
+    /// As saved: a plain command where nothing else differs from the defaults (Claude Code's nested form is saved
+    /// flat, one entry per command).
     pub fn to_value(&self) -> Value {
-        let list = self
-            .session_start
-            .iter()
-            .map(|h| {
-                if h.timeout == DEFAULT_TIMEOUT && !h.trusted {
-                    return Value::from(h.command.clone());
-                }
-                let mut entry = Map::from_iter([("command".to_string(), Value::from(h.command.clone()))]);
-                if h.timeout != DEFAULT_TIMEOUT {
-                    entry.insert("timeout".into(), Value::from(h.timeout.as_secs()));
-                }
-                if h.trusted {
-                    entry.insert("trusted".into(), Value::from(true));
-                }
-                Value::Object(entry)
-            })
-            .collect();
-        Value::Object(Map::from_iter([("sessionStart".to_string(), Value::Array(list))]))
+        fn command(h: &HookCommand, default_timeout: Duration, matcher: Option<&str>) -> Value {
+            if h.timeout == default_timeout && !h.trusted && matcher.is_none() {
+                return Value::from(h.command.clone());
+            }
+            let mut entry = Map::new();
+            if let Some(matcher) = matcher {
+                entry.insert("matcher".into(), Value::from(matcher));
+            }
+            entry.insert("command".into(), Value::from(h.command.clone()));
+            if h.timeout != default_timeout {
+                entry.insert("timeout".into(), Value::from(h.timeout.as_secs()));
+            }
+            if h.trusted {
+                entry.insert("trusted".into(), Value::from(true));
+            }
+            Value::Object(entry)
+        }
+        let list = self.session_start.iter().map(|h| command(h, DEFAULT_TIMEOUT, None)).collect();
+        let mut map = Map::from_iter([("sessionStart".to_string(), Value::Array(list))]);
+        for (event, hooks) in &self.events {
+            let list = hooks.iter().map(|h| command(&h.hook, EVENT_DEFAULT_TIMEOUT, h.matcher.as_deref())).collect();
+            map.insert(event.key().into(), Value::Array(list));
+        }
+        Value::Object(map)
     }
+
+    /// The hooks for `event`, in order.
+    pub fn on(&self, event: HookEvent) -> &[EventHook] {
+        self.events.get(&event).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// The lifecycle hooks (#304) a client runs: from `user`, the user's own config file, and from nowhere else (a
+/// project's `.marv/config.json` naming `hooks` gets [`project_hooks_refusal`]'s note and is never run). The TUI and
+/// `marv -p` both start here.
+pub fn event_hooks(user: Option<&crate::config::FileConfig>) -> Hooks {
+    let events = user.and_then(|f| f.hooks.as_ref()).map(|h| h.events.clone()).unwrap_or_default();
+    Hooks { session_start: Vec::new(), events }
 }
 
 /// What a client starting in `root` runs (#108), and the startup note when the project tried to add some: the hooks
@@ -322,6 +529,14 @@ pub fn project_hooks_refusal(root: &Path, user_config: &Path) -> Option<String> 
                 .to_string(),
         );
     }
+    // #312: the status line is a command too, run outside the sandbox: the same rule as hooks.
+    if raw.get("statusLine").is_some() {
+        notes.push(
+            "This project's .marv/config.json has \"statusLine\": not run. The status line command comes only from \
+             your own ~/.marv/config.json, never from a project's."
+                .to_string(),
+        );
+    }
     // #98: the same for the keys that widen what runs without asking. They're never read from here either (no project
     // setting reaches Marv's config); the note only says so.
     let widening: Vec<String> =
@@ -384,6 +599,41 @@ mod tests {
         // #108's spelling works too; no list is no hooks.
         assert_eq!(Hooks::from_value(&json!({"session_start": ["x"]})).unwrap().session_start.len(), 1);
         assert_eq!(Hooks::from_value(&json!({})).unwrap(), Hooks::default());
+    }
+
+    // #304: the lifecycle events, flat or in Claude Code's nested form under its own names; saved flat.
+    #[test]
+    fn lifecycle_hooks_parse_flat_or_claude_codes_way_and_round_trip() {
+        let raw = json!({
+            "preToolUse": [{"matcher": "bash|edit_file", "command": "check", "timeout": 10}],
+            "Stop": [{"hooks": [{"type": "command", "command": "tests-pass"}]}],
+            "PostToolUse": [{"matcher": "Edit|Write", "hooks": [{"type": "command", "command": "lint", "trusted": true}]}],
+            "notification": ["notify-send Marv"],
+            "sessionStart": ["bd ready"],
+        });
+        let hooks = Hooks::from_value(&raw).unwrap();
+        assert_eq!(hooks.session_start, [HookCommand::new("bd ready")]);
+        let pre = &hooks.on(HookEvent::PreToolUse)[0];
+        assert_eq!((pre.matcher.as_deref(), pre.hook.timeout), (Some("bash|edit_file"), Duration::from_secs(10)));
+        assert_eq!(
+            hooks.on(HookEvent::Stop)[0],
+            EventHook { matcher: None, hook: HookCommand { timeout: EVENT_DEFAULT_TIMEOUT, ..HookCommand::new("tests-pass") } }
+        );
+        assert!(hooks.on(HookEvent::PostToolUse)[0].hook.trusted);
+        assert!(hooks.on(HookEvent::SessionEnd).is_empty());
+        let saved = hooks.to_value();
+        assert_eq!(saved["notification"], json!(["notify-send Marv"]));
+        assert_eq!(saved["stop"], json!(["tests-pass"]));
+        assert_eq!(Hooks::from_value(&saved).unwrap(), hooks);
+        for (raw, wanted) in [
+            (json!({"preToolUse": "x"}), "hooks.preToolUse: expected a list"),
+            (json!({"preToolUse": [{"matcher": "(", "command": "x"}]}), "hooks.preToolUse[0]: matcher: not a valid"),
+            (json!({"stop": [{"hooks": [{"type": "prompt", "prompt": "x"}]}]}), "hooks.stop[0].hooks[0]: type"),
+            (json!({"stop": [{"command": "x", "timeout": 0}]}), "hooks.stop[0]: timeout"),
+        ] {
+            let err = Hooks::from_value(&raw).unwrap_err();
+            assert!(err.contains(wanted), "{raw}: {err}");
+        }
     }
 
     #[test]

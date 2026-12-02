@@ -42,6 +42,10 @@ dirs = "6.0"
 nix = { version = "0.31.3", features = ["signal", "user", "fs"] }
 # #324: the webhook and ntfy notification sinks (the version and TLS marv-tools already use).
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+# Images the person attaches (#175): pure-Rust decoders for PNG, JPEG, WebP and GIF only (no codec in C), with size
+# limits; every image is decoded and re-encoded, which drops its metadata. base64: what the requests carry.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+base64 = "0.22.1"
 
 [lints]
 workspace = true

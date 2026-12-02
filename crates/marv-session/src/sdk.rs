@@ -122,6 +122,9 @@ pub struct SessionOptions {
     /// The output style to start with (#310, `marv -p --style`, `"style"` in the config); `None`: `default`. Found among
     /// the built-in styles and, with the sources, the person's and a trusted project's.
     pub style: Option<String>,
+    /// `imageModel` and `images` (#175): see [`SessionInit::image_model`].
+    pub image_model: Option<String>,
+    pub images: crate::images::ImagesSetting,
     pub persist: Store<SessionStore>,
     pub trajectories: Store<TrajectoryStore>,
     pub transcript: Option<TranscriptFn>,
@@ -151,6 +154,9 @@ pub struct SessionOptions {
     /// once at the start of its first message. Pass only commands the user wrote into their own config
     /// (`crate::hooks::session_start_hooks`), never a repository's. Default none.
     pub hooks: Vec<crate::hooks::HookCommand>,
+    /// Lifecycle hooks (#304: preToolUse, postToolUse, userPromptSubmit, stop, …), run outside the sandbox like
+    /// `hooks`, so likewise only from the user's own config (`crate::hooks::event_hooks`). Default none.
+    pub event_hooks: crate::hooks::Hooks,
     /// A one-shot run, like `marv -p`: the process tool tells the model its processes end when the run does (#86).
     /// Default false.
     pub one_shot: bool,
@@ -216,6 +222,8 @@ impl SessionBuilder {
                 thinking: false,
                 reasoning_effort: None,
                 style: None,
+                image_model: None,
+                images: crate::images::ImagesSetting::Auto,
                 persist: Store::Off,
                 trajectories: Store::Off,
                 transcript: None,
@@ -229,6 +237,7 @@ impl SessionBuilder {
                 writable: Vec::new(),
                 added: Vec::new(),
                 hooks: Vec::new(),
+                event_hooks: crate::hooks::Hooks::default(),
                 one_shot: false,
                 herdr: None,
                 tainted_at_start: false,
@@ -420,6 +429,8 @@ pub async fn create_session(options: SessionOptions) -> Result<MarvSession, Sess
     init.agents = loaded.agents;
     init.styles = loaded.styles;
     init.style = options.style;
+    init.image_model = options.image_model;
+    init.images = options.images;
     init.memory = loaded.memory;
     init.mcp = mcp;
     init.owns_mcp = true;
@@ -470,6 +481,7 @@ pub async fn create_session(options: SessionOptions) -> Result<MarvSession, Sess
     init.writable = options.writable;
     init.added = options.added;
     init.hooks = options.hooks;
+    init.event_hooks = Arc::new(options.event_hooks);
     init.one_shot = options.one_shot;
     init.herdr = options.herdr;
     init.tainted_at_start = options.tainted_at_start;

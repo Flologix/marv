@@ -467,7 +467,7 @@ async fn a_tainted_compaction_says_so_in_fixed_words() {
     chat.say("go on").await;
     let text = {
         let requests = chat.model.requests.lock().unwrap();
-        let marv_core::ChatTurn::User { text } = &requests.last().unwrap().0[0] else { panic!("the summary first") };
+        let marv_core::ChatTurn::User { text, .. } = &requests.last().unwrap().0[0] else { panic!("the summary first") };
         text.clone()
     };
     assert!(text.starts_with(marv_agent::compact::TAINTED_SUMMARY_NOTE), "{text}");

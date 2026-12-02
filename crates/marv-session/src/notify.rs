@@ -5,7 +5,7 @@
 //! to the session (`SessionInit::notify`), which sends it two kinds of notification:
 //!
 //! - **Marv's own events** ([`Event`]), with no model call: a turn finished, an approval or a question waiting (the
-//!   session wraps the client's approver and asker: `NotifyingApprover`, `NotifyingAsker`), an error, the step or time
+//!   session's one dispatch, `MarvSession::waiting`, which runs the user's notification hooks too, #304), an error, the step or time
 //!   limit. Their text is Marv's own, fixed words and the project folder's name, so every sink may carry it.
 //! - **The model's `notify` tool** (`marv_tools::notify`, through [`NotifyHost`]): rate-limited ([`MODEL_EVERY`],
 //!   [`MODEL_MAX`] per session). In a tainted conversation its text goes to the local sinks only: the webhook and ntfy
@@ -25,8 +25,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
-use marv_tools::{ApprovalRequest, Approver, AskAnswer, AskRequest, Asker, Decision, NotifyHost, NotifyLevel};
+use marv_tools::{NotifyHost, NotifyLevel};
 use serde_json::{Map, Value, json};
 
 /// The model's notifications: at most one in this long...
@@ -571,40 +570,6 @@ pub fn turn_end_event(reason: crate::session::TurnEndReason) -> Option<Event> {
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// The client's approver, with a notification when a person is about to be asked (not when a remembered "always"
-/// answers: the session's own approver wraps this one). The step-limit question is the step-limit event.
-pub struct NotifyingApprover {
-    pub inner: Arc<dyn Approver>,
-    pub notifier: Arc<Notifier>,
-}
-
-#[async_trait]
-impl Approver for NotifyingApprover {
-    async fn approve(&self, request: ApprovalRequest) -> Decision {
-        let event = if request.tool == "continue" && request.scope.key == "continue" {
-            Event::StepLimit
-        } else {
-            Event::ApprovalWaiting { tool: request.tool.clone() }
-        };
-        self.notifier.event(event);
-        self.inner.approve(request).await
-    }
-}
-
-/// The client's asker, with a notification when a question goes to the person (#305).
-pub struct NotifyingAsker {
-    pub inner: Arc<dyn Asker>,
-    pub notifier: Arc<Notifier>,
-}
-
-#[async_trait]
-impl Asker for NotifyingAsker {
-    async fn ask(&self, request: AskRequest) -> AskAnswer {
-        self.notifier.event(Event::QuestionWaiting);
-        self.inner.ask(request).await
-    }
 }
 
 #[cfg(test)]

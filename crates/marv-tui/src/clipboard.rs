@@ -9,6 +9,10 @@
 //! OSC 52 is the one escape sequence Marv writes with content in it. It's safe: the payload is
 //! base64, so nothing in the copied text can end the sequence early. (We chose this over the
 //! `arboard` crate: no X/Wayland libraries linked into the static binary, and it works over ssh.)
+//!
+//! marv-rs #175: [`read_image`] reads an image off the clipboard for ctrl+v (a terminal's paste is text only):
+//! `wl-paste`, `xclip`, or on macOS `pngpaste` or `osascript`. The bytes are checked and decoded by
+//! `marv_session::images`, not here.
 
 use std::io::Write;
 use std::process::Stdio;
@@ -36,6 +40,83 @@ pub fn clipboard_commands(platform: &str, env: &dyn Fn(&str) -> Option<String>) 
         commands.push(vec!["xsel", "--clipboard", "--input"]);
     }
     commands
+}
+
+/// Commands that print the clipboard's image as PNG on stdout (and fail when it holds none), in order. `osascript`
+/// prints it as `«data PNGf…»` hex instead ([`from_osascript`]).
+pub fn image_commands(platform: &str, env: &dyn Fn(&str) -> Option<String>) -> Vec<Vec<&'static str>> {
+    match platform {
+        "macos" | "darwin" => {
+            return vec![vec!["pngpaste", "-"], vec!["osascript", "-e", "the clipboard as «class PNGf»"]];
+        }
+        "windows" | "win32" => return Vec::new(),
+        _ => {}
+    }
+    let set = |name: &str| env(name).is_some_and(|v| !v.is_empty());
+    let mut commands = Vec::new();
+    if set("WAYLAND_DISPLAY") {
+        commands.push(vec!["wl-paste", "--no-newline", "--type", "image/png"]);
+    }
+    if set("DISPLAY") {
+        commands.push(vec!["xclip", "-selection", "clipboard", "-t", "image/png", "-o"]);
+    }
+    commands
+}
+
+/// `osascript`'s `«data PNGf89504E47…»` as bytes.
+pub fn from_osascript(out: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(out).ok()?.trim();
+    let hex = text.strip_prefix("«data PNGf")?.strip_suffix('»')?;
+    (hex.len() % 2 == 0).then_some(())?;
+    (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()).collect()
+}
+
+/// How long a clipboard tool may take before Marv gives up on it.
+const IMAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The clipboard's image (PNG bytes), or what to tell the person. Blocking: call it off the UI thread.
+pub fn read_image() -> Result<Vec<u8>, String> {
+    let env = |name: &str| std::env::var(name).ok();
+    let commands = image_commands(std::env::consts::OS, &env);
+    if commands.is_empty() {
+        return Err("Marv can't read the clipboard here (no display). Use /image <path> instead.".into());
+    }
+    let mut tried = Vec::new();
+    for command in commands {
+        let child = std::process::Command::new(command[0])
+            .args(&command[1..])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        let Ok(child) = child else { continue };
+        tried.push(command[0]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pid = child.id();
+        std::thread::spawn(move || {
+            let _ = tx.send(child.wait_with_output());
+        });
+        let output = match rx.recv_timeout(IMAGE_TIMEOUT) {
+            Ok(Ok(output)) => output,
+            Ok(Err(_)) => continue,
+            Err(_) => {
+                // Stuck (a clipboard owner that never answers): stopped, and the next tool tried.
+                let _ = std::process::Command::new("kill").arg(pid.to_string()).status();
+                continue;
+            }
+        };
+        if !output.status.success() || output.stdout.is_empty() {
+            continue;
+        }
+        let bytes = if command[0] == "osascript" { from_osascript(&output.stdout) } else { Some(output.stdout) };
+        if let Some(bytes) = bytes {
+            return Ok(bytes);
+        }
+    }
+    Err(match tried.is_empty() {
+        true => "Marv can't read images off the clipboard: install wl-clipboard (Wayland) or xclip (X11), or pngpaste on macOS. Or use /image <path>.".into(),
+        false => "There's no image on the clipboard. (Paste text with your terminal's paste, usually ctrl+shift+v.)".into(),
+    })
 }
 
 /// `ESC ] 52 ; c ; <base64> BEL`: asks the terminal to set the clipboard.
@@ -96,6 +177,23 @@ mod tests {
     fn has_nothing_to_run_without_a_display() {
         // e.g. over ssh
         assert!(clipboard_commands("linux", &env_of(&[])).is_empty());
+    }
+
+    #[test]
+    fn the_clipboards_image_is_read_with_the_platforms_tool() {
+        let env = env_of(&[("WAYLAND_DISPLAY", "wayland-1"), ("DISPLAY", ":0")]);
+        assert_eq!(
+            image_commands("linux", &env),
+            vec![
+                vec!["wl-paste", "--no-newline", "--type", "image/png"],
+                vec!["xclip", "-selection", "clipboard", "-t", "image/png", "-o"]
+            ]
+        );
+        assert_eq!(image_commands("macos", &env)[0], vec!["pngpaste", "-"]);
+        assert!(image_commands("linux", &env_of(&[])).is_empty());
+        assert_eq!(from_osascript("«data PNGf89504E47»\n".as_bytes()), Some(vec![0x89, 0x50, 0x4e, 0x47]));
+        assert_eq!(from_osascript(b"some text"), None);
+        assert_eq!(from_osascript("«data PNGf8»".as_bytes()), None);
     }
 
     #[test]
