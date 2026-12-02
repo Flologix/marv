@@ -237,7 +237,13 @@ mod tests {
     use super::*;
 
     fn usage(prompt: u64, completion: u64, cached: Option<u64>) -> Usage {
-        Usage { prompt_tokens: prompt, completion_tokens: completion, cached_tokens: cached, cost: None }
+        Usage {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            cached_tokens: cached,
+            cost: None,
+            cache_write_tokens: None,
+        }
     }
 
     fn line(bar: &StatusBar, width: u16) -> String {

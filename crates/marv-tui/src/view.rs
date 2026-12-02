@@ -367,6 +367,8 @@ pub enum ProviderId {
     DeepSeek,
     /// Alibaba Cloud's Coding Plan (Qwen models).
     Qwen,
+    /// #276: Anthropic's API with the person's own key.
+    Anthropic,
     /// #278: a GGUF model on this machine, through llama.cpp.
     LlamaCpp,
     /// #275: one of the user's own endpoints (`"providers"` in the config), by name.

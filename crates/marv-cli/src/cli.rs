@@ -36,6 +36,7 @@ pub const AFTER_HELP: &str = "Config:
   KIMI_API_KEY          overrides the saved Kimi Code key
   DEEPSEEK_API_KEY      overrides the saved DeepSeek key
   QWEN_API_KEY          overrides the saved Qwen Coding Plan key
+  ANTHROPIC_API_KEY     overrides the saved Anthropic key
   OLLAMA_HOST           where Ollama runs (default localhost:11434)
   MARV_LOCAL_MODEL      a GGUF file to run with llama.cpp (as --local-model)
   MARV_MODEL            overrides the saved model

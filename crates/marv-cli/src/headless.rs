@@ -555,6 +555,10 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
             model: Some(config.model.clone()),
             base_url: Some(config.base_url.clone()),
         },
+        marv_provider::ProviderKind::Anthropic => marv_provider::ProviderOption::Anthropic {
+            api_key: config.api_key.clone().unwrap_or_default(),
+            model: Some(config.model.clone()),
+        },
     };
     let root = match std::env::current_dir() {
         Ok(r) => r,
@@ -966,7 +970,7 @@ mod tests {
     fn the_qwen_coding_plan_is_refused_and_no_other_provider_is() {
         use marv_provider::ProviderKind::*;
         assert!(headless_refusal(Qwen).is_some_and(|why| why.contains("interactive use only")));
-        for kind in [OpenRouter, Ollama, Zai, ChatGpt, Kimi, DeepSeek] {
+        for kind in [OpenRouter, Ollama, Zai, ChatGpt, Kimi, DeepSeek, Anthropic] {
             assert_eq!(headless_refusal(kind), None, "{kind:?}");
         }
     }

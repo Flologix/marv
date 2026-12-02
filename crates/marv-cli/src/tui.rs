@@ -434,6 +434,7 @@ fn provider_id(kind: ProviderKind, custom: Option<&str>) -> ProviderId {
         ProviderKind::Kimi => ProviderId::Kimi,
         ProviderKind::DeepSeek => ProviderId::DeepSeek,
         ProviderKind::Qwen => ProviderId::Qwen,
+        ProviderKind::Anthropic => ProviderId::Anthropic,
         ProviderKind::LlamaCpp => ProviderId::LlamaCpp,
         ProviderKind::Custom => ProviderId::Custom(custom.unwrap_or_default().to_string()),
     }
@@ -448,6 +449,7 @@ fn provider_kind(id: &ProviderId) -> ProviderKind {
         ProviderId::Kimi => ProviderKind::Kimi,
         ProviderId::DeepSeek => ProviderKind::DeepSeek,
         ProviderId::Qwen => ProviderKind::Qwen,
+        ProviderId::Anthropic => ProviderKind::Anthropic,
         ProviderId::LlamaCpp => ProviderKind::LlamaCpp,
         ProviderId::Custom(_) => ProviderKind::Custom,
     }
@@ -480,7 +482,7 @@ fn model_info(m: marv_provider::ModelInfo) -> view::ModelInfo {
 
 /// The providers setup offers: OpenRouter, the plans, and Ollama. The Z.ai Coding Plan and Sign in with ChatGPT (#159)
 /// when their switch is on (`marv_provider::offered`: ChatGPT's on, Z.ai's off) or the config already uses them; Kimi Code,
-/// DeepSeek and Qwen's Coding Plan always.
+/// DeepSeek and Qwen's Coding Plan always. #276: Anthropic (your own API key) always, next to OpenRouter.
 /// #278: llama.cpp after Ollama, when a llama-server is found (or the config already uses it).
 fn offered_kinds(current: Option<ProviderKind>, llama_cpp: bool) -> Vec<ProviderKind> {
     let plans = [
@@ -490,7 +492,7 @@ fn offered_kinds(current: Option<ProviderKind>, llama_cpp: bool) -> Vec<Provider
         (ProviderKind::Qwen, true),
         (ProviderKind::DeepSeek, true),
     ];
-    let mut kinds = vec![ProviderKind::OpenRouter];
+    let mut kinds = vec![ProviderKind::OpenRouter, ProviderKind::Anthropic];
     kinds.extend(plans.into_iter().filter(|&(kind, on)| on || current == Some(kind)).map(|(kind, _)| kind));
     kinds.push(ProviderKind::Ollama);
     if llama_cpp || current == Some(ProviderKind::LlamaCpp) {
@@ -3053,6 +3055,11 @@ impl SessionPort for Port {
                 })
                 .await
             })
+        } else if kind == ProviderKind::Anthropic {
+            // #276: the models the key can use, when there is one already (ANTHROPIC_API_KEY, or saved); setup asks for
+            // the key after the model, so a first setup lists Marv's own table.
+            let key = config.api_key.clone().or_else(|| file.as_ref().and_then(|f| f.key_for(kind)).map(str::to_string));
+            Box::pin(async move { marv_provider::models::list_models(kind, "", key.as_deref()).await })
         } else {
             (b.load_models)(kind, config.base_url)
         };
@@ -4901,7 +4908,8 @@ mod tests {
     }
 
     /// #159: Z.ai and ChatGPT are offered when their switch is on (ChatGPT's on and Z.ai's off by default), or when the
-    /// config already uses one; Kimi, Qwen and DeepSeek always. A plan's key goes to its own field.
+    /// config already uses one; Kimi, Qwen and DeepSeek always, and (#276) Anthropic right after OpenRouter. A plan's key
+    /// goes to its own field.
     #[test]
     fn setup_offers_the_plans_behind_their_switches_and_keeps_keys_apart() {
         let ids = |file: Option<&FileConfig>| {
@@ -4909,7 +4917,7 @@ mod tests {
             let ctx = setup_context(SetupStart::Reconfigure, file, &resolve_config(file, &env), &env);
             ctx.presets.iter().map(|p| p.id.clone()).collect::<Vec<_>>()
         };
-        let mut expected = vec![ProviderId::OpenRouter];
+        let mut expected = vec![ProviderId::OpenRouter, ProviderId::Anthropic];
         if marv_provider::offered::ZAI_CODING_PLAN {
             expected.push(ProviderId::Zai);
         }
@@ -4925,6 +4933,10 @@ mod tests {
         let answer = SetupAnswer { provider: ProviderId::Zai, model: "glm-5.3".into(), api_key: Some("zai-new".into()) };
         let next = setup_file(Some(&file), &answer);
         assert_eq!((next.api_key.as_deref(), next.zai_api_key.as_deref()), (Some("sk-or-keep"), Some("zai-new")));
+        let answer =
+            SetupAnswer { provider: ProviderId::Anthropic, model: "claude-opus-5-5".into(), api_key: Some("sk-ant-new".into()) };
+        let next = setup_file(Some(&file), &answer);
+        assert_eq!((next.api_key.as_deref(), next.anthropic_api_key.as_deref()), (Some("sk-or-keep"), Some("sk-ant-new")));
     }
 
     #[test]
@@ -5055,7 +5067,15 @@ mod tests {
 
         let mut map = TurnMap::default();
         let t = || view::Totals { requests: 3, ..Default::default() };
-        let last = || Some(marv_core::Usage { prompt_tokens: 10, completion_tokens: 1, cached_tokens: None, cost: None });
+        let last = || {
+            Some(marv_core::Usage {
+                prompt_tokens: 10,
+                completion_tokens: 1,
+                cached_tokens: None,
+                cost: None,
+                cache_write_tokens: None,
+            })
+        };
         map_event(SessionEvent::Loop(LoopEvent::ToolStart { call, label: "general-purpose · fix".into() }), &mut map, &t, &last);
         let out = map_event(
             SessionEvent::Subagent { call_id: "a1".into(), event: LoopEvent::Usage(Default::default(), Default::default()) },

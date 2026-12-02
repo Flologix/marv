@@ -4,7 +4,7 @@
 
 A terminal coding agent. Marv reads your code, edits files and runs commands (sandboxed, and asking for your approval wherever the sandbox can't contain what it does), inside a full-screen terminal UI with a little martian for company.
 
-Marv is written in Rust and ships as one static binary. Nothing else runs it: no Bun, no Node, no interpreter that could read a project's `.env` or `bunfig.toml` when it starts (npm is only one way to install it). It talks to models through [OpenRouter](https://openrouter.ai) (hundreds of cloud models with one API key), [Ollama](https://ollama.com) (models running on your own machine), or a plan you already pay for: ChatGPT Plus or Pro, Kimi Code or the Qwen Coding Plan, or a DeepSeek key ([below](#a-plan-you-already-pay-for)).
+Marv is written in Rust and ships as one static binary. Nothing else runs it: no Bun, no Node, no interpreter that could read a project's `.env` or `bunfig.toml` when it starts (npm is only one way to install it). It talks to models through [OpenRouter](https://openrouter.ai) (hundreds of cloud models with one API key), [Ollama](https://ollama.com) (models running on your own machine), or a plan you already pay for: ChatGPT Plus or Pro, Kimi Code or the Qwen Coding Plan, or an Anthropic or DeepSeek key ([below](#a-plan-you-already-pay-for)).
 
 ![Marv's welcome screen in the terminal: the pixel-art martian, the version, the project folder, and the status bar with yolo mode, the provider and the model](docs/images/screenshot.png)
 
@@ -42,7 +42,7 @@ Marv is written in Rust and ships as one static binary. Nothing else runs it: no
 - `git`, for `/undo` and for subagents' worktrees.
 - One of:
   - an [OpenRouter API key](https://openrouter.ai/settings/keys),
-  - a ChatGPT Plus or Pro plan (Continue with ChatGPT in setup), a Kimi Code or Qwen Coding Plan key, or a DeepSeek API key ([details](#a-plan-you-already-pay-for)), or
+  - a ChatGPT Plus or Pro plan (Continue with ChatGPT in setup), a Kimi Code or Qwen Coding Plan key, or an Anthropic or DeepSeek API key ([details](#a-plan-you-already-pay-for)), or
   - [Ollama](https://ollama.com) running locally, with a model that supports tool calling (e.g. `ollama pull qwen3.5:9b`).
 
 ## Install
@@ -107,6 +107,7 @@ Marv can also run on a subscription, or another vendor's own key, instead of Ope
 - **Z.ai GLM Coding Plan.** GLM-5.3 and GLM-5.3-Flash on the plan's own endpoint (`https://api.z.ai/api/coding/paas/v4`), with your plan's key from [z.ai/manage-apikey/apikey-list](https://z.ai/manage-apikey/apikey-list) (saved as `zaiApiKey`, or `ZAI_API_KEY`). **Not offered in setup yet:** Z.ai's [subscription terms](https://docs.z.ai/legal-agreement/subscription-terms) (§4.2) allow the plan only in [the tools Z.ai lists](https://docs.z.ai/devpack/tool/others), and Marv isn't one of them, so using it from Marv risks your plan. Marv will offer it once Z.ai lists it. A config that already names `"provider": "zai"` keeps working.
 - **Kimi Code.** `kimi-for-coding` (K2.8), `k3` and `k3-256k` on your Kimi membership, through `https://api.kimi.com/coding/v1`, with a key from the Kimi Code console (saved as `kimiApiKey`, or `KIMI_API_KEY`). Overseas accounts can set `"baseUrl": "https://api.kimi.ai/coding/v1"`.
 - **Qwen Coding Plan.** Qwen3.7-Plus, Qwen3.6-Plus and Qwen3.5-Plus on Alibaba Cloud Model Studio's Coding Plan (`https://coding-intl.dashscope.aliyuncs.com/v1`), with the plan's own key (`sk-sp-…`, saved as `qwenApiKey`, or `QWEN_API_KEY`). Mainland China's plan: `"baseUrl": "https://coding.dashscope.aliyuncs.com/v1"`. **Interactive use only:** Alibaba Cloud's [terms](https://www.alibabacloud.com/help/en/model-studio/coding-plan-faq) don't allow the plan's key in automated or non-interactive runs, and can suspend the plan. So `marv -p` refuses it. Don't let mesh messages wake a session on it either (`mesh.wake`): a woken turn runs with nobody typing.
+- **Anthropic.** Claude models with your own Anthropic API key, straight to Anthropic's Messages API (`https://api.anthropic.com`), without OpenRouter's fee or extra hop. Get a key at [console.anthropic.com/settings/keys](https://console.anthropic.com/settings/keys) (saved as `anthropicApiKey`, or `ANTHROPIC_API_KEY`); the key goes only to Anthropic, whatever `baseUrl` says. The model list is your key's own. Prompt caching is on (cache reads and writes show in `/cost`), and `reasoningEffort` sets Claude's thinking effort. Anthropic's responses carry no charge, so the cost is estimated from Anthropic's published prices (`~$`).
 - **DeepSeek.** `deepseek-flash` and `deepseek-v4-pro` on DeepSeek's own API (`https://api.deepseek.com`), pay as you go, with a key from [platform.deepseek.com/api_keys](https://platform.deepseek.com/api_keys) (saved as `deepseekApiKey`, or `DEEPSEEK_API_KEY`). Marv doesn't show DeepSeek's prices: they change with the time of day.
 
 ### Marv plan
@@ -151,7 +152,7 @@ A company gateway, [LiteLLM](https://docs.litellm.ai/docs/simple_proxy), vLLM, l
 ```
 
 - `baseUrl`: the API's address, up to and including `/v1`.
-- `wire`: the API it speaks. `openai-chat` (Chat Completions, the default) or `openai-responses` (OpenAI's Responses API).
+- `wire`: the API it speaks. `openai-chat` (Chat Completions, the default), `openai-responses` (OpenAI's Responses API) or `anthropic` (Anthropic's Messages API: `POST {baseUrl}/messages`, the key in `x-api-key`).
 - `key`: `env:NAME` reads it from that environment variable; `command:...` runs a command on your machine once per Marv process and uses the first line it prints (a password manager, `gcloud auth print-access-token`); anything else is the key itself. Leave it out for a server that takes none. It's sent as `Authorization: Bearer …`, only to `baseUrl`. Sandboxed commands never see it, and commands that run outside the sandbox don't get variables whose names look like keys (`…_KEY`, `…_TOKEN`), so give your variable such a name.
 - `headers`, `extraBody`: added to every request.
 - `models`: what `/model` lists. Without it, Marv reads the endpoint's `GET /models`, and you can always type a model id into `/model`.
@@ -502,6 +503,7 @@ The radio is a live channel between your Marvs on this machine. It's **off unles
 | `KIMI_API_KEY` | Overrides the saved Kimi Code key (`kimiApiKey`) |
 | `DEEPSEEK_API_KEY` | Overrides the saved DeepSeek key (`deepseekApiKey`) |
 | `QWEN_API_KEY` | Overrides the saved Qwen Coding Plan key (`qwenApiKey`) |
+| `ANTHROPIC_API_KEY` | Overrides the saved Anthropic key (`anthropicApiKey`) |
 | `MARV_MODEL` | Overrides the saved model |
 | `MARV_MAX_STEPS` | Overrides the saved step limit (`0` or `off` never asks; `/steps`) |
 | `OLLAMA_HOST` | Where Ollama runs (default `localhost:11434`) |
