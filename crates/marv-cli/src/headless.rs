@@ -256,7 +256,8 @@ pub fn build_approver(names: &[String], must_ask: MustAsk) -> Result<HeadlessApp
 
 /// Whether `marv -p` offers web_fetch: when `--approve` or the config's `"approve"` names the `web` scope. A fetch is
 /// always asked (yolo doesn't run it), and nothing else in `marv -p` could say yes, so without it every call would be
-/// refused.
+/// refused. web_search (#302) comes and goes with it: a search's results lead to fetches, and a run without the web
+/// scope (a benchmark) shouldn't go looking online at all.
 pub fn offers_web(approve: &[String], config_approve: &[String]) -> bool {
     approve.iter().chain(config_approve).any(|name| name == "web")
 }

@@ -169,7 +169,7 @@ impl ToolRunner for SessionToolRunner {
             let raw = serde_json::from_str(if call.arguments.is_empty() { "{}" } else { &call.arguments });
             // Judged on the arguments `run_tool` will parse: repaired against the schema (#65).
             let raw = raw.ok().map(|raw| marv_tools::schema_repaired(t.as_ref(), raw).0);
-            raw.and_then(|raw| t.parse(raw).ok()).is_some_and(|input| t.needs_approval(input.as_ref()) == Some(true))
+            raw.and_then(|raw| t.parse(raw).ok()).is_some_and(|input| t.needs_approval(input.as_ref(), &self.ctx) == Some(true))
         });
         (self.kind(call) == ToolKind::Read && !asks) || marv_tools::is_parallel_call(call, &tools)
     }
@@ -348,7 +348,8 @@ pub struct SessionAgentHost {
     pub sink: Arc<dyn SubagentSink>,
     /// The switchboard: each subagent gets a plug of its own (`crate::mesh::SubagentPlug`). None: no mesh.
     pub mesh: Option<crate::mesh::MeshAccess>,
-    /// The session offers web_fetch (`SessionOptions::web`): a subagent never gets it where its parent doesn't.
+    /// The session offers web_fetch and web_search (`SessionOptions::web`): a subagent never gets them where its parent
+    /// doesn't.
     pub web: bool,
 }
 

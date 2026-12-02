@@ -12,5 +12,6 @@ memory
 plan
 agent
 recall
+web_search
 ask_user
 exit_plan

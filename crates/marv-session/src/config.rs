@@ -2,7 +2,7 @@
 //! `src/config/config.ts` (and `providerFactory` from `src/provider/factory.ts`, which needs `resolve_config`).
 //!
 //! Two layers, later wins: `~/.marv/config.json` (validated, written 0600 because it can hold the API keys), then env
-//! vars (`OPENROUTER_API_KEY`, `ZAI_API_KEY`, `KIMI_API_KEY`, `DEEPSEEK_API_KEY`, `QWEN_API_KEY`, `ANTHROPIC_API_KEY`, `MARV_MODEL`, `OLLAMA_HOST`, `MARV_MAX_STEPS`). [`FileConfig`] is what's on disk;
+//! vars (`OPENROUTER_API_KEY`, `ZAI_API_KEY`, `KIMI_API_KEY`, `DEEPSEEK_API_KEY`, `QWEN_API_KEY`, `ANTHROPIC_API_KEY`, `MARV_MODEL`, `OLLAMA_HOST`, `MARV_MAX_STEPS`; web_search's `BRAVE_API_KEY`, `TAVILY_API_KEY`). [`FileConfig`] is what's on disk;
 //! [`resolve_config`] produces the [`Config`] the app runs on.
 //!
 //! **Security (docs/SECURITY.md):** the config folder comes only from `~/.marv` or `MARV_CONFIG_DIR` *in the real
@@ -222,11 +222,94 @@ pub struct FileConfig {
     /// `herdr.peers` (#74): how many panes the Herdr door may open (commands and spawned workers) per session
     /// (default [`DEFAULT_HERDR_PEERS`], at most [`MAX_HERDR_PEERS`]; 0: none). The user's own file only.
     pub herdr_peers: Option<u32>,
+    /// `braveApiKey` (#302): the Brave Search API key, for web_search. Sent to Brave's API only.
+    pub brave_api_key: Option<String>,
+    /// `tavilyApiKey` (#302): the Tavily key, for web_search. Sent to Tavily's API only.
+    pub tavily_api_key: Option<String>,
+    /// `webSearch` (#302): which backend web_search uses and where a SearXNG instance is.
+    pub web_search: Option<WebSearchSetting>,
     /// `style` (#310): the output style sessions start with (`crate::styles`); unset: `default`.
     pub style: Option<String>,
     /// `answerCheckpoint` (#289): tool calls with no text to the user, in a turn that changed no files, before Marv
     /// tells the model to answer if it can (once a turn); `0`: never. Unset: the TUI's 12, `marv -p`'s off.
     pub answer_checkpoint: Option<u32>,
+}
+
+/// `"webSearch": {"provider": "brave", "searxngUrl": "http://localhost:8888"}` (#302). Both optional: without a
+/// provider, web_search uses the first backend configured (Brave, Tavily, SearXNG), else DuckDuckGo's page.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WebSearchSetting {
+    pub provider: Option<marv_tools::web::search::Provider>,
+    pub searxng_url: Option<String>,
+}
+
+impl WebSearchSetting {
+    fn from_value(value: &Value) -> Result<Option<Self>, Vec<String>> {
+        use marv_tools::web::search::Provider;
+        let Value::Object(map) = value else {
+            return match value {
+                Value::Null => Ok(None),
+                _ => Err(vec!["webSearch: expected an object, like {\"provider\": \"brave\"}".into()]),
+            };
+        };
+        let mut problems = Vec::new();
+        if let Some(key) = map.keys().find(|k| !["provider", "searxngUrl"].contains(&k.as_str())) {
+            problems.push(format!("webSearch: unknown key \"{key}\" (only \"provider\" and \"searxngUrl\")"));
+        }
+        let ids = || Provider::ALL.iter().map(|p| format!("\"{}\"", p.id())).collect::<Vec<_>>().join(", ");
+        let provider = match map.get("provider") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(id)) => match Provider::parse(id) {
+                Some(p) => Some(p),
+                None => {
+                    problems.push(format!("webSearch.provider: unknown \"{id}\" (one of {})", ids()));
+                    None
+                }
+            },
+            Some(_) => {
+                problems.push(format!("webSearch.provider: expected one of {}", ids()));
+                None
+            }
+        };
+        let searxng_url = match map.get("searxngUrl") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(url)) if url.starts_with("http://") || url.starts_with("https://") => {
+                Some(url.trim_end_matches('/').to_string())
+            }
+            Some(_) => {
+                problems.push("webSearch.searxngUrl: expected an http(s) address, like \"http://localhost:8888\"".into());
+                None
+            }
+        };
+        if problems.is_empty() { Ok(Some(Self { provider, searxng_url })) } else { Err(problems) }
+    }
+
+    fn to_value(&self) -> Value {
+        let mut map = Map::new();
+        if let Some(p) = self.provider {
+            map.insert("provider".into(), Value::from(p.id()));
+        }
+        if let Some(url) = &self.searxng_url {
+            map.insert("searxngUrl".into(), Value::from(url.clone()));
+        }
+        Value::Object(map)
+    }
+}
+
+/// The web_search settings (#302) from the user's file and the environment: `BRAVE_API_KEY` and `TAVILY_API_KEY`
+/// beat the file's keys, like the provider keys. Never a project file.
+pub fn web_search_settings(file: Option<&FileConfig>, env: &Env) -> marv_tools::web::search::SearchSettings {
+    let key = |var: &str, saved: Option<&String>| {
+        env.get(var).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).or_else(|| saved.cloned())
+    };
+    let setting = file.and_then(|f| f.web_search.as_ref());
+    marv_tools::web::search::SearchSettings {
+        provider: setting.and_then(|s| s.provider),
+        brave_key: key("BRAVE_API_KEY", file.and_then(|f| f.brave_api_key.as_ref())),
+        tavily_key: key("TAVILY_API_KEY", file.and_then(|f| f.tavily_api_key.as_ref())),
+        searxng_url: setting.and_then(|s| s.searxng_url.clone()),
+        test_base: None,
+    }
 }
 
 /// A language a diagnostics checker covers (#187): the keys of `"diagnostics": {…}` and `/diagnostics <language>`.
@@ -711,6 +794,10 @@ impl FileConfig {
             .map_err(|e| problems.push(e))
             .ok()
             .flatten();
+        let web_search = WebSearchSetting::from_value(map.get("webSearch").unwrap_or(&Value::Null))
+            .map_err(|e| problems.extend(e))
+            .ok()
+            .flatten();
         let hooks = match map.get("hooks") {
             None | Some(Value::Null) => None,
             Some(v) => crate::hooks::Hooks::from_value(v).map_err(|e| problems.push(e)).ok(),
@@ -757,6 +844,9 @@ impl FileConfig {
             mesh_wake,
             mesh_radio,
             herdr_peers,
+            brave_api_key: string("braveApiKey", &mut problems),
+            tavily_api_key: string("tavilyApiKey", &mut problems),
+            web_search,
             style: string("style", &mut problems),
             answer_checkpoint,
         };
@@ -834,6 +924,9 @@ impl FileConfig {
         put("answerCheckpoint", self.answer_checkpoint.map(Value::from));
         put("providers", self.providers.as_ref().map(crate::providers::to_value));
         put("llamaCpp", self.llama_cpp.as_ref().map(crate::local_model::LlamaCppSetting::to_value));
+        put("braveApiKey", self.brave_api_key.clone().map(Value::from));
+        put("tavilyApiKey", self.tavily_api_key.clone().map(Value::from));
+        put("webSearch", self.web_search.as_ref().map(WebSearchSetting::to_value));
         Value::Object(map)
     }
 }
@@ -904,6 +997,8 @@ pub struct Config {
     pub radio_titles: bool,
     /// #275: the custom provider, resolved (its key read); `None` for a built-in one.
     pub endpoint: Option<Arc<marv_provider::endpoint::Endpoint>>,
+    /// #302: where web_search sends a query ([`web_search_settings`]).
+    pub web_search: marv_tools::web::search::SearchSettings,
 }
 
 impl Config {
@@ -1082,6 +1177,7 @@ pub fn resolve_config(file: Option<&FileConfig>, env: &Env) -> Config {
             .or_else(|| env.get("HOME").map(|home| Path::new(home).join(".marv")))
             .map(|dir| dir.join(marv_provider::chatgpt::AUTH_FILE)),
         endpoint,
+        web_search: web_search_settings(file, env),
     }
 }
 
@@ -1103,8 +1199,8 @@ pub fn needs_setup(file: Option<&FileConfig>, config: &Config) -> bool {
 /// Marv's own configured secrets, for the tool-result redaction (docs/SECURITY.md, "Marv's own secrets never come back
 /// in a tool result"): every built-in provider's saved key and its environment variable, each custom provider's key
 /// (written in the entry, or the `env:` variable it names), and what `config` resolved (the current provider's key,
-/// a custom provider's key read by its `command:`, its headers' values). Values too short to be keys are dropped by
-/// [`marv_core::Secrets`].
+/// a custom provider's key read by its `command:`, its headers' values), and web_search's keys (#302). Values too
+/// short to be keys are dropped by [`marv_core::Secrets`].
 pub fn configured_secrets(file: Option<&FileConfig>, env: &Env, config: Option<&Config>) -> Vec<String> {
     const KINDS: [ProviderKind; 6] = [
         ProviderKind::OpenRouter,
@@ -1127,6 +1223,10 @@ pub fn configured_secrets(file: Option<&FileConfig>, env: &Env, config: Option<&
         }
         out.extend(custom.headers.iter().map(|(_, value)| value.clone()));
     }
+    // web_search's keys (#302), the file's and the environment's both.
+    out.extend(file.and_then(|f| f.brave_api_key.clone()));
+    out.extend(file.and_then(|f| f.tavily_api_key.clone()));
+    out.extend(["BRAVE_API_KEY", "TAVILY_API_KEY"].iter().filter_map(|var| env.get(*var).cloned()));
     if let Some(config) = config {
         out.extend(config.api_key.clone());
         if let Some(endpoint) = &config.endpoint {
@@ -1398,6 +1498,32 @@ mod tests {
         }
         assert!(!got.iter().any(|g| g == "/usr/bin" || g.starts_with("command:")));
         assert!(configured_secrets(None, &Env::new(), None).is_empty());
+    }
+
+    /// #302: web_search's keys are secrets too, the file's and the environment's.
+    #[test]
+    fn web_search_keys_are_redacted_and_the_environment_beats_the_file() {
+        let file = FileConfig::from_value(&json!({
+            "braveApiKey": "brave-fake-file-key",
+            "tavilyApiKey": "tvly-fake-file-key",
+            "webSearch": {"provider": "searxng", "searxngUrl": "http://localhost:8888/"}
+        }))
+        .unwrap();
+        assert_eq!(file.to_value()["webSearch"], json!({"provider": "searxng", "searxngUrl": "http://localhost:8888"}));
+        assert_eq!(FileConfig::from_value(&file.to_value()).unwrap(), file, "saved as read");
+        let env = env(&[("BRAVE_API_KEY", "brave-fake-env-key")]);
+        let got = configured_secrets(Some(&file), &env, None);
+        for key in ["brave-fake-file-key", "tvly-fake-file-key", "brave-fake-env-key"] {
+            assert!(got.iter().any(|g| g == key), "{key} missing");
+        }
+        let settings = resolve_config(Some(&file), &env).web_search;
+        assert_eq!(settings.brave_key.as_deref(), Some("brave-fake-env-key"));
+        assert_eq!(settings.tavily_key.as_deref(), Some("tvly-fake-file-key"));
+        assert_eq!(settings.provider, Some(marv_tools::web::search::Provider::Searxng));
+        assert_eq!(settings.searxng_url.as_deref(), Some("http://localhost:8888"));
+        let bad = FileConfig::from_value(&json!({"webSearch": {"provider": "google", "url": "x"}})).unwrap_err();
+        assert!(bad.contains("webSearch.provider: unknown \"google\"") && bad.contains("unknown key \"url\""), "{bad}");
+        assert!(FileConfig::from_value(&json!({"webSearch": {"searxngUrl": "localhost"}})).is_err());
     }
 
     /// MCP servers' tokens: secret-looking environment values and auth headers (with and without the scheme).
