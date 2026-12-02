@@ -195,6 +195,9 @@ pub struct FileConfig {
     pub checkpoints: Option<bool>,
     /// Session-start hooks (#108). Read only from this file, the user's own: no project file ever fills it.
     pub hooks: Option<crate::hooks::Hooks>,
+    /// `statusLine` (#312): the command whose output fills the TUI's status bar. Like `hooks`, read only from this
+    /// file, the user's own.
+    pub status_line: Option<crate::statusline::StatusLine>,
     /// After a turn, suggest the next message in the empty prompt (default on; Tab takes it).
     pub suggestions: Option<bool>,
     /// `updateCheck`: the TUI checks once a day for a newer Marv and says so (default on; marv-cli's `update`).
@@ -697,6 +700,10 @@ impl FileConfig {
             None | Some(Value::Null) => None,
             Some(v) => crate::hooks::Hooks::from_value(v).map_err(|e| problems.push(e)).ok(),
         };
+        let status_line = match map.get("statusLine") {
+            None | Some(Value::Null) => None,
+            Some(v) => crate::statusline::StatusLine::from_value(v).map_err(|e| problems.push(e)).ok(),
+        };
         let config = Self {
             provider,
             custom_provider,
@@ -724,6 +731,7 @@ impl FileConfig {
             checks: boolean("checks", &mut problems),
             checkpoints: boolean("checkpoints", &mut problems),
             hooks,
+            status_line,
             suggestions: boolean("suggestions", &mut problems),
             update_check: boolean("updateCheck", &mut problems),
             mcp_tools,
@@ -775,6 +783,7 @@ impl FileConfig {
         put("checks", self.checks.map(Value::from));
         put("checkpoints", self.checkpoints.map(Value::from));
         put("hooks", self.hooks.as_ref().map(crate::hooks::Hooks::to_value));
+        put("statusLine", self.status_line.as_ref().map(crate::statusline::StatusLine::to_value));
         put("suggestions", self.suggestions.map(Value::from));
         put("updateCheck", self.update_check.map(Value::from));
         put("mcpTools", self.mcp_tools.and_then(|m| serde_json::to_value(m).ok()));
@@ -1934,5 +1943,16 @@ mod tests {
         assert_eq!(f.to_value()["hooks"], raw["hooks"]);
         let bad = FileConfig::from_value(&json!({"hooks": {"sessionStart": [""]}})).unwrap_err();
         assert!(bad.contains("hooks.sessionStart[0]"), "{bad}");
+    }
+
+    // #312: the status line survives a save the same way; a bad one names itself.
+    #[test]
+    fn the_status_line_survives_a_save_and_a_bad_one_is_rejected() {
+        let raw = json!({"provider": "ollama", "statusLine": {"command": "~/.marv/statusline.sh", "refreshMs": 1000}});
+        let f = FileConfig::from_value(&raw).unwrap();
+        assert_eq!(f.status_line.as_ref().unwrap().command, "~/.marv/statusline.sh");
+        assert_eq!(f.to_value()["statusLine"], raw["statusLine"]);
+        let bad = FileConfig::from_value(&json!({"statusLine": {"command": "x", "refreshMs": 1}})).unwrap_err();
+        assert!(bad.contains("statusLine.refreshMs"), "{bad}");
     }
 }

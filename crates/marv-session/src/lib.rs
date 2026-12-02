@@ -52,6 +52,7 @@ pub mod session;
 pub mod sessions;
 pub mod skills;
 pub mod sources;
+pub mod statusline;
 pub mod subagent;
 pub mod time;
 pub mod tool_draft;

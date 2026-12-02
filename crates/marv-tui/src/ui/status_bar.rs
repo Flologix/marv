@@ -11,7 +11,8 @@
 //! `12.3k tokens`, plus `· 87% cached` when the provider reports cache hits (OpenRouter): the
 //! prompt-cache hit rate, the number that says whether the append-only history is working. Cost is
 //! the session total: `$0.042`, `~$0.042` (estimated from prices), `<$0.001`, or `local` (Ollama).
-//! Model and cwd go through `printable()`.
+//! Model and cwd go through `printable()`. With a status line command (#312, `statusLine` in the user's config), its
+//! output takes the right side's place; the left side stays.
 //!
 //! Rounding: JS's `toFixed` and `Math.round` round halves up, Rust's float formatting rounds them
 //! to even (1250 tokens is "1.3k" in Marv, would be "1.2k"); the token counts use integer
@@ -127,6 +128,9 @@ pub struct StatusBar<'a> {
     pub flash: Option<&'a str>,
     /// From format_usage + cost_text, once a request has been made.
     pub usage: Option<String>,
+    /// #312: the user's status line command's output, in place of usage · model · cwd. The left side (yolo, the hint)
+    /// stays: what runs without asking is always shown, whatever a script prints.
+    pub custom: Option<&'a str>,
     pub busy: bool,
     /// Subagents running right now.
     pub agents: usize,
@@ -205,6 +209,10 @@ impl StatusBar<'_> {
 
     /// The right side, before truncation: usage · model · cwd.
     pub fn right(&self) -> String {
+        if let Some(custom) = self.custom {
+            // Printable already (the session's `first_line`); again here, as for everything the bar draws.
+            return printable(custom);
+        }
         let (model, cwd) = self.info.map_or((String::new(), String::new()), |i| (printable(&i.model), printable(&i.cwd)));
         match &self.usage {
             Some(usage) => format!("{usage} · {model} · {cwd}"),
@@ -357,5 +365,21 @@ mod tests {
         assert!(narrow.trim_end().ends_with(" …~/Projects/app"), "{narrow}");
         assert_eq!(truncate_start("abcdef", 4), "…def");
         assert_eq!(truncate_start("abc", 4), "abc");
+    }
+
+    /// #312: a status line command's output replaces the right side; yolo and the hint stay on the left.
+    #[test]
+    fn a_custom_line_takes_the_right_side_and_yolo_stays() {
+        let info = StatusInfo { model: "m".into(), cwd: "~/app".into(), yolo: true, ..Default::default() };
+        let bar = StatusBar {
+            info: Some(&info),
+            usage: Some("1.2k tokens".into()),
+            custom: Some("main ✓ \x1b[31m$0.12"),
+            ..Default::default()
+        };
+        let drawn = line(&bar, 100);
+        assert!(drawn.starts_with(" yolo · /help"), "{drawn}");
+        assert!(drawn.trim_end().ends_with("main ✓ $0.12"), "{drawn}");
+        assert!(!drawn.contains("1.2k tokens") && !drawn.contains("~/app"), "{drawn}");
     }
 }

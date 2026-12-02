@@ -1419,6 +1419,11 @@ impl MarvSession {
     pub fn provider_name(&self) -> String {
         self.state().provider.name().to_string()
     }
+    /// The provider's id and the model, apart ("openrouter", "x/y"): the status line's JSON (#312).
+    pub fn provider_and_model(&self) -> (String, String) {
+        let s = self.state();
+        (s.factory.id().to_string(), s.factory.model().to_string())
+    }
     /// The model's context window in tokens, when known (Ollama's num_ctx, or OpenRouter's model list).
     pub fn context_length(&self) -> Option<u64> {
         let s = self.state();
