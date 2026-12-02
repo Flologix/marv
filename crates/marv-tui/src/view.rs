@@ -762,6 +762,9 @@ pub enum UiEvent {
     Message(Message),
     /// The model, folder, yolo or context window changed.
     StatusInfo(StatusInfo),
+    /// #312: the user's status line command printed this (already printable, one line): it replaces the bar's right
+    /// side. `None`: back to the built-in one.
+    StatusLine(Option<String>),
     /// What `ctrl+c`-to-exit / the welcome banner need, sent once at startup.
     Welcome(WelcomeInfo),
 

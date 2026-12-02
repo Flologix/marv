@@ -819,6 +819,8 @@ pub struct Activity {
     herdr: Option<HerdrReporter>,
     /// The mesh radio (#124): its presence's state follows Herdr's (blocked is `waiting`).
     radio: Mutex<Option<Arc<Radio>>>,
+    /// #312: the user's status line command, poked on every event (it runs only when its JSON changed).
+    status_line: Mutex<Option<marv_session::statusline::StatusLineRunner>>,
 }
 
 impl Activity {
@@ -831,11 +833,15 @@ impl Activity {
             held: AtomicBool::new(false),
             herdr,
             radio: Mutex::default(),
+            status_line: Mutex::default(),
         })
     }
 
     fn emit(&self, event: UiEvent) {
         let _ = self.tx.send(event);
+        if let Some(runner) = self.status_line.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            runner.poke();
+        }
     }
 
     /// Herdr's state: blocked at an approval, working while busy or while the keyboard is held (the palette, setup,
@@ -1312,18 +1318,21 @@ impl Bridge {
         // Session-start hooks (#108): from the user's own config file only. A project's naming some is only told.
         let hooks_refused;
         (init.hooks, hooks_refused) = marv_session::hooks::session_start_hooks(&s.root, &s.store.path, s.file.as_ref());
-        let (on_change, on_warning) = (tx.clone(), tx.clone());
+        let on_warning = tx.clone();
         // The model's info arrived (its context window): the status bar is asked again via `status_info`, below.
+        // Through `emit`, so a status line command (#312) hears of it too (a process started or ended).
         let changed = Arc::new(Mutex::new(None::<std::sync::Weak<Bridge>>));
         let changed_in = changed.clone();
         init.on_change = Some(Arc::new(move || {
             if let Some(bridge) = changed_in.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|w| w.upgrade()) {
-                let _ = on_change.send(UiEvent::StatusInfo(bridge.status_info()));
+                bridge.emit(UiEvent::StatusInfo(bridge.status_info()));
             }
         }));
         init.on_warning = Some(Arc::new(move |text: String| {
             let _ = on_warning.send(system(text, true));
         }));
+        // #312: like the hooks, only the user's own config names a status line (a project's is refused with them).
+        let status_line = marv_session::statusline::status_line_command(s.file.as_ref());
         let session = MarvSession::new(init)?;
         let mut style_problems = s.style_problems;
         if let Some(name) = &config.style
@@ -1387,7 +1396,56 @@ impl Bridge {
             mention_paths: Arc::default(),
         });
         *changed.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(&bridge));
+        if let Some(line) = status_line {
+            bridge.start_status_line(line, tx);
+        }
         Ok(bridge)
+    }
+
+    /// #312: runs the user's status line command in the background; what it prints replaces the bar's right side, and
+    /// a failure puts the built-in bar back, told once in the transcript.
+    fn start_status_line(self: &Arc<Self>, line: marv_session::statusline::StatusLine, tx: UnboundedSender<UiEvent>) {
+        use marv_session::statusline::{StatusLineRunner, StatusUpdate};
+        let me = Arc::downgrade(self);
+        let payload = move || me.upgrade().map(|b| b.status_payload()).unwrap_or_default();
+        // Straight to the App, not through `emit`: its own output isn't a change to run again for.
+        let on_update = move |update: StatusUpdate| {
+            let _ = match update {
+                StatusUpdate::Show(text) => tx.send(UiEvent::StatusLine(Some(text))),
+                StatusUpdate::Fallback { error } => {
+                    if let Some(error) = error {
+                        let _ = tx.send(system(printable(&error), true));
+                    }
+                    tx.send(UiEvent::StatusLine(None))
+                }
+            };
+        };
+        let runner = StatusLineRunner::start(line, self.root.clone(), payload, on_update);
+        *self.activity.status_line.lock().unwrap_or_else(|e| e.into_inner()) = runner;
+    }
+
+    /// What the status line command gets on stdin (#312).
+    fn status_payload(&self) -> marv_session::statusline::StatusPayload {
+        let (provider, model) = self.session.provider_and_model();
+        let usage = self.session.usage();
+        let info = self.status_info();
+        marv_session::statusline::StatusPayload {
+            marv_version: self.version.clone(),
+            session_id: self.session.id(),
+            cwd: self.root.to_string_lossy().into_owned(),
+            provider,
+            model,
+            cost: if usage.totals.local == Some(true) { None } else { usage.totals.cost },
+            context: marv_session::statusline::StatusContext::new(
+                usage.last.map(|u| u.prompt_tokens + u.completion_tokens),
+                info.context_length,
+            ),
+            yolo: info.yolo,
+            mode: self.session.mode().as_str().to_string(),
+            style: self.session.style(),
+            busy: self.activity.busy.load(Ordering::SeqCst),
+            processes: info.processes,
+        }
     }
 
     pub fn session(&self) -> &MarvSession {
@@ -2404,6 +2462,10 @@ impl Bridge {
                 self.open_picker().await;
             }
             CommandAction::Memory => self.show_memory().await,
+            CommandAction::Context => {
+                let text = marv_session::context::context_report(&self.session.context_breakdown());
+                self.emit(UiEvent::Message(view::Message { markdown: true, ..message(Role::System, text) }));
+            }
             CommandAction::Remember { scope, text } => self.remember(scope, &text).await,
             CommandAction::Forget { text } => self.forget(&text).await,
             CommandAction::Compact { focus } => self.compact(focus),
