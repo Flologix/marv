@@ -18,6 +18,7 @@ Marv is written in Rust and ships as one static binary. Nothing else runs it: no
 - **Dev servers you can open.** A command's processes end with it, and its `localhost` isn't yours, so Marv starts servers and watchers with its `process` tool instead: each keeps running in its own sandbox (same rules: only the project writable, no network unless asked) across turns until it's stopped or Marv exits, and the ports it listens on are forwarded to your `127.0.0.1`, so `http://localhost:5173` just works. You're asked before each start; `/processes` lists them, `/processes stop <name>` stops one, and the status bar shows how many run.
 - **Any model.** OpenRouter or a local Ollama model, with a searchable model picker showing prices. Switch with `/model`. A ChatGPT, Kimi Code or Qwen Coding Plan subscription can pay instead, or a DeepSeek key ([below](#a-plan-you-already-pay-for)). Models reason by default, at the highest effort each one offers (`max` for DeepSeek V4.1 Flash, `high` where that's the top), as Claude Code does: on Terminal-Bench 2.1 it took DeepSeek V4.1 Flash from 49% to 76%. Lower it with `reasoningEffort` in the config, or `/think off` for a model whose reasoning is optional.
 - **MCP servers.** Connect any [Model Context Protocol](https://modelcontextprotocol.io) server, local or remote, in `~/.marv/mcp.json` or `.mcp.json` (Claude Code's format). Its tools join Marv's; calls ask first unless the server marks a tool read-only, since servers run outside the sandbox. With many tools connected, the model sees only their names and loads a tool's parameters when it needs one, so they don't cost thousands of tokens on every request. A project's servers only start once you trust them (`/mcp trust`). `/mcp add <npm package | URL | GitHub repo>` sets one up for you: it pins the version, shows you exactly what it will write, and starts it without a restart (see [Add an MCP server](#add-an-mcp-server)).
+- **Output styles: not just code.** `/style general` turns Marv into a research and writing agent: it answers first, cites its sources with links, writes documents you can open, and stops assuming there's a repository to test. `/style explain` teaches as it works, saying why and adding short insights. Write your own as Markdown in `~/.marv/styles/` or `.marv/styles/` (Claude Code's output-style format); `"style"` in the config or `marv -p --style` picks one at start. See [Output styles](#output-styles).
 - **Skills.** Drop a `SKILL.md` into `.marv/skills/` (or `~/.marv/skills/`) and Marv loads it when a task matches, or run it yourself with `/<skill-name>`.
 - **GitHub with your `gh` login.** If you use the GitHub CLI, Marv runs it for you, outside the sandbox: reading PRs, CI runs and issues just works, anything that changes GitHub asks first, and `gh auth` and friends never run. See [Connect GitHub](#connect-github).
 - **Subagents.** Marv can hand a task to a fresh agent with its own context, which reports back when it's done, so the files it read don't fill up the conversation. Several can run in parallel, each in its own git worktree if they change files. Click one to watch its own transcript live. Agent types are Markdown files, compatible with Claude Code's.
@@ -204,6 +205,7 @@ Sandboxed reads, edits and test runs go ahead on their own; a commit, the networ
 | `/diagnostics` | Show or set the checkers after edits, tsc, cargo check and pyright (`/diagnostics on`, `/diagnostics off`, one language: `/diagnostics rust off`; `/diagnostics clear` deletes this project's check cache) |
 | `/checks` | List the project's checks and their last result (`/checks on`, `/checks off`) |
 | `/steps` | Show or set the step limit (`/steps 40`, `/steps off` never asks) |
+| `/style` | List the output styles, or switch: `/style general` (research and writing), `/style explain` (teaching), `/style default` (code) ([Output styles](#output-styles)) |
 | `/trajectories` | Show or set run logging (`/trajectories on`, `/trajectories off`) |
 | `/radio` | Who of your Marvs on this machine is up, and what was said, on the mesh radio (`/radio on`, `/radio off`; [The radio](#the-radio-who-else-is-up)) |
 | `/tx` | Say something on the radio: `/tx @name text` to one Marv (`@a @b` for several), `/tx text` to all of them |
@@ -398,6 +400,25 @@ You are a careful code reviewer. Read the diff, then the code around it…
 
 Put it in `.marv/agents/<name>.md` (this project) or `~/.marv/agents/<name>.md` (all projects); there are also two built-in agents: `general-purpose`, with every tool, and `explore`, which can only read and search (`read_file`, `grep`, `glob`, `web_fetch`; no edits, no `bash`, no mesh tools, even in yolo) and is the one Marv uses for searches. A file with the same name replaces a built-in one, so `.marv/agents/explore.md` with `model: <a cheaper model>` runs searches on that model (built-ins use the session's model). Keep such a replacement read-only: the agent tool tells the model that `explore` only reads and searches, whatever the file gives it. A subagent starts with a fresh conversation that holds only the task it was given, and never gets the `agent`, `memory` or `plan` tools. Only names and descriptions go into the system prompt, so write descriptions that say when to use the agent. A reference like `superpowers:code-reviewer` finds `code-reviewer`, so skills written for Claude Code work unchanged. `/agents` lists what loaded, and why any file didn't.
 
+## Output styles
+
+A style changes how Marv works and answers. `default` is Marv as a coding agent. `general` is for research, writing and analysis: it leads with the answer, cites sources with their URLs, puts a report or table in a file you can open, and doesn't assume a repository, tests or diagnostics. `explain` keeps the coding instructions and adds teaching: why it does each step, with short `Insight:` lines.
+
+`/style` lists them and marks the active one; `/style general` switches. The switch applies from your next message and changes the model's instructions, so that one request isn't served from the prompt cache. The status bar shows the style when it isn't `default`. To start every session with one, set `"style": "general"` in `~/.marv/config.json`; `marv -p --style general` picks one for a run.
+
+Your own styles are Markdown files with frontmatter, in Claude Code's output-style format:
+
+```markdown
+---
+name: brief
+description: One-paragraph answers
+keep-coding-instructions: true
+---
+Answer in one short paragraph. No lists unless asked.
+```
+
+Put them in `~/.marv/styles/<name>.md` (yours, for every project) or `.marv/styles/<name>.md` (the project's; like its skills, used only once you `/trust` the project). Without `keep-coding-instructions: true`, a style replaces the coding parts of Marv's instructions (who Marv is, how it reads code, how it fixes bugs); the sandbox and safety instructions stay whatever the style.
+
 ## Checks
 
 A check is one rule of your project, in `.marv/checks/`, one file per rule. A simple rule is declarative (YAML or JSON):
@@ -571,6 +592,7 @@ Two kinds of call ask a person every time, even in yolo, so `--approve` alone do
 | `--approve-tainted` | Also approve egress in those scopes after the session read untrusted content |
 | `--approve-protected` | Also approve writes to protected paths (with `--approve files`) |
 | `--max-steps <N>` | Steps before the turn stops (`0` never stops) |
+| `--style <name>` | The output style for this run (default: the config's `"style"`, else `default`); an unknown name is an error |
 | `-m`, `--model <name>` | Use a different model |
 | `-c` / `--continue` | Continue the latest saved session |
 | `-v`, `--version`, `-h`, `--help` | Print version or help |

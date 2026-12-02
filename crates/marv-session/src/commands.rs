@@ -69,6 +69,10 @@ pub enum CommandAction {
     Steps {
         every: u32,
     },
+    /// `/style <name>` (#310): switch the session's output style (`MarvSession::set_style`). Listing them is a `Print`.
+    Style {
+        name: String,
+    },
     McpTrust,
     /// `/trust`: use the project's instruction files, skills and agent types as the person's own
     /// (`crate::project_trust`), from the next start.
@@ -180,6 +184,9 @@ pub struct CommandContext<'a> {
     pub agents: &'a [AgentType],
     pub agent_problems: &'a [String],
     pub skill_problems: &'a [String],
+    /// The session's output styles and the active one's name, for `/style` (#310).
+    pub styles: &'a [crate::styles::OutputStyle],
+    pub style: &'a str,
     /// MCP servers as they are now, and config problems.
     pub mcp: Option<(&'a [McpServerStatus], &'a [String])>,
     pub trajectories_path: Option<String>,
@@ -593,6 +600,12 @@ pub fn commands() -> &'static [Command] {
             },
         },
         Command {
+            name: "style",
+            while_busy: true,
+            description: "Show or switch the output style (/style general for research and writing, /style default for code)",
+            run: |args, ctx| style_command(args, ctx),
+        },
+        Command {
             name: "trust",
             while_busy: false,
             description: "Use this project's instructions, skills and agent types as yours (from the next start)",
@@ -707,6 +720,48 @@ pub fn run_command(input: &str, ctx: &CommandContext) -> CommandAction {
         return CommandAction::Skill { name, args: rest };
     }
     error(format!("Unknown command: /{name}. Type /help for a list."))
+}
+
+/// `/style` (#310): no name lists the styles; a name switches to it (from the next turn, if one is running).
+fn style_command(args: &str, ctx: &CommandContext) -> CommandAction {
+    let name = args.trim();
+    if name.is_empty() {
+        return markdown(styles_text(ctx.styles, ctx.style));
+    }
+    match crate::styles::find_style(ctx.styles, name) {
+        Some(style) => CommandAction::Style { name: style.name.clone() },
+        None => error(format!(
+            "There's no output style named \"{}\". /style lists them; add your own in ~/.marv/styles/<name>.md.",
+            printable(name)
+        )),
+    }
+}
+
+/// The styles as `/style` lists them, the active one marked.
+pub fn styles_text(styles: &[crate::styles::OutputStyle], active: &str) -> String {
+    let mut lines = vec![format!("Output style: **{}**", printable(active)), String::new()];
+    for style in styles {
+        let mark = if style.name == active { " (active)" } else { "" };
+        let source = match style.source {
+            crate::styles::StyleSource::BuiltIn => String::new(),
+            other => format!(" · {}", other.label()),
+        };
+        lines.push(format!("- `{}`{mark}{source}: {}", printable(&style.name), printable(&style.description)));
+    }
+    lines.push(String::new());
+    lines.push(
+        "Switch with /style <name>; it applies from the next message and costs one prompt-cache miss. Set \"style\" in your config to start with one. Your own styles go in ~/.marv/styles/<name>.md (Claude Code's format).".into(),
+    );
+    lines.join("\n")
+}
+
+/// What switching to `name` says (#310).
+pub fn style_switched(name: &str, during_turn: bool) -> String {
+    let when = if during_turn { "from the next message" } else { "from your next message" };
+    format!(
+        "Output style: {}, {when}, for this session. The model's instructions changed, so the next request isn't cached once. Set \"style\" in your config to keep it.",
+        printable(name)
+    )
 }
 
 pub fn help_text() -> String {
@@ -1301,6 +1356,7 @@ mod tests {
     fn with<R>(f: impl FnOnce(&CommandContext) -> R) -> R {
         let config =
             resolve_config(None, &Env::from([("OPENROUTER_API_KEY".to_string(), "sk-or-v1-abcdefghijklmnop-wxyz".to_string())]));
+        let styles = crate::styles::builtin_styles();
         let ctx = CommandContext {
             config: &config,
             config_path: "~/.marv/config.json".into(),
@@ -1308,6 +1364,8 @@ mod tests {
             agents: &[],
             agent_problems: &[],
             skill_problems: &[],
+            styles: &styles,
+            style: "default",
             mcp: None,
             trajectories_path: None,
             usage: None,
@@ -1321,6 +1379,21 @@ mod tests {
             diagnostics: None,
         };
         f(&ctx)
+    }
+
+    /// #310: `/style` lists the styles with the active one marked; `/style <name>` switches, an unknown name doesn't.
+    #[test]
+    fn style_lists_and_switches() {
+        with(|ctx| {
+            let CommandAction::Print { text, is_error: false, markdown: true } = run_command("/style", ctx) else { panic!() };
+            assert!(text.starts_with("Output style: **default**"), "{text}");
+            assert!(text.contains("- `default` (active): ") && text.contains("- `general`: ") && text.contains("- `explain`: "));
+            assert!(text.contains("one prompt-cache miss"), "{text}");
+            assert_eq!(run_command("/style General", ctx), CommandAction::Style { name: "general".into() });
+            let CommandAction::Print { text, is_error: true, .. } = run_command("/style poems", ctx) else { panic!() };
+            assert!(text.contains("no output style named \"poems\""), "{text}");
+            assert!(commands().iter().find(|c| c.name == "style").unwrap().while_busy);
+        });
     }
 
     /// #187: `/diagnostics` per language, `clear`, and the status with each checker's state and the cache.

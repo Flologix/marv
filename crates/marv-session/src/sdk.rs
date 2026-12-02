@@ -112,6 +112,9 @@ pub struct SessionOptions {
     pub thinking: bool,
     /// `reasoningEffort` (#143): how hard an OpenRouter reasoning model reasons; `None`: the model's default.
     pub reasoning_effort: Option<marv_provider::ReasoningEffort>,
+    /// The output style to start with (#310, `marv -p --style`, `"style"` in the config); `None`: `default`. Found among
+    /// the built-in styles and, with the sources, the person's and a trusted project's.
+    pub style: Option<String>,
     pub persist: Store<SessionStore>,
     pub trajectories: Store<TrajectoryStore>,
     pub transcript: Option<TranscriptFn>,
@@ -195,6 +198,7 @@ impl SessionBuilder {
                 yolo: true,
                 thinking: false,
                 reasoning_effort: None,
+                style: None,
                 persist: Store::Off,
                 trajectories: Store::Off,
                 transcript: None,
@@ -390,6 +394,8 @@ pub async fn create_session(options: SessionOptions) -> Result<MarvSession, Sess
     init.project_files = project_files;
     init.skills = loaded.skills;
     init.agents = loaded.agents;
+    init.styles = loaded.styles;
+    init.style = options.style;
     init.memory = loaded.memory;
     init.mcp = mcp;
     init.owns_mcp = true;

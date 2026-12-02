@@ -203,9 +203,12 @@ impl StatusBar<'_> {
         (from < to).then_some((area.y, from, to))
     }
 
-    /// The right side, before truncation: usage · model · cwd.
+    /// The right side, before truncation: usage · model · style (#310, when not default) · cwd.
     pub fn right(&self) -> String {
-        let (model, cwd) = self.info.map_or((String::new(), String::new()), |i| (printable(&i.model), printable(&i.cwd)));
+        let (mut model, cwd) = self.info.map_or((String::new(), String::new()), |i| (printable(&i.model), printable(&i.cwd)));
+        if let Some(style) = self.info.and_then(|i| i.style.as_deref()) {
+            model.push_str(&format!(" · {} style", printable(style)));
+        }
         match &self.usage {
             Some(usage) => format!("{usage} · {model} · {cwd}"),
             None => format!("{model} · {cwd}"),
@@ -289,7 +292,14 @@ mod tests {
 
     #[test]
     fn the_hint_follows_the_state() {
-        let info = StatusInfo { model: "ollama/qwen".into(), cwd: "~/x".into(), yolo: true, context_length: None, processes: 0 };
+        let info = StatusInfo {
+            model: "ollama/qwen".into(),
+            cwd: "~/x".into(),
+            yolo: true,
+            context_length: None,
+            processes: 0,
+            style: None,
+        };
         let idle = StatusBar { info: Some(&info), ..Default::default() };
         assert_eq!(idle.left().to_string(), "yolo · /help · PgUp/PgDn · ctrl+c exit");
         let busy = StatusBar { busy: true, agents: 2, ..idle.clone() };
@@ -349,6 +359,10 @@ mod tests {
         let narrow = line(&bar, 50);
         assert!(narrow.starts_with(" /help · PgUp/PgDn · ctrl+c exit"));
         assert!(narrow.trim_end().ends_with(" …~/Projects/app"), "{narrow}");
+        // #310: a style other than default is named; default never is (the session leaves it out).
+        let styled = StatusInfo { style: Some("general".into()), ..info.clone() };
+        let bar = StatusBar { info: Some(&styled), ..Default::default() };
+        assert!(line(&bar, 100).trim_end().ends_with("openrouter/some-model · general style · ~/Projects/app"));
         assert_eq!(truncate_start("abcdef", 4), "…def");
         assert_eq!(truncate_start("abc", 4), "abc");
     }

@@ -448,7 +448,14 @@ fn setup_context(start: SetupStart) -> SetupContext {
 }
 
 fn status(model: &str) -> StatusInfo {
-    StatusInfo { model: model.into(), cwd: "~/Projects/demo".into(), yolo: true, context_length: Some(32_768), processes: 0 }
+    StatusInfo {
+        model: model.into(),
+        cwd: "~/Projects/demo".into(),
+        yolo: true,
+        context_length: Some(32_768),
+        processes: 0,
+        style: None,
+    }
 }
 
 #[tokio::main]

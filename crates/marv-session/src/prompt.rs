@@ -77,6 +77,9 @@ pub struct PromptInput {
     /// With `unsandboxed`: this machine's measured limits, one line ([`machine_limits`]: measured once, so the prompt
     /// stays byte-stable). None: not said.
     pub limits: Option<String>,
+    /// The output style (#310, `crate::styles`); `None` or `default`: Marv's own coding prompt, byte for byte. Fixed
+    /// until the person switches style (`MarvSession::set_style`: one cache miss).
+    pub style: Option<crate::styles::OutputStyle>,
 }
 
 /// Said when the project has no `.git` (and bash is offered). A session in ~/Projects (no repository) ran `ls -la`,
@@ -210,6 +213,15 @@ pub struct PromptDoors {
     pub herdr: bool,
     /// With `herdr`: its `run` and `spawn` work here (`host_commands`); without, the situation leaves them out.
     pub herdr_runs: bool,
+}
+
+/// Who Marv is and how it reads, under a style without the coding instructions (#310): the same advice without code.
+const STYLED_IDENTITY: &str = "You are Marv, a general-purpose agent running in the user's terminal.";
+const STYLED_TOOLS_TEXT: &str = "Look at the actual files before answering questions about them, and don't guess what a file contains. Start narrow: find the file, then read the relevant part rather than whole large files. Paths are relative to the working directory.";
+
+/// A style's section (#310), right after the coding prompt (or what replaced it).
+fn style_section(style: &crate::styles::OutputStyle) -> String {
+    format!("\n\n# Output style: {}\n\n{}", style.name, style.body)
 }
 
 const BASE_TOOLS_TEXT: &str = "Look at the actual code before answering questions about it, and don't guess what a file contains. Start narrow: grep for a name or glob for a file pattern, then read the relevant part of a file rather than whole large files. Paths are relative to the project root.";
@@ -385,8 +397,16 @@ fn project_section(instructions: Option<&str>) -> String {
 
 /// The main agent's system prompt.
 pub fn system_prompt(input: &PromptInput) -> String {
+    // #310: `default` is no style at all, so its prompt is the same bytes as before styles existed.
+    let style = input.style.as_ref().filter(|s| !s.is_default());
+    let coding = style.is_none_or(|s| s.keep_coding_instructions);
+    let (identity, explore, tools_text) = if coding {
+        ("You are Marv, a coding agent running in the user's terminal.", "explore the project with", BASE_TOOLS_TEXT)
+    } else {
+        (STYLED_IDENTITY, "work with", STYLED_TOOLS_TEXT)
+    };
     let base = format!(
-        "You are Marv, a coding agent running in the user's terminal.\n\nWorking directory: {}\nToday's date: {}{}\n\nYou can explore the project with these tools: {}. {BASE_TOOLS_TEXT}{}{BASE_REST_TEXT}",
+        "{identity}\n\nWorking directory: {}\nToday's date: {}{}\n\nYou can {explore} these tools: {}. {tools_text}{}{BASE_REST_TEXT}",
         input.cwd,
         input.date,
         access_facts(input),
@@ -407,7 +427,8 @@ pub fn system_prompt(input: &PromptInput) -> String {
     // Unsandboxed, a background process outlives its command and localhost is the machine's: the limits don't hold.
     let limits =
         if input.tools.iter().any(|t| t == "bash") && !input.doors.process && !input.unsandboxed { SANDBOX_LIMITS } else { "" };
-    let fixing = if input.tools.iter().any(|t| t == "edit_file") { FIXING_BUGS } else { "" };
+    let fixing = if coding && input.tools.iter().any(|t| t == "edit_file") { FIXING_BUGS } else { "" };
+    let style = style.map(style_section).unwrap_or_default();
     let git = if input.git_placeholder && input.tools.iter().any(|t| t == "bash") { GIT_PLACEHOLDER } else { "" };
     let outside = outside_section(&input.doors);
     let situation = situation_section(
@@ -417,7 +438,7 @@ pub fn system_prompt(input: &PromptInput) -> String {
         input.doors.herdr.then_some(input.doors.herdr_runs),
     );
     format!(
-        "{base}{fixing}{limits}{git}{outside}{situation}{remembered}{}{agents}{web}{MCP_SETUP}{}{}",
+        "{base}{fixing}{style}{limits}{git}{outside}{situation}{remembered}{}{agents}{web}{MCP_SETUP}{}{}",
         skills_section(&input.skills),
         if input.mcp { MCP_TOOLS } else { "" },
         project_section(input.instructions.as_deref())
@@ -1076,6 +1097,69 @@ mod tests {
     #[test]
     fn identical_inputs_give_identical_prompts() {
         assert_eq!(system_prompt(&input()), system_prompt(&input()));
+    }
+
+    /// Every section the main prompt can have, for the style tests.
+    fn full_input() -> PromptInput {
+        let listed = |name: &str| Listed { name: name.into(), description: format!("{name}'s description") };
+        PromptInput {
+            tools: ["read_file", "glob", "grep", "edit_file", "write_file", "bash", "plan", "web_fetch", "agent"]
+                .map(String::from)
+                .to_vec(),
+            instructions: Some("Use tabs.".into()),
+            skills: vec![listed("pdf")],
+            agents: vec![listed("explore")],
+            mcp: true,
+            doors: PromptDoors { github: true, ..Default::default() },
+            pre_approved: vec!["web".into()],
+            git_placeholder: true,
+            ..input()
+        }
+    }
+
+    fn styled(name: &str) -> String {
+        let styles = crate::styles::builtin_styles();
+        system_prompt(&PromptInput { style: crate::styles::find_style(&styles, name).cloned(), ..full_input() })
+    }
+
+    /// #310: the `default` style is Marv's prompt byte for byte, as it was before styles: the same text with no style
+    /// at all, and the same bytes as recorded (Linux's sandbox text; update the hash only for a deliberate change).
+    #[test]
+    fn the_default_style_keeps_the_prompt_bytes_unchanged() {
+        let none = system_prompt(&full_input());
+        assert_eq!(styled("default"), none);
+        assert!(!none.contains("# Output style"));
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                marv_tools::skill::content_hash(&none),
+                "3430fd7ce42fb8f9a3422b956b3dfb126ec8e5f68b98b334179c23c372434b7a",
+                "the default system prompt changed:\n{none}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_style_without_coding_instructions_replaces_the_coding_parts_only() {
+        let coding = system_prompt(&full_input());
+        let general = styled("general");
+        assert!(general.starts_with(STYLED_IDENTITY), "{general}");
+        assert!(!general.contains("coding agent") && !general.contains("# Fixing bugs") && !general.contains(BASE_TOOLS_TEXT));
+        assert!(general.contains("\n\n# Output style: general\n\nThe user may ask for anything"), "{general}");
+        // What keeps the model safe and informed stays, whatever the style.
+        for kept in [ACCESS_HEADING, SITUATION_HEADING, "# Outside the sandbox", "# Web", "# Skills", "# Agents", "Use tabs."] {
+            assert!(coding.contains(kept) && general.contains(kept), "{kept}");
+        }
+        assert!(general.contains(PLAN_SENTENCE) && general.contains(GIT_PLACEHOLDER));
+    }
+
+    #[test]
+    fn a_style_that_keeps_coding_instructions_adds_itself_after_them() {
+        let coding = system_prompt(&full_input());
+        let explain = styled("explain");
+        let at = explain.find("\n\n# Output style: explain\n\n").expect(&explain);
+        let section = style_section(crate::styles::find_style(&crate::styles::builtin_styles(), "explain").unwrap());
+        assert_eq!(explain.replacen(&section, "", 1), coding, "only the style's section is added");
+        assert!(explain[..at].ends_with(FIXING_BUGS));
     }
 
     #[test]

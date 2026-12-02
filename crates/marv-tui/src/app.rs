@@ -2344,6 +2344,7 @@ mod tests {
                 yolo: false,
                 context_length: None,
                 processes: 0,
+                style: None,
             },
             splash_ms,
             render: Default::default(),

@@ -252,6 +252,8 @@ pub struct StatusInfo {
     pub context_length: Option<u64>,
     /// Background processes running (Marv #51): shown whenever there are any, since they keep running between turns.
     pub processes: usize,
+    /// The output style (#310), only when it isn't `default`.
+    pub style: Option<String>,
 }
 
 /// One background process for the processes view (ctrl+p, or a click on "N running"). The command and output are the

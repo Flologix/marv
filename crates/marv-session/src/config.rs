@@ -209,6 +209,8 @@ pub struct FileConfig {
     /// `herdr.peers` (#74): how many panes the Herdr door may open (commands and spawned workers) per session
     /// (default [`DEFAULT_HERDR_PEERS`], at most [`MAX_HERDR_PEERS`]; 0: none). The user's own file only.
     pub herdr_peers: Option<u32>,
+    /// `style` (#310): the output style sessions start with (`crate::styles`); unset: `default`.
+    pub style: Option<String>,
 }
 
 /// A language a diagnostics checker covers (#187): the keys of `"diagnostics": {…}` and `/diagnostics <language>`.
@@ -718,6 +720,7 @@ impl FileConfig {
             mesh_wake,
             mesh_radio,
             herdr_peers,
+            style: string("style", &mut problems),
         };
         if problems.is_empty() { Ok(config) } else { Err(problems.join("\n")) }
     }
@@ -787,6 +790,7 @@ impl FileConfig {
         }
         put("mesh", (!mesh.is_empty()).then_some(Value::Object(mesh)));
         put("herdr", self.herdr_peers.map(|n| serde_json::json!({"peers": n})));
+        put("style", self.style.clone().map(Value::from));
         put("providers", self.providers.as_ref().map(crate::providers::to_value));
         put("llamaCpp", self.llama_cpp.as_ref().map(crate::local_model::LlamaCppSetting::to_value));
         Value::Object(map)
@@ -846,6 +850,8 @@ pub struct Config {
     pub mesh_radio: bool,
     /// `herdr.peers` (#74): the panes the Herdr door may open per session.
     pub herdr_peers: u32,
+    /// `style` (#310): the output style sessions start with; `None`: `default`.
+    pub style: Option<String>,
     /// #159: the ChatGPT sign-in's token file, `chatgpt.json` in the config folder (`MARV_CONFIG_DIR`, else
     /// `$HOME/.marv`); `None` when the environment names neither.
     pub auth_file: Option<PathBuf>,
@@ -1022,6 +1028,7 @@ pub fn resolve_config(file: Option<&FileConfig>, env: &Env) -> Config {
         mesh_radio: file.and_then(|f| f.mesh_radio).is_some_and(|r| r.on),
         radio_titles: file.and_then(|f| f.mesh_radio).is_none_or(|r| r.titles),
         herdr_peers: file.and_then(|f| f.herdr_peers).unwrap_or(DEFAULT_HERDR_PEERS),
+        style: file.and_then(|f| f.style.clone()).filter(|s| !s.trim().is_empty()),
         auth_file: env
             .get("MARV_CONFIG_DIR")
             .map(PathBuf::from)

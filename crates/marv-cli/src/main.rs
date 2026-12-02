@@ -136,6 +136,7 @@ async fn run_mode(cli: Cli, mode: Mode, quit: signals::Quit) -> i32 {
                 },
                 trust_project: cli.trust_project,
                 time_limit: cli.time_limit,
+                style: cli.style,
             };
             headless::run_headless(options, quit).await as i32
         }

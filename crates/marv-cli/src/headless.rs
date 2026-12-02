@@ -437,6 +437,8 @@ pub struct HeadlessOptions {
     pub trust_project: bool,
     /// `--time-limit`: seconds for the whole run.
     pub time_limit: Option<u64>,
+    /// `--style` (#310): the output style for this run, over the config's `style`.
+    pub style: Option<String>,
 }
 
 /// Runs one headless turn and writes the result to stdout. Returns the exit code.
@@ -656,6 +658,9 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
         o.files_anywhere = true;
     }
     o.reasoning_effort = config.reasoning_effort;
+    // #310: `--style` over the config's; fixed for the run (one turn), so the prompt cache holds.
+    let style = options.style.clone().or(config.style.clone());
+    o.style = style.clone();
     // Fixed for the run, so the prompt cache holds; after Marv's own prompt (the cached prefix stays the TUI's).
     o.system_prompt = Some(marv_session::SystemPrompt::Append(match options.time_limit {
         Some(seconds) => format!("{HEADLESS_NOTE}\n\n{}", time_limit_note(seconds)),
@@ -679,6 +684,19 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
             return ExitCode::Error;
         }
     };
+    // #310: a style that isn't there is an error, not a silent run in another style.
+    if let Some(name) = &style
+        && session.style() != marv_session::styles::style_key(name)
+    {
+        eprintln!(
+            "There's no output style named \"{}\". There are: {}.",
+            printable(name),
+            session.styles().iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")
+        );
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), session.close()).await;
+        drop(mesh);
+        return ExitCode::Error;
+    }
     // The hooks (started by a resume already, else now) go with this prompt; one that failed is a line on stderr.
     session.run_start_hooks();
     // A quit signal (#196) doesn't wait for a slow hook: close() below kills it.
