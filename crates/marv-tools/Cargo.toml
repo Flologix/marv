@@ -40,6 +40,10 @@ brotli = "8"
 sha2 = "0.10"
 encoding_rs = "0.8"
 # Content hashes of the files a session has seen (`file_versions`).
+# read_file on documents (`documents`): PDF text, and the zip + XML inside .docx/.xlsx/.pptx/.odt.
+pdf-extract = "0.12.1"
+quick-xml = "0.37"
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [dev-dependencies]
 # The linearity test in `web::plain` times on the thread's CPU clock, which a busy runner can't inflate.

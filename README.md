@@ -22,6 +22,7 @@ Marv is written in Rust and ships as one static binary. Nothing else runs it: no
 - **Screenshots and images.** ctrl+v pastes an image from the clipboard (`wl-paste`, `xclip`, or `pngpaste`/`osascript` on macOS); drag an image file onto the terminal, type its path or `@shot.png`, or use `/image <path>`; `marv -p --image shot.png` in scripts. It shows in the prompt as `[image: shot.png, 120 KB]` (Backspace removes it). A model that reads images sees it; for one that can't, set `"imageModel"` to a model that can and it describes the image instead (`"images": "describe"` always does that). PNG, JPEG, WebP or GIF up to 20 MB; Marv strips its metadata and scales it to 1568 px. An image counts as outside content: from then on, anything that could send data out asks.
 - **Output styles: not just code.** `/style general` turns Marv into a research and writing agent: it answers first, cites its sources with links, writes documents you can open, and stops assuming there's a repository to test. `/style explain` teaches as it works, saying why and adding short insights. Write your own as Markdown in `~/.marv/styles/` or `.marv/styles/` (Claude Code's output-style format); `"style"` in the config or `marv -p --style` picks one at start. See [Output styles](#output-styles).
 - **Skills.** Drop a `SKILL.md` into `.marv/skills/` (or `~/.marv/skills/`) and Marv loads it when a task matches, or run it yourself with `/<skill-name>`.
+- **PDFs and office files.** `read_file` reads a PDF page by page (`pages: "1-5"`), and the text of Word, Excel, PowerPoint, OpenDocument files and Jupyter notebooks. To make them, `marv skills add docs` adds skills that write `.docx`, `.xlsx`, `.pptx` and `.pdf` files with Python in the sandbox.
 - **GitHub with your `gh` login.** If you use the GitHub CLI, Marv runs it for you, outside the sandbox: reading PRs, CI runs and issues just works, anything that changes GitHub asks first, and `gh auth` and friends never run. See [Connect GitHub](#connect-github).
 - **Subagents.** Marv can hand a task to a fresh agent with its own context, which reports back when it's done, so the files it read don't fill up the conversation. Several can run in parallel, each in its own git worktree if they change files. Click one to watch its own transcript live. Agent types are Markdown files, compatible with Claude Code's.
 - **The mesh.** Sandboxed agents can talk to each other, to other Marvs on your machine, to agents in [Herdr](https://herdr.dev) panes, and to Claude Code or opencode, over wires you approve. Nothing is wired by default. The opt-in [radio](#the-radio-who-else-is-up) shows your other Marvs above the prompt, passes short messages between them, and lets one ask another to do something (`/ask`) and report back. See [The mesh](#the-mesh-talking-to-other-agents).
@@ -190,7 +191,7 @@ Sandboxed reads, edits and test runs go ahead on their own; a commit, the networ
 | `/setup` | Change provider, model, or API key, or sign in to (or out of) ChatGPT |
 | `/config` | Show the current configuration |
 | `/think` | Let thinking models reason before answering: on by default (`/think on`, `/think off`) |
-| `/skills` | List available skills; run one with `/<skill-name> <request>` |
+| `/skills` | List available skills; run one with `/<skill-name> <request>`. `/skills add docs` adds Marv's skills for Word, Excel, PowerPoint and PDF files |
 | `/agents` | List the subagent types Marv can start |
 | `/memory` | Show what Marv remembers |
 | `/remember` | Save a note to memory (`/remember <note>`, or `/remember project: <note>`) |
@@ -302,6 +303,8 @@ description: How to write release notes for this project. Use when asked for rel
 ```
 
 Put it in `.marv/skills/<name>/` (this project) or `~/.marv/skills/<name>/` (all projects). Only each skill's name and description go into the system prompt; Marv loads the full instructions when a request matches. A skill folder can also hold scripts and reference files. Write descriptions that name the task and when to use it: that's how the model decides.
+
+Marv comes with one set of skills you can add: `marv skills add docs` (or `/skills add docs`) puts `docx`, `xlsx`, `pptx` and `pdf` into `~/.marv/skills/`. Each has a short Python helper that runs in the sandbox (python-docx, openpyxl, python-pptx, reportlab) and says how to install the library if it's missing (that needs the network, so you're asked). They load the next time Marv starts. Reading those files needs none of this: `read_file` does it.
 
 ## MCP servers
 
