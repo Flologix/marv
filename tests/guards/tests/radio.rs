@@ -607,7 +607,7 @@ async fn finish(mut turn: Turn) -> Vec<SessionEvent> {
 }
 
 fn users(history: &[ChatTurn]) -> Vec<String> {
-    history.iter().filter_map(|t| if let ChatTurn::User { text } = t { Some(text.clone()) } else { None }).collect()
+    history.iter().filter_map(|t| if let ChatTurn::User { text, .. } = t { Some(text.clone()) } else { None }).collect()
 }
 
 fn tool_results(history: &[ChatTurn]) -> Vec<String> {
@@ -1921,6 +1921,7 @@ async fn open_requests_survive_compaction_and_resume() {
             text: format!(
                 "<radio-message from=\"alpha\" kind=\"request\" id=\"{id}\" by=\"user\">\nmigrate the db\n</radio-message>"
             ),
+            images: vec![],
         },
         ChatTurn::Assistant { text: "Migrating…".into(), tool_calls: vec![], reasoning: None },
     ];

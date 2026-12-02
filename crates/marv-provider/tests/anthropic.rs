@@ -62,7 +62,7 @@ fn tools() -> Vec<ToolSpec> {
 }
 
 fn hi() -> Vec<ChatTurn> {
-    vec![ChatTurn::User { text: "hi".into() }]
+    vec![ChatTurn::user("hi")]
 }
 
 async fn collect(provider: &AnthropicProvider, history: &[ChatTurn]) -> Vec<ProviderEvent> {
@@ -269,4 +269,26 @@ fn the_built_in_provider_sends_its_key_only_to_anthropic() {
     assert_eq!(options.thinking, Thinking::Adaptive { effort: Some(ReasoningEffort::High), display: false });
     assert_eq!(options.context_length, Some(1_000_000));
     assert_eq!(marv_provider::create_provider(&config, None, None).name(), "anthropic · claude-sonnet-4-6");
+}
+
+/// #175: an image is an `image` block with a base64 source, ahead of the text block; the tail breakpoint stays on the
+/// message's last block. An image whose file was gone on resume is said so in text, never dropped quietly.
+#[tokio::test]
+async fn an_attached_image_is_a_base64_image_block() {
+    let server = FakeServer::start(|_| text_reply("A cat.")).await;
+    let provider = AnthropicProvider::new(options(&format!("{}/v1", server.url())));
+    collect(&provider, &[support::with_image("what's this?")]).await;
+    assert_eq!(
+        server.last().json()["messages"],
+        json!([{"role": "user", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}},
+            {"type": "text", "text": "what's this?", "cache_control": {"type": "ephemeral"}}
+        ]}])
+    );
+    let gone = ChatTurn::User { text: String::new(), images: vec![support::image("old.png", "")] };
+    collect(&provider, &[gone]).await;
+    let content = &server.last().json()["messages"][0]["content"];
+    assert_eq!(content[0]["type"], json!("text"));
+    assert!(content[0]["text"].as_str().unwrap().contains("\"old.png\" attached here can't be read any more"));
+    assert_eq!(content.as_array().unwrap().len(), 1);
 }

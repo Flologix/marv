@@ -45,6 +45,8 @@
 //!   [`ReplyAssembler::finish`] (the finish-reason chunk often arrives after the usage chunk),
 //!   as [`marv_core::ReplyEnd`]; the trajectory's `request` record carries both. The raw
 //!   response payloads are collected only when `StreamOptions::debug_raw` was on (`MARV_DEBUG_RAW`).
+//! - **#175 images**: a user turn's images go first in its content, as `image_url` parts with a data URL, then its
+//!   text part. A turn without images keeps its plain-string content, so text-only requests keep their bytes.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -241,7 +243,7 @@ pub fn needs_cache_breakpoints(model: &str) -> bool {
 
 // ---- Request (wire) types. Field order here is the byte order on the wire: don't reorder. ----
 
-/// Message content: a plain string, or parts when a cache breakpoint is attached (#56).
+/// Message content: a plain string, or parts when a cache breakpoint is attached (#56) or images are (#175).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum WireContent {
@@ -253,9 +255,47 @@ pub enum WireContent {
 pub struct WirePart {
     #[serde(rename = "type")]
     pub kind: &'static str,
-    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// #175: `{"url": "data:image/png;base64,…"}` on an `image_url` part.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_url: Option<WireImageUrl>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_control: Option<CacheControl>,
+}
+
+impl WirePart {
+    fn text(text: String) -> Self {
+        Self { kind: "text", text: Some(text), image_url: None, cache_control: None }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct WireImageUrl {
+    pub url: String,
+}
+
+/// A user turn's content (#175): its images as `image_url` parts, then its text; plain text when it has none.
+fn user_content(text: &str, images: &[marv_core::ImagePart]) -> WireContent {
+    if images.is_empty() {
+        return WireContent::Text(text.to_string());
+    }
+    let mut parts: Vec<WirePart> = images
+        .iter()
+        .map(|image| match image.present() {
+            true => WirePart {
+                kind: "image_url",
+                text: None,
+                image_url: Some(WireImageUrl { url: image.data_url() }),
+                cache_control: None,
+            },
+            false => WirePart::text(image.missing_note()),
+        })
+        .collect();
+    if !text.is_empty() {
+        parts.push(WirePart::text(text.to_string()));
+    }
+    WireContent::Parts(parts)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -342,7 +382,7 @@ pub fn to_messages(history: &[ChatTurn], system: Option<&str>, breakpoints: bool
     let text = |s: &str| WireContent::Text(s.to_string());
     let mut messages: Vec<WireMessage> = system.map(|s| WireMessage::System { content: text(s) }).into_iter().collect();
     messages.extend(history.iter().map(|turn| match turn {
-        ChatTurn::User { text: t } => WireMessage::User { content: text(t) },
+        ChatTurn::User { text: t, images } => WireMessage::User { content: user_content(t, images) },
         ChatTurn::Assistant { text: t, tool_calls, reasoning } => WireMessage::Assistant {
             content: text(t),
             tool_calls: (!tool_calls.is_empty()).then(|| {
@@ -379,11 +419,16 @@ fn mark(message: &mut WireMessage) {
         WireMessage::System { content } | WireMessage::User { content } | WireMessage::Tool { content, .. } => content,
         WireMessage::Assistant { content, .. } => content,
     };
-    if let WireContent::Text(t) = content {
+    match content {
         // An empty text part is rejected by Anthropic: leave such a message unmarked.
-        if !t.is_empty() {
-            *content =
-                WireContent::Parts(vec![WirePart { kind: "text", text: std::mem::take(t), cache_control: Some(EPHEMERAL) }]);
+        WireContent::Text(t) if !t.is_empty() => {
+            *content = WireContent::Parts(vec![WirePart { cache_control: Some(EPHEMERAL), ..WirePart::text(std::mem::take(t)) }]);
+        }
+        WireContent::Text(_) => {}
+        WireContent::Parts(parts) => {
+            if let Some(last) = parts.last_mut() {
+                last.cache_control = Some(EPHEMERAL);
+            }
         }
     }
 }
@@ -796,11 +841,11 @@ pub(crate) fn with_continuation<R>(
 ) -> R {
     let len = history.len();
     if let Some(note) = note {
-        history.push(ChatTurn::User { text: note.to_string() });
+        history.push(ChatTurn::user(note.to_string()));
     }
     if !kept.is_empty() {
         history.push(ChatTurn::Assistant { text: kept.to_string(), tool_calls: Vec::new(), reasoning: None });
-        history.push(ChatTurn::User { text: DROPPED_STREAM_NOTE.to_string() });
+        history.push(ChatTurn::user(DROPPED_STREAM_NOTE.to_string()));
     }
     let result = f(history);
     history.truncate(len);
@@ -1266,7 +1311,7 @@ mod tests {
 
     fn history() -> Vec<ChatTurn> {
         vec![
-            ChatTurn::User { text: "hi".into() },
+            ChatTurn::user("hi"),
             ChatTurn::Assistant { text: "".into(), tool_calls: vec![call("c1", "{\"path\": \"a.ts\"}")], reasoning: None },
             ChatTurn::Tool { call_id: "c1".into(), name: "read_file".into(), text: "contents".into() },
         ]

@@ -108,7 +108,7 @@ mod tests {
 
     #[test]
     fn a_boundary_is_where_every_call_of_the_last_reply_has_its_result() {
-        let user = ChatTurn::User { text: "hi".into() };
+        let user = ChatTurn::user("hi");
         assert!(at_step_boundary(&[]));
         assert!(at_step_boundary(std::slice::from_ref(&user)));
         assert!(!at_step_boundary(&[user.clone(), calls(&["a", "b"])]));

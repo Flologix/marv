@@ -322,12 +322,17 @@ impl SessionStore {
         Ok(())
     }
 
-    /// Deletes a saved session and its saved pages (#63: a swap folder never outlives its session).
+    /// Deletes a saved session, its saved pages (#63: a swap folder never outlives its session) and its images (#175).
     pub async fn remove(&self, root: &Path, id: &str) -> std::io::Result<()> {
         let file = self.file(root, id);
         let swap = marv_tools::swap::swap_dir(&file);
         if std::fs::symlink_metadata(&swap).is_ok_and(|m| m.is_dir()) {
             tokio::fs::remove_dir_all(&swap).await?;
+        }
+        // #175: and its images.
+        let images = crate::images::images_dir(&file);
+        if std::fs::symlink_metadata(&images).is_ok_and(|m| m.is_dir()) {
+            tokio::fs::remove_dir_all(&images).await?;
         }
         match tokio::fs::remove_file(&file).await {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
@@ -345,8 +350,13 @@ impl SessionStore {
     /// A session file of this project: `None` when missing, damaged, an old format, or another project's.
     async fn read(file: &Path, root: &Path) -> Option<SavedSession> {
         let text = tokio::fs::read_to_string(file).await.ok()?;
-        let session: SavedSession = serde_json::from_str(&text).ok()?;
-        (session.version == VERSION && Path::new(&session.root) == root).then_some(session)
+        let mut session: SavedSession = serde_json::from_str(&text).ok()?;
+        if session.version != VERSION || Path::new(&session.root) != root {
+            return None;
+        }
+        // #175: the attached images' bytes, from their own files (the JSON names them by hash).
+        crate::images::load(&crate::images::images_dir(file), &mut session.conversation);
+        Some(session)
     }
 
     /// This project's sessions, newest first (a tie in the same millisecond: the one started later first, #42).

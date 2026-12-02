@@ -68,7 +68,7 @@ impl Provider for Routed {
     fn stream(&self, history: &[ChatTurn], options: StreamOptions) -> EventStream {
         let first = history
             .iter()
-            .find_map(|t| if let ChatTurn::User { text } = t { Some(text.clone()) } else { None })
+            .find_map(|t| if let ChatTurn::User { text, .. } = t { Some(text.clone()) } else { None })
             .unwrap_or_default();
         let (_, script) = self.0.iter().find(|(key, _)| first.contains(key.as_str())).expect("a script for this prompt");
         script.stream(history, options)
@@ -179,7 +179,7 @@ async fn collect(mut turn: Turn) -> Vec<SessionEvent> {
 
 fn last_user_text(history: &[ChatTurn]) -> String {
     match history.last() {
-        Some(ChatTurn::User { text }) => text.clone(),
+        Some(ChatTurn::User { text, .. }) => text.clone(),
         other => panic!("not a user message: {other:?}"),
     }
 }

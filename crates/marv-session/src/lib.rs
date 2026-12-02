@@ -30,6 +30,7 @@ pub mod frontmatter;
 pub mod git;
 pub mod herdr_door;
 pub mod hooks;
+pub mod images;
 pub mod instructions;
 pub mod local_model;
 pub mod mcp_install;

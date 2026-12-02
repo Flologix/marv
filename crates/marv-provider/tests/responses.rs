@@ -38,7 +38,7 @@ fn options(base_url: &str, credentials: Arc<dyn Credentials>) -> ResponsesOption
 }
 
 fn hi() -> Vec<ChatTurn> {
-    vec![ChatTurn::User { text: "hi".into() }]
+    vec![ChatTurn::user("hi")]
 }
 
 fn reply(text: &str) -> Reply {
@@ -198,5 +198,20 @@ async fn the_plans_limit_is_not_retried() {
     assert!(
         matches!(events.last(), Some(ProviderEvent::Error(m)) if m.starts_with("TestAI: the usage limit for Marv on your ChatGPT plan is reached")),
         "{events:?}"
+    );
+}
+
+/// #175: an image goes first in the user message, as an `input_image` part with a data URL, then the `input_text`.
+#[tokio::test]
+async fn an_attached_image_is_an_input_image_part() {
+    let server = FakeServer::start(|_| reply("A cat.")).await;
+    let provider = ResponsesProvider::new(options(&format!("{}/v1", server.url()), Arc::new(ApiKey("sk-test".into()))));
+    let _: Vec<ProviderEvent> = provider.stream(&[support::with_image("what's this?")], StreamOptions::default()).collect().await;
+    assert_eq!(
+        server.last().json()["input"],
+        json!([{"type": "message", "role": "user", "content": [
+            {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="},
+            {"type": "input_text", "text": "what's this?"}
+        ]}])
     );
 }

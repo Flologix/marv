@@ -178,10 +178,8 @@ mod plan_limit {
             auth_file: None,
             endpoint: None,
         };
-        let events: Vec<_> = create_provider(&config, None, None)
-            .stream(&[ChatTurn::User { text: "hi".into() }], StreamOptions::default())
-            .collect()
-            .await;
+        let events: Vec<_> =
+            create_provider(&config, None, None).stream(&[ChatTurn::user("hi")], StreamOptions::default()).collect().await;
         assert_eq!(count.load(Ordering::SeqCst), 1, "never retried");
         assert!(!events.iter().any(|e| matches!(e, ProviderEvent::Retry { .. })));
         let Some(ProviderEvent::Error(message)) = events.last() else { panic!("{events:?}") };

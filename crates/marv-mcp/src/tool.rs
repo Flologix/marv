@@ -134,7 +134,8 @@ pub fn mcp_tool_name(server: &str, tool: &str) -> String {
     format!("{}_{hash}", &name[..name.len().min(MAX_NAME - 9)])
 }
 
-/// The model reads text: images and other binary blocks are named, not sent. Capped at [`MAX_OUTPUT`].
+/// The model reads text: images and other binary blocks are named, not sent (#175: only the person attaches images; a
+/// tool's could carry instructions or be someone else's). Capped at [`MAX_OUTPUT`].
 pub fn format_mcp_result(result: &McpCallResult) -> String {
     cut_mcp_output(&mcp_result_text(result))
 }
@@ -149,7 +150,7 @@ pub fn mcp_result_text(result: &McpCallResult) -> String {
             "image" | "audio" => {
                 let kb = (block.data.as_ref().map_or(0, String::len) as f64 * 3.0 / 4.0 / 1024.0).round();
                 format!(
-                    "[{} ({}), {kb} KB, not shown: Marv passes text only]",
+                    "[{} ({}), {kb} KB, not shown: Marv never passes on a tool's images]",
                     block.kind,
                     block.mime_type.as_deref().unwrap_or("unknown type")
                 )
@@ -427,7 +428,7 @@ mod tests {
         };
         assert_eq!(
             format_mcp_result(&r),
-            "hi\n[image (image/png), 3 KB, not shown: Marv passes text only]\n[link: file:///a (a)]\n[weird content, not shown]"
+            "hi\n[image (image/png), 3 KB, not shown: Marv never passes on a tool's images]\n[link: file:///a (a)]\n[weird content, not shown]"
         );
         let big = McpCallResult {
             content: vec![ContentBlock { kind: "text".into(), text: Some("y".repeat(40_000)), ..Default::default() }],

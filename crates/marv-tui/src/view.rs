@@ -598,6 +598,8 @@ pub enum CompactOutcome {
 /// events arrive wrapped in [`UiEvent::Subagent`]. The rest are answers to [`SessionPort`] calls.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiEvent {
+    /// #175: an image read for the prompt ([`SessionPort::attach_image`]): it becomes a chip there.
+    ImageAttached(marv_core::ImagePart),
     // --- a turn (Marv SessionEvent / LoopEvent) ---
     /// Always first.
     TurnStart {
@@ -822,6 +824,15 @@ impl RadioState {
     }
 }
 
+/// #175: where an image for the prompt comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageSource {
+    /// ctrl+v: the system clipboard (a terminal's own paste is text only).
+    Clipboard,
+    /// A path the person pasted, dragged in or gave to `/image` (relative to the project).
+    Path(String),
+}
+
 // ---------------------------------------------------------------------------------------------
 // Requests: UI → engine
 // ---------------------------------------------------------------------------------------------
@@ -845,6 +856,20 @@ pub trait SessionPort: Send + Sync {
     /// Starts a turn with the user's message. A message while busy is the engine's to refuse
     /// (it answers with a system [`UiEvent::Message`]); the UI also doesn't send one.
     fn send(&self, text: String);
+
+    /// #175: [`send`](Self::send) with the images on the prompt's chips. An engine that takes no images says so
+    /// rather than dropping them.
+    fn send_images(&self, text: String, images: Vec<marv_core::ImagePart>) {
+        if images.is_empty() {
+            self.send(text);
+        }
+    }
+
+    /// #175: read an image for the prompt (ctrl+v: the clipboard's; a pasted or dragged-in path; `/image <path>`).
+    /// [`UiEvent::ImageAttached`] brings it back, or a system message says why not.
+    fn attach_image(&self, source: ImageSource) {
+        let _ = source;
+    }
 
     /// Alt+Enter while a turn runs ("send now"): `text` goes to the running turn at its next step boundary (after the
     /// current reply and tool calls, before the next request), as the person's message. [`UiEvent::SentNow`] says

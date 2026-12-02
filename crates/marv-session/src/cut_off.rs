@@ -187,7 +187,7 @@ mod tests {
 
     fn history() -> Vec<ChatTurn> {
         vec![
-            ChatTurn::User { text: "go".into() },
+            ChatTurn::user("go"),
             ChatTurn::Assistant {
                 text: String::new(),
                 tool_calls: vec![call("c1", "read_file"), call("c2", "mesh_send")],
@@ -239,10 +239,8 @@ mod tests {
     #[test]
     fn an_agent_call_whose_subagent_waits_may_have_run_in_part() {
         let calls = vec![call("a1", "agent"), call("a2", "agent")];
-        let h = vec![
-            ChatTurn::User { text: "go".into() },
-            ChatTurn::Assistant { text: String::new(), tool_calls: calls.clone(), reasoning: None },
-        ];
+        let h =
+            vec![ChatTurn::user("go"), ChatTurn::Assistant { text: String::new(), tool_calls: calls.clone(), reasoning: None }];
         let mut open = OpenTurn::default();
         open.ask(&request("write_file", Some("implementer · Task 1")));
         let waiting = open.waiting(&h);
@@ -257,10 +255,8 @@ mod tests {
     #[test]
     fn two_waiting_calls_of_one_tool_may_each_have_run() {
         let calls = vec![call("w1", "write_file"), call("w2", "write_file"), call("r1", "read_file")];
-        let h = vec![
-            ChatTurn::User { text: "go".into() },
-            ChatTurn::Assistant { text: String::new(), tool_calls: calls.clone(), reasoning: None },
-        ];
+        let h =
+            vec![ChatTurn::user("go"), ChatTurn::Assistant { text: String::new(), tool_calls: calls.clone(), reasoning: None }];
         let mut open = OpenTurn::default();
         open.ask(&request("write_file", None));
         let waiting = open.waiting(&h);

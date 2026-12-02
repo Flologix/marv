@@ -439,7 +439,7 @@ async fn drive(
         runner.nested = Some(Arc::new(crate::instructions::NestedInstructions::new(host.nested_trust.clone())));
     }
     let runner = Arc::new(runner);
-    let history: History = Arc::new(Mutex::new(vec![ChatTurn::User { text: input.prompt.clone() }]));
+    let history: History = Arc::new(Mutex::new(vec![ChatTurn::user(input.prompt.clone())]));
     let mut options =
         AgentOptions::new(host.provider_for(agent_type.model.as_deref()), history, system, specs, runner, ctx.cancel.clone());
     options.max_steps = SUBAGENT_MAX_STEPS;
@@ -833,7 +833,7 @@ mod run_tests {
             run(agent_call(serde_json::json!({"description": "find callers", "prompt": "Find callers of foo"}), "a1"), &ctx)
                 .await;
 
-        assert_eq!(provider.requests()[0].0, vec![ChatTurn::User { text: "Find callers of foo".into() }]);
+        assert_eq!(provider.requests()[0].0, vec![ChatTurn::user("Find callers of foo")]);
         assert_eq!(out.result.output, "Found 3 callers.");
         assert_eq!(out.result.summary, "done · 0 tools · 1.2k tokens · \"Found 3 callers.\"");
         assert_eq!(out.label, "general-purpose · find callers");
@@ -985,7 +985,7 @@ mod run_tests {
         assert_eq!(requests.len(), last + 1);
         assert_eq!(requests[last].1.tool_choice, marv_core::ToolChoice::None);
         assert_eq!(provider.tool_names(last), provider.tool_names(last - 1));
-        assert_eq!(requests[last].0.last(), Some(&ChatTurn::User { text: marv_agent::agent::STEP_LIMIT_NOTE.into() }));
+        assert_eq!(requests[last].0.last(), Some(&ChatTurn::user(marv_agent::agent::STEP_LIMIT_NOTE)));
         assert!(
             out.result.output.starts_with("Checked 50 files. Left: the tests. Next step: run them.\n\n[Marv: It hit its"),
             "{}",
@@ -1625,7 +1625,7 @@ mod run_tests {
         }
         fn stream(&self, history: &[ChatTurn], options: StreamOptions) -> EventStream {
             let first = history.iter().find_map(|t| match t {
-                ChatTurn::User { text } => Some(text.clone()),
+                ChatTurn::User { text, .. } => Some(text.clone()),
                 _ => None,
             });
             self.0[&first.unwrap_or_default()].stream(history, options)
@@ -1685,7 +1685,7 @@ mod run_tests {
         let mut ctx = ToolContext::new(&f.root.0);
         ctx.agent_host = Some(host);
         let runner = Arc::new(SessionToolRunner::new(ctx, Arc::new(marv_tools::builtin_tools().to_vec())));
-        let history: History = Arc::new(Mutex::new(vec![ChatTurn::User { text: "start two".into() }]));
+        let history: History = Arc::new(Mutex::new(vec![ChatTurn::user("start two")]));
         let options = AgentOptions::new(provider, history.clone(), "S".into(), vec![], runner, CancellationToken::new());
         run_agent(options).collect::<Vec<_>>().await;
         assert_eq!(max.load(std::sync::atomic::Ordering::SeqCst), 2);

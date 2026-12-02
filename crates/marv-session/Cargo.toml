@@ -39,6 +39,10 @@ dirs = "6.0"
 # Background processes (#51): signals to their sandboxes, and the uid for their socket folder. `fs`: opening a
 # project file without blocking (#108).
 nix = { version = "0.31.3", features = ["signal", "user", "fs"] }
+# Images the person attaches (#175): pure-Rust decoders for PNG, JPEG, WebP and GIF only (no codec in C), with size
+# limits; every image is decoded and re-encoded, which drops its metadata. base64: what the requests carry.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+base64 = "0.22.1"
 
 [lints]
 workspace = true
