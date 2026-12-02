@@ -37,7 +37,8 @@
 //!   with a plain message.
 //! - The key goes in `x-api-key`, to [`API_BASE_URL`] only for the built-in provider (`crate::anthropic_options`
 //!   ignores a config's `baseUrl`); a custom endpoint's key goes to its own `baseUrl`.
-//! - TODO(#175): images. Marv's turns carry text only; once `ChatTurn` has image parts they become `image` blocks.
+//! - **#175 images**: a user turn's images become `image` blocks (`source: {type: "base64", media_type, data}`) ahead
+//!   of its text block, as Anthropic advises. The tail breakpoints still go on each user message's last block.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -148,6 +149,8 @@ pub fn model_info(id: &str) -> Option<ModelInfo> {
         reasoning: Some(if always_thinks(id) { ReasoningSupport::Mandatory } else { ReasoningSupport::Optional }),
         efforts: Some(efforts_of(id)),
         max_output: Some(max_output),
+        // #175: every Claude model in the table takes images.
+        vision: Some(true),
         ..Default::default()
     })
 }
@@ -255,6 +258,12 @@ pub enum Block {
         #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
     },
+    /// #175: an image the person attached.
+    Image {
+        source: ImageSource,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
     ToolResult {
         tool_use_id: String,
         #[serde(skip_serializing_if = "String::is_empty")]
@@ -262,6 +271,15 @@ pub enum Block {
         #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
     },
+}
+
+/// An `image` block's `source`: always base64 (Marv never hands the API a URL to fetch).
+#[derive(Debug, Clone, Serialize)]
+pub struct ImageSource {
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub media_type: String,
+    pub data: String,
 }
 
 /// One entry of a message's `content`: a block Marv builds, or a thinking block from an earlier reply, as it came.
@@ -275,7 +293,10 @@ pub enum Content {
 impl Content {
     fn mark(&mut self) {
         if let Content::Block(
-            Block::Text { cache_control, .. } | Block::ToolUse { cache_control, .. } | Block::ToolResult { cache_control, .. },
+            Block::Text { cache_control, .. }
+            | Block::ToolUse { cache_control, .. }
+            | Block::Image { cache_control, .. }
+            | Block::ToolResult { cache_control, .. },
         ) = self
         {
             *cache_control = Some(EPHEMERAL);
@@ -344,6 +365,15 @@ pub struct MessagesRequest<'a> {
 
 fn text_block(text: &str) -> Content {
     Content::Block(Block::Text { text: text.to_string(), cache_control: None })
+}
+
+/// An attached image (#175), or the note that it can't be read any more.
+fn image_block(image: &marv_core::ImagePart) -> Content {
+    if !image.present() {
+        return text_block(&image.missing_note());
+    }
+    let source = ImageSource { kind: "base64", media_type: image.media_type.clone(), data: image.data.to_string() };
+    Content::Block(Block::Image { source, cache_control: None })
 }
 
 /// The `input` of a call: the model's text when it is a JSON object (always, for a call Anthropic streamed), else
@@ -417,9 +447,17 @@ pub fn to_messages(history: &[ChatTurn]) -> Vec<Message> {
     };
     for turn in history {
         match turn {
-            // The API refuses an empty text block.
-            ChatTurn::User { text } if text.trim().is_empty() => user(&mut messages, text_block("(empty message)")),
-            ChatTurn::User { text } => user(&mut messages, text_block(text)),
+            ChatTurn::User { text, images } => {
+                for image in images {
+                    user(&mut messages, image_block(image));
+                }
+                // The API refuses an empty text block; a message of images alone needs none.
+                if !text.trim().is_empty() {
+                    user(&mut messages, text_block(text));
+                } else if images.is_empty() {
+                    user(&mut messages, text_block("(empty message)"));
+                }
+            }
             ChatTurn::Tool { call_id, text, .. } => user(
                 &mut messages,
                 Content::Block(Block::ToolResult { tool_use_id: call_id.clone(), content: text.clone(), cache_control: None }),
@@ -1133,6 +1171,7 @@ pub async fn list_models(
                 id: m.id.clone(),
                 tools: Some(true),
                 reasoning: Some(ReasoningSupport::Optional),
+                vision: Some(true),
                 ..Default::default()
             });
             info.context = m.max_input_tokens.or(info.context);
@@ -1194,7 +1233,7 @@ mod tests {
     fn the_body_has_system_blocks_tools_and_no_unset_fields() {
         let o = options();
         let tools = tools();
-        let history = vec![ChatTurn::User { text: "hi".into() }];
+        let history = vec![ChatTurn::user("hi")];
         let body = serde_json::to_string(&request_body(&o, &history, Some("SYS"), &tools, ToolChoice::Auto)).unwrap();
         assert_eq!(
             body,
@@ -1218,7 +1257,7 @@ mod tests {
     fn cache_breakpoints_go_on_tools_system_and_the_last_two_user_tails() {
         let o = options();
         let history = vec![
-            ChatTurn::User { text: "first".into() },
+            ChatTurn::user("first"),
             ChatTurn::Assistant { text: "".into(), tool_calls: vec![call("t1", r#"{"path":"a"}"#)], reasoning: None },
             ChatTurn::Tool { call_id: "t1".into(), name: "read_file".into(), text: "A".into() },
             ChatTurn::Assistant { text: "".into(), tool_calls: vec![call("t2", r#"{"path":"b"}"#)], reasoning: None },
@@ -1236,7 +1275,7 @@ mod tests {
         // The next request: the messages so far keep their content; only the markers move (they aren't cached bytes).
         let mut longer = history.clone();
         longer.push(ChatTurn::Assistant { text: "done".into(), tool_calls: vec![], reasoning: None });
-        longer.push(ChatTurn::User { text: "next".into() });
+        longer.push(ChatTurn::user("next"));
         let next = body(&longer, Some("SYS"), &o);
         let unmarked = |v: &Value| v.to_string().replace(r#""cache_control":{"type":"ephemeral"},"#, "");
         let first_five = |v: &Value| v["messages"].as_array().unwrap()[..5].iter().map(unmarked).collect::<Vec<_>>();
@@ -1247,7 +1286,7 @@ mod tests {
     #[test]
     fn tool_results_merge_into_one_user_message_with_the_text_after_them() {
         let history = vec![
-            ChatTurn::User { text: "go".into() },
+            ChatTurn::user("go"),
             ChatTurn::Assistant {
                 text: "Reading both.".into(),
                 tool_calls: vec![call("t1", r#"{"path": "a"}"#), call("t2", "{}")],
@@ -1255,7 +1294,7 @@ mod tests {
             },
             ChatTurn::Tool { call_id: "t1".into(), name: "read_file".into(), text: "A".into() },
             ChatTurn::Tool { call_id: "t2".into(), name: "read_file".into(), text: "".into() },
-            ChatTurn::User { text: "note".into() },
+            ChatTurn::user("note"),
         ];
         let messages = serde_json::to_value(to_messages(&history)).unwrap();
         assert_eq!(messages.as_array().unwrap().len(), 3);
@@ -1408,7 +1447,7 @@ mod tests {
         let calls: Vec<ToolCall> =
             events.iter().filter_map(|e| if let ProviderEvent::ToolCall(c) = e { Some(c.clone()) } else { None }).collect();
         let history = vec![
-            ChatTurn::User { text: "go".into() },
+            ChatTurn::user("go"),
             ChatTurn::Assistant { text: String::new(), tool_calls: calls.clone(), reasoning: reasoning.clone() },
             ChatTurn::Tool { call_id: "toolu_1".into(), name: "read_file".into(), text: "x".into() },
             ChatTurn::Tool { call_id: "toolu_2".into(), name: "read_file".into(), text: "y".into() },
@@ -1424,10 +1463,8 @@ mod tests {
             ])
         );
         // A turn that no longer matches the order (another call): thinking first, then the calls.
-        let changed = vec![
-            ChatTurn::User { text: "go".into() },
-            ChatTurn::Assistant { text: "x".into(), tool_calls: vec![calls[0].clone()], reasoning },
-        ];
+        let changed =
+            vec![ChatTurn::user("go"), ChatTurn::Assistant { text: "x".into(), tool_calls: vec![calls[0].clone()], reasoning }];
         let kinds: Vec<String> = serde_json::to_value(to_messages(&changed)).unwrap()[1]["content"]
             .as_array()
             .unwrap()

@@ -189,6 +189,85 @@ fn message(role: Role, text: impl Into<String>) -> view::Message {
     view::Message { id: 0, role, text: text.into(), is_error: false, markdown: false, notice: None, tool: None }
 }
 
+/// #175: a path the person typed or pasted, as a file: `~/` expanded, a `file://` address or quotes taken off, `\ `
+/// unescaped (what a terminal types for a dragged-in file), relative to the project.
+fn resolve_typed_path(text: &str, root: &Path) -> PathBuf {
+    let mut path = text.trim().to_string();
+    for quote in ['\'', '"'] {
+        if path.len() >= 2 && path.starts_with(quote) && path.ends_with(quote) {
+            path = path[1..path.len() - 1].to_string();
+        }
+    }
+    if let Some(rest) = path.strip_prefix("file://") {
+        path = percent_decode(rest);
+    }
+    let path = path.replace("\\ ", " ");
+    match path.strip_prefix("~/") {
+        Some(rest) => marv_session::paths::home_dir().join(rest),
+        None => root.join(path),
+    }
+}
+
+/// `%20` and the like in a `file://` address.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = (bytes[i] == b'%').then(|| text.get(i + 1..i + 3)).flatten().and_then(|h| u8::from_str_radix(h, 16).ok());
+        match hex {
+            Some(b) => {
+                out.push(b);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// #175: the image files a message names by path (a word ending in `.png`, `.jpg`, `.jpeg`, `.webp` or `.gif` that is
+/// a file), each once. A path with spaces counts when quoted or `\ `-escaped. Only a path written as one (absolute,
+/// `~/`, `./` or `../`): "optimize assets/logo.png" is about the file, and attaching it would taint a coding session.
+fn typed_image_paths(text: &str, root: &Path) -> Vec<PathBuf> {
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, quote) {
+            ('\\', None) if chars.peek() == Some(&' ') => {
+                word.push(' ');
+                chars.next();
+            }
+            ('\'' | '"' | '`', None) if word.is_empty() => quote = Some(c),
+            (c, Some(q)) if c == q => {
+                quote = None;
+                words.push(std::mem::take(&mut word));
+            }
+            (c, None) if c.is_whitespace() => words.push(std::mem::take(&mut word)),
+            (c, _) => word.push(c),
+        }
+    }
+    words.push(word);
+    let mut found: Vec<PathBuf> = Vec::new();
+    for word in words {
+        let word = word.trim_end_matches([',', '.', ';', ':', ')', '?', '!']);
+        let written_as_path = ["/", "~/", "./", "../"].iter().any(|p| word.starts_with(p));
+        if !written_as_path || !marv_session::images::has_image_extension(word) {
+            continue;
+        }
+        let path = resolve_typed_path(word, root);
+        if path.is_file() && !found.contains(&path) {
+            found.push(path);
+        }
+    }
+    found
+}
+
 fn system(text: impl Into<String>, is_error: bool) -> UiEvent {
     UiEvent::Message(view::Message { is_error, ..message(Role::System, text) })
 }
@@ -423,6 +502,10 @@ pub fn map_event(
         // #124: Marv's line about a radio report it sent (checked names and fixed words; printable anyway).
         SessionEvent::RadioNote { text } => vec![system(printable(&format!("✻ {text}")), false)],
         SessionEvent::Notice { text } => vec![system(printable(&format!("✻ {text}")), false)],
+        // #175: what the quarantined reader saw in the image (printable already; again here, as for any model text).
+        SessionEvent::ImageDescribed { text } => {
+            vec![system(printable(&format!("✻ Image description (quoted to the model as data):\n{text}")), false)]
+        }
         // #306: dim, under the person's message; paths they typed or the project names (printable).
         SessionEvent::Attached { items } => {
             let line = marv_session::mentions::Attachments { items, ..Default::default() }.line();
@@ -1205,6 +1288,8 @@ struct Gate {
 struct Queued {
     text: String,
     for_model: Option<String>,
+    /// #175: the images attached to it (only a message the person sent while idle; a queued line has none).
+    images: Vec<marv_core::ImagePart>,
     /// Already in the App's transcript (it sent it as if idle): starts whatever happens, never listed nor edited.
     /// Otherwise the person queued it: listed above the prompt ([`UiEvent::Queued`]), and its line is shown when it
     /// starts.
@@ -1250,6 +1335,24 @@ fn factory(config: &Config, make: &MakeProvider, load: &LoadModels) -> ProviderC
 }
 
 impl Bridge {
+    /// #175: reads an image for the prompt (the clipboard's, or a file's) and hands it to the App as a chip.
+    fn attach_image(self: &Arc<Self>, source: view::ImageSource) {
+        let bridge = self.clone();
+        // Reading the clipboard runs a program and decoding takes a moment: off the UI thread.
+        tokio::task::spawn_blocking(move || {
+            let read = match source {
+                view::ImageSource::Clipboard => {
+                    marv_tui::clipboard::read_image().and_then(|bytes| marv_session::images::prepare(&bytes, "clipboard"))
+                }
+                view::ImageSource::Path(path) => marv_session::images::read_file(&resolve_typed_path(&path, &bridge.root)),
+            };
+            match read {
+                Ok(image) => bridge.emit(UiEvent::ImageAttached(image)),
+                Err(e) => bridge.emit(system(e, true)),
+            }
+        });
+    }
+
     /// Makes the session from what startup found; events go to `tx`.
     pub fn start(s: Startup, tx: UnboundedSender<UiEvent>) -> anyhow::Result<Arc<Self>> {
         let activity = Activity::new(tx.clone(), s.herdr);
@@ -1264,6 +1367,8 @@ impl Bridge {
         init.agents = s.agents.clone();
         init.styles = s.styles.clone();
         init.style = config.style.clone();
+        init.image_model = config.image_model.clone();
+        init.images = config.images;
         init.memory = s.memory.clone();
         init.mcp = s.mcp.clone();
         // Marv's own keys, redacted from every tool result (docs/SECURITY.md; the MCP servers' tokens are added per turn).
@@ -1757,7 +1862,7 @@ impl Bridge {
     }
 
     /// Runs one turn's events through the mapping, on its own task.
-    fn run_turn(self: &Arc<Self>, text: String, for_model: Option<String>) {
+    fn run_turn(self: &Arc<Self>, text: String, for_model: Option<String>, images: Vec<marv_core::ImagePart>) {
         // The person typed: radio wakes paused by the overall limit may wake again (#124).
         self.radio_wake_limit.lock().unwrap_or_else(|e| e.into_inner()).person_typed();
         {
@@ -1771,7 +1876,7 @@ impl Bridge {
                 // Already in the App's transcript: ahead of the person's queued messages (behind other shown input),
                 // so it runs next, in the order the transcript shows. The person sent something: no hold.
                 let at = gate.queued.iter().position(|q| !q.shown).unwrap_or(gate.queued.len());
-                gate.queued.insert(at, Queued { text, for_model, shown: true });
+                gate.queued.insert(at, Queued { text, for_model, images, shown: true });
                 gate.held = false;
                 if gate.woken {
                     self.emit(system("A mesh message woke Marv just now: yours goes next, when that turn ends.", false));
@@ -1784,7 +1889,7 @@ impl Bridge {
             // Working from before the turn's task starts, so Herdr hears it before anything the turn asks.
             self.activity.set_busy(true);
         }
-        self.start_claimed(text, for_model, false);
+        self.start_claimed(text, for_model, images, false);
     }
 
     /// Enter while a turn runs (#184): the message waits for the turn, listed above the prompt. The person sent another
@@ -1798,7 +1903,7 @@ impl Bridge {
                 return;
             }
             gate.held = false;
-            gate.queued.push_back(Queued { text, for_model: None, shown: false });
+            gate.queued.push_back(Queued { text, for_model: None, images: Vec::new(), shown: false });
             let next = if gate.turn {
                 None
             } else {
@@ -1810,11 +1915,11 @@ impl Bridge {
         };
         // Always the list after the change: the App listed it already (it thought a turn ran).
         self.emit(UiEvent::Queued(listed));
-        if let Some(Queued { text, for_model, shown }) = next {
+        if let Some(Queued { text, for_model, images, shown }) = next {
             if !shown {
                 self.emit(UiEvent::Message(message(Role::User, text.clone())));
             }
-            self.start_claimed(text, for_model, !shown);
+            self.start_claimed(text, for_model, images, !shown);
         }
     }
 
@@ -1831,7 +1936,7 @@ impl Bridge {
             }
             let at = gate.queued.iter().position(|q| !q.shown).unwrap_or(gate.queued.len());
             for (i, text) in texts.into_iter().enumerate() {
-                gate.queued.insert(at + i, Queued { text, for_model: None, shown: false });
+                gate.queued.insert(at + i, Queued { text, for_model: None, images: Vec::new(), shown: false });
             }
             gate.listed()
         };
@@ -1857,9 +1962,10 @@ impl Bridge {
     /// Sends a message on a gate already taken for it.
     /// `queued`: the person's queued message (#184): refused, it goes back to the front of the queue (held, as any
     /// failure holds it), never lost.
-    fn start_claimed(self: &Arc<Self>, text: String, for_model: Option<String>, queued: bool) {
+    fn start_claimed(self: &Arc<Self>, text: String, for_model: Option<String>, images: Vec<marv_core::ImagePart>, queued: bool) {
         self.stop_suggesting();
-        let turn = match self.session.send(&text, SendOptions { for_model: for_model.clone(), cancel: None }) {
+        let options = SendOptions { for_model: for_model.clone(), cancel: None, images: images.clone() };
+        let turn = match self.session.send(&text, options) {
             Ok(turn) => {
                 self.radio_title();
                 turn
@@ -1871,7 +1977,7 @@ impl Bridge {
                 if queued {
                     let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
                     let at = gate.queued.iter().position(|q| !q.shown).unwrap_or(gate.queued.len());
-                    gate.queued.insert(at, Queued { text, for_model, shown: false });
+                    gate.queued.insert(at, Queued { text, for_model, images, shown: false });
                     let listed = gate.listed();
                     drop(gate);
                     self.emit(UiEvent::Queued(listed));
@@ -1922,12 +2028,12 @@ impl Bridge {
             self.emit(UiEvent::Queued(listed));
         }
         match next {
-            Some(Queued { text, for_model, shown }) => {
+            Some(Queued { text, for_model, images, shown }) => {
                 if !shown {
                     // As if typed now: the person's line, then the turn (the App starts it on its first event).
                     self.emit(UiEvent::Message(message(Role::User, text.clone())));
                 }
-                self.start_claimed(text, for_model, !shown)
+                self.start_claimed(text, for_model, images, !shown)
             }
             // Idle again: a message that rang the mail bell while busy, after the turn's last inbox read (its final
             // reply runs no `after_step`), would otherwise wait for some later message. `wake` checks everything
@@ -2494,11 +2600,12 @@ impl Bridge {
                 let for_model = marv_session::skills::skill_message(&skill.skill, &args);
                 // As typed: the user's line, then the turn (the App starts it on its first event).
                 self.emit(UiEvent::Message(message(Role::User, line)));
-                self.run_turn(line.to_string(), Some(for_model));
+                self.run_turn(line.to_string(), Some(for_model), Vec::new());
             }
             CommandAction::Plan { manage } => self.show_plan(manage).await,
             CommandAction::McpTrust => self.trust_mcp().await,
             CommandAction::TrustProject => self.trust_project().await,
+            CommandAction::AttachImage { path } => self.attach_image(view::ImageSource::Path(path)),
             CommandAction::AddDir { path: None } => {
                 self.emit(system(commands::added_dirs_text(&self.session.added_dirs(), &self.home), false))
             }
@@ -3294,7 +3401,24 @@ impl SessionPort for Port {
     }
 
     fn send(&self, text: String) {
-        self.0.run_turn(text, None);
+        self.send_images(text, Vec::new());
+    }
+
+    /// #175: the images on the prompt's chips, plus any image file the person typed the path of (a typed path is
+    /// theirs, like a pasted one), read here.
+    fn send_images(&self, text: String, mut images: Vec<marv_core::ImagePart>) {
+        for path in typed_image_paths(&text, &self.0.root) {
+            match marv_session::images::read_file(&path) {
+                Ok(image) if !images.iter().any(|i| i.sha256 == image.sha256) => images.push(image),
+                Ok(_) => {}
+                Err(e) => self.0.emit(system(e, true)),
+            }
+        }
+        self.0.run_turn(text, None, images);
+    }
+
+    fn attach_image(&self, source: view::ImageSource) {
+        self.0.attach_image(source);
     }
 
     /// "Send now" (Alt+Enter): into the running turn, at its next step. No turn to take it (it just ended): queued,
@@ -3894,6 +4018,25 @@ mod tests {
         let (scopes, problems) = merge_pre_approved(vec!["web".into(), "netwrk".into()], &[]);
         assert_eq!(scopes, ["web"]);
         assert!(problems[0].starts_with("\"approve\" in your config: Unknown --approve scope \"netwrk\""), "{problems:?}");
+    }
+
+    /// #175: image files a typed message names as paths (`./` relative to the project, quoted or `\ `-escaped, a
+    /// trailing comma off) are attached once; a bare name, a name that isn't a file, or isn't an image, isn't.
+    #[test]
+    fn typed_image_paths_are_found_in_the_message() {
+        let root = std::env::temp_dir().join(format!("marv-typed-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("shots")).unwrap();
+        for name in ["shots/a.png", "my shot.JPG", "notes.txt"] {
+            std::fs::write(root.join(name), b"x").unwrap();
+        }
+        let found = typed_image_paths(
+            "compare ./shots/a.png, './my shot.JPG' and ./my\\ shot.JPG with ./gone.png, shots/a.png and ./notes.txt",
+            &root,
+        );
+        assert_eq!(found, [root.join("shots/a.png"), root.join("my shot.JPG")]);
+        assert_eq!(resolve_typed_path("file:///tmp/a%20b.png", &root), PathBuf::from("/tmp/a b.png"));
+        assert_eq!(resolve_typed_path("\"/x/y z.png\"", &root), PathBuf::from("/x/y z.png"));
+        std::fs::remove_dir_all(&root).unwrap();
     }
     use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -4496,8 +4639,10 @@ mod tests {
                 None
             }
             fn stream(&self, history: &[ChatTurn], _options: StreamOptions) -> EventStream {
-                let last =
-                    history.iter().rev().find_map(|t| if let ChatTurn::User { text } = t { Some(text.clone()) } else { None });
+                let last = history
+                    .iter()
+                    .rev()
+                    .find_map(|t| if let ChatTurn::User { text, .. } = t { Some(text.clone()) } else { None });
                 self.seen.lock().unwrap().push(last.unwrap_or_default());
                 let reply = self.replies.lock().unwrap().pop_front().unwrap_or_else(|| say("(script ended)"));
                 let (hold, release) = (!self.held.swap(true, Ordering::SeqCst), self.release.clone());

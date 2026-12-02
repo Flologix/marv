@@ -38,6 +38,8 @@
 //!   `/model` makes a new one), which OpenAI uses to route a session's requests to the same prompt cache. Without it
 //!   cache hits were left to chance (36% of a session's input in one run), and on a plan uncached input runs the
 //!   allowance down faster.
+//! - **#175 images**: a user turn's images go first in its message, as `input_image` parts with a data URL in
+//!   `image_url`, then its `input_text`.
 //! - **Stream errors** come as `{"type":"error","error":{"code","message"}}` (#264: a plan's usage limit is sent this
 //!   way, after the 200); the older top-level `code`/`message` is still read.
 
@@ -123,7 +125,11 @@ pub struct ResponsesOptions {
 pub struct ContentPart {
     #[serde(rename = "type")]
     pub kind: &'static str,
-    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// #175: an `input_image` part's data URL.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_url: Option<String>,
 }
 
 /// One `input` item.
@@ -228,7 +234,26 @@ pub struct ResponsesRequest<'a> {
 }
 
 fn message(role: &'static str, kind: &'static str, text: &str) -> InputItem {
-    InputItem::Message { kind: "message", role, content: vec![ContentPart { kind, text: text.to_string() }] }
+    InputItem::Message {
+        kind: "message",
+        role,
+        content: vec![ContentPart { kind, text: Some(text.to_string()), image_url: None }],
+    }
+}
+
+/// A user message with images (#175): each as an `input_image` part, then the text.
+fn user_message(text: &str, images: &[marv_core::ImagePart]) -> InputItem {
+    let mut content: Vec<ContentPart> = images
+        .iter()
+        .map(|image| match image.present() {
+            true => ContentPart { kind: "input_image", text: None, image_url: Some(image.data_url()) },
+            false => ContentPart { kind: "input_text", text: Some(image.missing_note()), image_url: None },
+        })
+        .collect();
+    if !text.is_empty() || content.is_empty() {
+        content.push(ContentPart { kind: "input_text", text: Some(text.to_string()), image_url: None });
+    }
+    InputItem::Message { kind: "message", role: "user", content }
 }
 
 /// The reasoning items of a turn's reasoning worth sending back: Responses `reasoning` items, without their `id`.
@@ -246,7 +271,8 @@ pub fn to_input(history: &[ChatTurn], namespace: Option<&'static str>) -> Vec<In
     let mut input = Vec::new();
     for turn in history {
         match turn {
-            ChatTurn::User { text } => input.push(message("user", "input_text", text)),
+            ChatTurn::User { text, images } if images.is_empty() => input.push(message("user", "input_text", text)),
+            ChatTurn::User { text, images } => input.push(user_message(text, images)),
             ChatTurn::Assistant { text, tool_calls, reasoning } => {
                 input.extend(reasoning_items(reasoning.as_ref()));
                 // An empty assistant message is noise (a turn of calls only).
@@ -823,7 +849,7 @@ mod tests {
 
     fn history() -> Vec<ChatTurn> {
         vec![
-            ChatTurn::User { text: "hi".into() },
+            ChatTurn::user("hi"),
             ChatTurn::Assistant {
                 text: "".into(),
                 tool_calls: vec![ToolCall {

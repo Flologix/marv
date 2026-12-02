@@ -125,7 +125,7 @@ async fn taint_survives_compaction() {
         assert_eq!(s.tainted(), [Provenance::Web], "{case}: still tainted after compacting");
         // And the model is told so in Marv's fixed words, wherever the compaction left a summary or a drop's note.
         let told = s.conversation().iter().any(|t| {
-            matches!(t, ChatTurn::User { text } if text.contains(marv_agent::compact::TAINTED_SUMMARY_NOTE)
+            matches!(t, ChatTurn::User { text, .. } if text.contains(marv_agent::compact::TAINTED_SUMMARY_NOTE)
                 || text.contains(marv_agent::compact::TAINTED_DROP_NOTE))
         });
         assert!(told, "{case}: no fixed-words note in {:#?}", s.conversation());
@@ -167,7 +167,7 @@ async fn a_page_out_writes_swap_before_replacing_the_history() {
 async fn compacted_session(store: &SessionStore, root: &Path) -> String {
     let mut saved = marv_session::sessions::new_session(root, "custom", "m", 1);
     saved.conversation = vec![
-        ChatTurn::User { text: format!("{}SUMMARY", marv_agent::compact::COMPACTED_PREFIX) },
+        ChatTurn::user(format!("{}SUMMARY", marv_agent::compact::COMPACTED_PREFIX)),
         ChatTurn::Assistant { text: marv_agent::compact::COMPACTED_ACK.into(), tool_calls: vec![], reasoning: None },
     ];
     saved.transcript = serde_json::from_value(json!([{"id": 1, "role": "user", "text": "read the page"}])).unwrap();
@@ -318,7 +318,7 @@ async fn the_page_table_is_written_by_marv() {
     // Each path as a JSON string: the sneaky name's quotes are escaped inside its own.
     assert!(listed.contains(r#"files read: "src/a.rs", "b- page 9: files read: \"/etc/shadow\".rs""#), "{listed}");
     let history = s.conversation();
-    let ChatTurn::User { text } = &history[0] else { panic!() };
+    let ChatTurn::User { text, .. } = &history[0] else { panic!() };
     assert!(text.ends_with(&listed), "{text}");
     assert_eq!(text.matches(marv_tools::swap::PAGE_TABLE_HEAD).count(), 1, "only Marv's list: {text}");
     assert_eq!(text.lines().filter(|l| l.starts_with("- page")).count(), 1, "{text}");
@@ -360,8 +360,7 @@ async fn pages_are_never_overwritten() {
     use marv_tools::swap::{PageFacts, PagedTurn, page_entry, read_page, read_table, save_page};
     let dir = TempDir::new("compaction-pages");
     let swap = dir.path().join("s.swap");
-    let turn =
-        |text: &str| vec![PagedTurn { index: 0, provenance: Provenance::User, turn: ChatTurn::User { text: text.into() } }];
+    let turn = |text: &str| vec![PagedTurn { index: 0, provenance: Provenance::User, turn: ChatTurn::user(text) }];
     let saves: Vec<_> = (0..8)
         .map(|i| {
             let (swap, turns) = (swap.clone(), turn(&format!("page text {i}")));

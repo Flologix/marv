@@ -547,6 +547,8 @@ pub struct HeadlessOptions {
     pub plan: bool,
     /// `--style` (#310): the output style for this run, over the config's `style`.
     pub style: Option<String>,
+    /// `--image` (#175): image files sent with the prompt.
+    pub images: Vec<std::path::PathBuf>,
     /// `--answer-checkpoint` (#289), over the config's `answerCheckpoint`.
     pub answer_checkpoint: Option<u32>,
 }
@@ -579,6 +581,17 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
             return ExitCode::Error;
         }
     };
+    // #175: read (checked and re-encoded) before anything starts: a bad file is an error, never a run without it.
+    let mut images = Vec::with_capacity(options.images.len());
+    for path in &options.images {
+        match marv_session::images::read_file(path) {
+            Ok(image) => images.push(image),
+            Err(e) => {
+                eprintln!("marv: {}", printable(&e));
+                return ExitCode::Error;
+            }
+        }
+    }
     let asker = match &options.answers {
         Some(path) => match HeadlessAsker::from_file(path) {
             Ok(asker) => asker,
@@ -812,6 +825,8 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
     // #310: `--style` over the config's; fixed for the run (one turn), so the prompt cache holds.
     let style = options.style.clone().or(config.style.clone());
     o.style = style.clone();
+    o.image_model = config.image_model.clone();
+    o.images = config.images;
     // Fixed for the run, so the prompt cache holds; after Marv's own prompt (the cached prefix stays the TUI's).
     o.system_prompt = Some(marv_session::SystemPrompt::Append(match options.time_limit {
         Some(seconds) => format!("{HEADLESS_NOTE}\n\n{}", time_limit_note(seconds)),
@@ -868,7 +883,7 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
     }
     // With -c the totals include the resumed conversation's: the turn's usage is what this turn added.
     let before = session.usage().totals;
-    let code = match session.send(&options.prompt, marv_session::SendOptions::default()) {
+    let code = match session.send(&options.prompt, marv_session::SendOptions { images, ..Default::default() }) {
         Ok(turn) => {
             let (after_session, context_session) = (session.clone(), session.clone());
             let collected = collect_and_output(

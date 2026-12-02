@@ -22,6 +22,9 @@
 //!   stands for its text in `pastes`. So ←/→ step over a chip, and Backspace/Delete remove it, as one char. The
 //!   submitted text has every chip replaced by what was pasted ([`PromptInput::text`]); ↑ brings a submission
 //!   back with its chips. A short one-line paste is typed in as before.
+//! - Images (#175) are chips too, `[image: shot.png, 120 KB]` ([`PromptInput::attach_image`], for ctrl+v, a pasted
+//!   path and `/image`): they stand for nothing in the submitted text, and [`PromptInput::images`] lists the ones still
+//!   in the line (Backspace removes one like any chip).
 //! - Editing, as in a text field and readline: ←/→ move the cursor, by words with ctrl or alt (alt+b/alt+f too, what
 //!   a Mac's option+←/→ sends); Home/End and ctrl+a/ctrl+e go to the start and end of the line the cursor is on;
 //!   Backspace/Delete delete around it, a word with ctrl or alt (ctrl+w and alt+d too); ctrl+u deletes to the line's
@@ -80,8 +83,29 @@ fn no_chips(text: &str) -> String {
     text.chars().map(|c| if is_chip(c) { char::REPLACEMENT_CHARACTER } else { c }).collect()
 }
 
-/// What a chip shows: `[Pasted text #1, 4 lines]`, or the length for one long line.
-fn chip_label(number: usize, text: &str) -> String {
+/// What a chip stands for: pasted text, or an attached image (#175).
+#[derive(Debug, Clone, PartialEq)]
+enum Chip {
+    Text(String),
+    Image(marv_core::ImagePart),
+}
+
+impl Chip {
+    /// What it adds to the submitted text: an image adds none (it goes with the message on its own).
+    fn text(&self) -> &str {
+        match self {
+            Chip::Text(text) => text,
+            Chip::Image(_) => "",
+        }
+    }
+}
+
+/// What a chip shows: `[Pasted text #1, 4 lines]`, or the length for one long line; an image's name and size.
+fn chip_label(number: usize, chip: &Chip) -> String {
+    let text = match chip {
+        Chip::Text(text) => text,
+        Chip::Image(image) => return image.label(),
+    };
     match text.lines().count() {
         0 | 1 => format!("[Pasted text #{number}, {} chars]", text.chars().count()),
         lines => format!("[Pasted text #{number}, {lines} lines]"),
@@ -143,7 +167,7 @@ fn kind(c: char) -> u8 {
 struct Recall {
     text: String,
     value: String,
-    pastes: Vec<String>,
+    pastes: Vec<Chip>,
 }
 
 /// Commands matching what's typed so far ("/se" → setup), prefix matches first. Once there's a space
@@ -219,7 +243,7 @@ pub struct PromptInput {
     pub suggestion_closed: bool,
     /// What each chip in `value` stands for: chip `CHIP_BASE + i` is `pastes[i]`, shown as `#i+1`. Emptied with the
     /// line ([`Self::set`]).
-    pastes: Vec<String>,
+    pastes: Vec<Chip>,
     /// The last submission's chips (taken by [`Self::remember`]) and the history entries that had chips.
     submitted: Option<Recall>,
     recalls: Vec<Recall>,
@@ -437,11 +461,11 @@ impl PromptInput {
         self.expand(&self.value, &self.pastes)
     }
 
-    fn expand(&self, value: &str, pastes: &[String]) -> String {
+    fn expand(&self, value: &str, pastes: &[Chip]) -> String {
         let mut out = String::with_capacity(value.len());
         for c in value.chars() {
             match pastes.get((c as u32).wrapping_sub(CHIP_BASE) as usize).filter(|_| is_chip(c)) {
-                Some(text) => out.push_str(text),
+                Some(chip) => out.push_str(chip.text()),
                 None => out.push(c),
             }
         }
@@ -453,8 +477,31 @@ impl PromptInput {
         let Some(chip) = char::from_u32(CHIP_BASE + self.pastes.len() as u32).filter(|&c| is_chip(c)) else {
             return self.type_text(&no_chips(&text));
         };
-        self.pastes.push(text);
+        self.pastes.push(Chip::Text(text));
         self.type_text(&chip.to_string());
+    }
+
+    /// #175: puts a chip for an attached image at the cursor (a space after it, so typing goes on after the chip).
+    pub fn attach_image(&mut self, image: marv_core::ImagePart) {
+        let Some(chip) = char::from_u32(CHIP_BASE + self.pastes.len() as u32).filter(|&c| is_chip(c)) else { return };
+        let before = self.snapshot();
+        self.delete_selection();
+        self.pastes.push(Chip::Image(image));
+        self.type_text(&format!("{chip} "));
+        self.push_undo(before, false);
+        self.close_suggestion();
+    }
+
+    /// #175: the images whose chips are in the line, in order: what goes with the message.
+    pub fn images(&self) -> Vec<marv_core::ImagePart> {
+        self.value
+            .chars()
+            .filter(|&c| is_chip(c))
+            .filter_map(|c| match self.pastes.get((c as u32 - CHIP_BASE) as usize) {
+                Some(Chip::Image(image)) => Some(image.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Offers `text` as the next message, while the line is empty and the user hasn't typed, pasted or pressed Esc
@@ -933,9 +980,9 @@ impl PromptInput {
         let clean: Vec<(Vec<String>, Style)> = chars
             .iter()
             .map(|&c| match self.pastes.get((c as u32).wrapping_sub(CHIP_BASE) as usize).filter(|_| is_chip(c)) {
-                Some(text) => {
+                Some(chip) => {
                     let number = (c as u32 - CHIP_BASE) as usize + 1;
-                    (chip_label(number, text).chars().map(String::from).collect(), chip_style)
+                    (chip_label(number, chip).chars().map(String::from).collect(), chip_style)
                 }
                 None => (vec![printable(&c.to_string())], Style::new()),
             })

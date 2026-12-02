@@ -250,7 +250,7 @@ async fn hook_output_taints_the_session() {
     assert_eq!(asked.len(), 1);
     assert!(asked[0].must_ask, "tainted egress must ask, even in yolo");
     let first = model.requests.lock().unwrap()[0].0[0].clone();
-    let marv_core::ChatTurn::User { text } = first else { panic!("not a user message") };
+    let marv_core::ChatTurn::User { text, .. } = first else { panic!("not a user message") };
     let fence = text.find("<untrusted-data source=\"hook\"").expect("fenced as data");
     assert!(text.find(issue).unwrap() > fence, "{text}");
 }

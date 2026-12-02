@@ -230,6 +230,12 @@ pub struct FileConfig {
     pub web_search: Option<WebSearchSetting>,
     /// `style` (#310): the output style sessions start with (`crate::styles`); unset: `default`.
     pub style: Option<String>,
+    /// `imageModel` (#175): the model, on the same provider, that describes attached images when the session's model
+    /// can't read them (or always, with `images: "describe"`).
+    pub image_model: Option<String>,
+    /// `images` (#175): `"auto"` (default: the session's model sees an image itself when it can) or `"describe"`
+    /// (always the quarantined reader).
+    pub images: Option<crate::images::ImagesSetting>,
     /// `answerCheckpoint` (#289): tool calls with no text to the user, in a turn that changed no files, before Marv
     /// tells the model to answer if it can (once a turn); `0`: never. Unset: the TUI's 12, `marv -p`'s off.
     pub answer_checkpoint: Option<u32>,
@@ -798,6 +804,16 @@ impl FileConfig {
             .map_err(|e| problems.extend(e))
             .ok()
             .flatten();
+        let images = match map.get("images") {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_str().and_then(crate::images::ImagesSetting::parse) {
+                Some(setting) => Some(setting),
+                None => {
+                    problems.push("images: expected \"auto\" or \"describe\"".into());
+                    None
+                }
+            },
+        };
         let hooks = match map.get("hooks") {
             None | Some(Value::Null) => None,
             Some(v) => crate::hooks::Hooks::from_value(v).map_err(|e| problems.push(e)).ok(),
@@ -848,6 +864,8 @@ impl FileConfig {
             tavily_api_key: string("tavilyApiKey", &mut problems),
             web_search,
             style: string("style", &mut problems),
+            image_model: string("imageModel", &mut problems),
+            images,
             answer_checkpoint,
         };
         if problems.is_empty() { Ok(config) } else { Err(problems.join("\n")) }
@@ -921,6 +939,8 @@ impl FileConfig {
         put("mesh", (!mesh.is_empty()).then_some(Value::Object(mesh)));
         put("herdr", self.herdr_peers.map(|n| serde_json::json!({"peers": n})));
         put("style", self.style.clone().map(Value::from));
+        put("imageModel", self.image_model.clone().map(Value::from));
+        put("images", self.images.map(|i| Value::from(i.as_str())));
         put("answerCheckpoint", self.answer_checkpoint.map(Value::from));
         put("providers", self.providers.as_ref().map(crate::providers::to_value));
         put("llamaCpp", self.llama_cpp.as_ref().map(crate::local_model::LlamaCppSetting::to_value));
@@ -986,6 +1006,10 @@ pub struct Config {
     pub herdr_peers: u32,
     /// `style` (#310): the output style sessions start with; `None`: `default`.
     pub style: Option<String>,
+    /// `imageModel` (#175); `None`: no reader model.
+    pub image_model: Option<String>,
+    /// `images` (#175): who sees an attached image.
+    pub images: crate::images::ImagesSetting,
     /// `answerCheckpoint` (#289) when the file sets it; 0: off. Unset, each front end picks its own: the TUI
     /// `marv_agent::agent::DEFAULT_ANSWER_CHECKPOINT` (a person is waiting for the answer), `marv -p` off (unattended
     /// runs such as Terminal-Bench are often all bash, where an "answer now" nudge would mislead).
@@ -1170,6 +1194,8 @@ pub fn resolve_config(file: Option<&FileConfig>, env: &Env) -> Config {
         radio_titles: file.and_then(|f| f.mesh_radio).is_none_or(|r| r.titles),
         herdr_peers: file.and_then(|f| f.herdr_peers).unwrap_or(DEFAULT_HERDR_PEERS),
         style: file.and_then(|f| f.style.clone()).filter(|s| !s.trim().is_empty()),
+        image_model: file.and_then(|f| f.image_model.clone()).filter(|m| !m.trim().is_empty()),
+        images: file.and_then(|f| f.images).unwrap_or_default(),
         answer_checkpoint: file.and_then(|f| f.answer_checkpoint),
         auth_file: env
             .get("MARV_CONFIG_DIR")

@@ -10,6 +10,24 @@ use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+/// #175: a user turn with an image (tiny base64, what the session's `images::prepare` would have made) and text.
+pub fn with_image(text: &str) -> marv_core::ChatTurn {
+    marv_core::ChatTurn::User { text: text.into(), images: vec![image("shot.png", "iVBORw0KGgo=")] }
+}
+
+/// An attached image whose bytes are `data` (empty: its file was gone on resume).
+pub fn image(name: &str, data: &str) -> marv_core::ImagePart {
+    marv_core::ImagePart {
+        media_type: "image/png".into(),
+        name: name.into(),
+        sha256: "0".repeat(64),
+        width: 2,
+        height: 2,
+        bytes: 8,
+        data: std::sync::Arc::from(data),
+    }
+}
+
 /// One request as the server saw it.
 #[derive(Debug, Clone)]
 pub struct Request {

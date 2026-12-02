@@ -454,7 +454,7 @@ pub(crate) mod tests {
     use marv_core::ToolCall;
 
     fn user(text: &str) -> ChatTurn {
-        ChatTurn::User { text: text.into() }
+        ChatTurn::user(text)
     }
 
     #[test]

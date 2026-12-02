@@ -81,7 +81,7 @@ async fn a_message_sent_during_a_turn_never_lands_between_a_tool_call_and_its_re
         say("Done."),
     ]);
     let send_now = SendNow::new();
-    let (options, history) = options(provider.clone(), vec![ChatTurn::User { text: "go".into() }], &send_now);
+    let (options, history) = options(provider.clone(), vec![ChatTurn::user("go")], &send_now);
     let events: Vec<_> = run_agent(options).collect().await;
     assert!(!events.is_empty());
     let requests = provider.requests.lock().unwrap().clone();
@@ -93,7 +93,7 @@ async fn a_message_sent_during_a_turn_never_lands_between_a_tool_call_and_its_re
     assert_eq!(user_message_inside_a_call(&history), None, "{history:?}");
     // Every message was delivered: none was dropped to keep the order.
     let delivered: usize =
-        history.iter().map(|t| if let ChatTurn::User { text } = t { text.matches("while ").count() } else { 0 }).sum();
+        history.iter().map(|t| if let ChatTurn::User { text, .. } = t { text.matches("while ").count() } else { 0 }).sum();
     assert_eq!(delivered, 5);
     assert!(send_now.close().is_empty());
 }
@@ -106,7 +106,7 @@ async fn a_history_that_ends_mid_call_keeps_the_message_waiting() {
     let provider = Scripted::new(vec![say("Ok."), say("Ok, noted.")]);
     let send_now = SendNow::new();
     send_now.push("and also this".into()).unwrap();
-    let (options, _history) = options(provider.clone(), vec![ChatTurn::User { text: "go".into() }, waiting], &send_now);
+    let (options, _history) = options(provider.clone(), vec![ChatTurn::user("go"), waiting], &send_now);
     let _: Vec<_> = run_agent(options).collect().await;
     let requests = provider.requests.lock().unwrap().clone();
     for (n, (sent, _)) in requests.iter().enumerate() {
@@ -123,7 +123,7 @@ async fn a_message_sent_now_never_makes_two_user_turns_in_a_row() {
     let provider = Scripted::new(vec![use_tools(vec![read("a"), read("b")]), say("Done."), say("Done again.")]);
     let send_now = SendNow::new();
     send_now.push("before the first request".into()).unwrap();
-    let (mut options, history) = options(provider.clone(), vec![ChatTurn::User { text: "go".into() }], &send_now);
+    let (mut options, history) = options(provider.clone(), vec![ChatTurn::user("go")], &send_now);
     options.after_step = Some(Arc::new(|_| Box::pin(async { Some("(Automatic note from Marv) a check's note".to_string()) })));
     let typed = send_now.clone();
     let mut stream = std::pin::pin!(run_agent(options));

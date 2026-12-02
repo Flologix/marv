@@ -1666,13 +1666,17 @@ mod tests {
             events
         }
         fn last_user(history: &[ChatTurn]) -> String {
-            history.iter().rev().find_map(|t| if let ChatTurn::User { text } = t { Some(text.clone()) } else { None }).unwrap()
+            history
+                .iter()
+                .rev()
+                .find_map(|t| if let ChatTurn::User { text, .. } = t { Some(text.clone()) } else { None })
+                .unwrap()
         }
         fn texts(history: &[ChatTurn]) -> String {
             history
                 .iter()
                 .map(|t| match t {
-                    ChatTurn::User { text } | ChatTurn::Assistant { text, .. } | ChatTurn::Tool { text, .. } => text.as_str(),
+                    ChatTurn::User { text, .. } | ChatTurn::Assistant { text, .. } | ChatTurn::Tool { text, .. } => text.as_str(),
                 })
                 .collect::<Vec<_>>()
                 .join("\n")
