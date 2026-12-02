@@ -487,6 +487,10 @@ pub async fn collect_and_output(
         {
             eprintln!("{}", printable(message));
         }
+        // Marv's own lines for the transcript (a hook's note, #304; a refused message): stderr, so stdout stays the reply.
+        if let SessionEvent::Notice { text } = &event {
+            eprintln!("marv: {}", printable(text));
+        }
         if format == OutputFormat::StreamJson
             && let Some(line) = line
         {
@@ -834,6 +838,8 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
     // Session-start hooks (#108): from the user's own config file only; a project's naming some is told, never run.
     let refused;
     (o.hooks, refused) = marv_session::hooks::session_start_hooks(&root, &user_config, file.as_ref());
+    // Lifecycle hooks (#304): the same file, the same rule. They run in `-p` too (stop, preToolUse, …).
+    o.event_hooks = marv_session::hooks::event_hooks(file.as_ref());
     if let Some(refused) = refused {
         eprintln!("marv: {refused}");
     }

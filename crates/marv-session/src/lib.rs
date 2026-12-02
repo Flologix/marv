@@ -26,6 +26,7 @@ pub mod config;
 pub mod context;
 pub mod cut_off;
 pub mod diagnostics;
+pub mod event_hooks;
 pub mod event_queue;
 pub mod feedback;
 pub mod frontmatter;

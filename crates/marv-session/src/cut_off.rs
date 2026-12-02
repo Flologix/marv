@@ -152,10 +152,38 @@ pub(crate) struct SavingApprover {
 #[async_trait]
 impl Approver for SavingApprover {
     async fn approve(&self, request: ApprovalRequest) -> Decision {
+        // #304: the user's notification hooks hear that a person is asked (not `marv -p`'s approver: no one waits).
+        if !self.session.one_shot() {
+            let message = format!("Marv needs your approval: {} {}", request.tool, request.label);
+            self.session.notify_hooks(&message, "permission_prompt");
+        }
         let asked = Asked(&self.session, self.session.asking(&request));
         let decision = self.inner.approve(request).await;
         drop(asked);
         decision
+    }
+}
+
+/// The client's asker (#305), telling the user's notification hooks (#304) that a question waits for the person:
+/// `ask_user`'s questions, or `exit_plan`'s plan to approve.
+pub(crate) struct NotifyingAsker {
+    pub(crate) session: MarvSession,
+    pub(crate) inner: std::sync::Arc<dyn marv_tools::Asker>,
+}
+
+#[async_trait]
+impl marv_tools::Asker for NotifyingAsker {
+    async fn ask(&self, request: marv_tools::AskRequest) -> marv_tools::AskAnswer {
+        let message = if request.plan.is_some() {
+            "Marv has a plan for you to approve".to_string()
+        } else {
+            match request.questions.first() {
+                Some(question) => format!("Marv has a question for you: {}", question.question),
+                None => "Marv has a question for you".to_string(),
+            }
+        };
+        self.session.notify_hooks(&message, "question");
+        self.inner.ask(request).await
     }
 }
 
