@@ -179,6 +179,30 @@ pub fn store(dir: &Path, images: &[ImagePart]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Copies the image files of one session's folder into another's (made 0700 if missing), each only if it isn't there
+/// yet. Only plain files named like Marv names them; never through a symlink.
+pub fn copy_dir(from: &Path, to: &Path) {
+    use std::os::unix::fs::DirBuilderExt;
+    let Ok(entries) = std::fs::read_dir(from) else { return };
+    if std::fs::symlink_metadata(to).is_err() && std::fs::DirBuilder::new().recursive(true).mode(0o700).create(to).is_err() {
+        return;
+    }
+    if std::fs::symlink_metadata(to).map_or(true, |m| !m.is_dir()) {
+        return;
+    }
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let named_by_hash = name.to_str().is_some_and(|n| n.len() > 64 && n.as_bytes()[..64].iter().all(u8::is_ascii_hexdigit));
+        if !named_by_hash || !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let target = to.join(&name);
+        if std::fs::symlink_metadata(&target).is_err() {
+            let _ = std::fs::copy(entry.path(), &target);
+        }
+    }
+}
+
 /// Fills in the bytes of a resumed conversation's images from `dir`, each checked against its hash. One that's gone
 /// or changed stays empty: the providers then say it can't be read any more.
 pub fn load(dir: &Path, conversation: &mut [ChatTurn]) {

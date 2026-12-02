@@ -146,6 +146,10 @@ pub struct SessionOptions {
     /// Extra writable sandbox folders (#98), e.g. bd's database folder: canonical paths, already checked
     /// (`marv_sandbox::resolve_writable`), bound read-write into every command's sandbox. Default: none.
     pub writable: Vec<PathBuf>,
+    /// Folders added to the session (#307, `marv -p --add-dir`): canonical paths, already checked
+    /// (`marv_sandbox::roots::check_root`); the file tools read and change files there and the sandbox mounts them
+    /// writable. Not saved. Default: none.
+    pub added: Vec<PathBuf>,
     /// Session-start hooks (#108): commands run as each conversation begins, outside the sandbox, their output sent
     /// once at the start of its first message. Pass only commands the user wrote into their own config
     /// (`crate::hooks::session_start_hooks`), never a repository's. Default none.
@@ -225,6 +229,7 @@ impl SessionBuilder {
                 processes: true,
                 pre_approved: Vec::new(),
                 writable: Vec::new(),
+                added: Vec::new(),
                 hooks: Vec::new(),
                 one_shot: false,
                 herdr: None,
@@ -273,6 +278,11 @@ impl SessionBuilder {
     /// Extra writable sandbox folders (#98), already checked (`marv_sandbox::resolve_writable`).
     pub fn writable(mut self, folders: Vec<PathBuf>) -> Self {
         self.options.writable = folders;
+        self
+    }
+    /// Folders added to the session (#307), already checked (`marv_sandbox::roots::check_root`).
+    pub fn added(mut self, folders: Vec<PathBuf>) -> Self {
+        self.options.added = folders;
         self
     }
     pub fn one_shot(mut self, on: bool) -> Self {
@@ -460,6 +470,7 @@ pub async fn create_session(options: SessionOptions) -> Result<MarvSession, Sess
     init.processes = options.processes;
     init.pre_approved = options.pre_approved;
     init.writable = options.writable;
+    init.added = options.added;
     init.hooks = options.hooks;
     init.one_shot = options.one_shot;
     init.herdr = options.herdr;

@@ -84,6 +84,16 @@ pub struct SavedSession {
     /// doesn't mark the turn. Absent without `cut_off`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+    /// #308: the person's messages `/rewind` can go back to (`crate::session::rewind`). Absent in older files and
+    /// after a compaction (the summary replaced the turns they pointed into): nothing to rewind to then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewind: Option<Vec<crate::session::rewind::RewindPoint>>,
+    /// #308: a title of its own (`/fork <title>`, "… (before rewind)"); absent: the first message is the title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// #308: the session this one was copied from (`/fork`, or the conversation a `/rewind` left behind).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<String>,
 }
 
 /// A saved session's checkpoint chain and its turns' reported paths (#16).
@@ -220,28 +230,47 @@ pub fn new_session(root: &Path, provider: &str, model: &str, now_ms: u64) -> Sav
         summary_v2: false,
         cut_off: None,
         pid: None,
+        rewind: None,
+        title: None,
+        forked_from: None,
     }
 }
 
 /// Marv's line that says who woke a turn (`mesh::WakeBy::line`).
 const WOKEN_PREFIX: &str = "Woken by a message from ";
 
-/// The first user message, on one line, at most 56 characters. A chat only a wake started (no user message) takes
-/// Marv's line that says who woke it ("Woken by a message from …"), else its first notice.
+/// Its own title (#308: a fork's, a rewind's copy), else the first user message, on one line, at most 56 characters.
+/// A chat only a wake started (no user message) takes Marv's line that says who woke it ("Woken by a message from …"),
+/// else its first notice.
 pub fn title_of(session: &SavedSession) -> String {
-    let first = session
-        .transcript
-        .iter()
-        .find(|m| m.role == Role::User)
-        .or_else(|| session.transcript.iter().find(|m| m.role == Role::System && m.text.starts_with(WOKEN_PREFIX)))
-        .or_else(|| session.transcript.iter().find(|m| m.role == Role::System))
-        .map_or("(empty)", |m| m.text.as_str());
+    let first = session.title.as_deref().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| {
+        session
+            .transcript
+            .iter()
+            .find(|m| m.role == Role::User)
+            .or_else(|| session.transcript.iter().find(|m| m.role == Role::System && m.text.starts_with(WOKEN_PREFIX)))
+            .or_else(|| session.transcript.iter().find(|m| m.role == Role::System))
+            .map_or("(empty)", |m| m.text.as_str())
+    });
     let line = first.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.chars().count() > TITLE_CHARS {
         format!("{}…", line.chars().take(TITLE_CHARS - 1).collect::<String>().trim_end())
     } else {
         line
     }
+}
+
+/// #308: a copy's title: `base` (a session's title) cut short enough that `suffix` (" (before rewind)") still shows.
+pub fn titled(base: &str, suffix: &str) -> String {
+    let room = TITLE_CHARS.saturating_sub(suffix.chars().count()).max(8);
+    let base = base.split_whitespace().collect::<Vec<_>>().join(" ");
+    let base = base.strip_suffix('…').unwrap_or(&base);
+    let short = if base.chars().count() > room {
+        format!("{}…", base.chars().take(room - 1).collect::<String>().trim_end())
+    } else {
+        base.to_string()
+    };
+    format!("{short}{suffix}")
 }
 
 /// "just now", "5 minutes ago", "yesterday", "3 days ago".
@@ -320,6 +349,42 @@ impl SessionStore {
         // Saved under the old key before: it lives in the new folder from now on.
         let _ = tokio::fs::remove_file(self.legacy_folder(&root).join(format!("{}.json", session.id))).await;
         Ok(())
+    }
+
+    /// #308: a copy of one session's saved pages (its swap folder, #63) for another, so a fork's summary can still
+    /// recall them. Best effort: a page that can't be copied is left out (the copy's `recall` then says it's missing).
+    /// Symlinks are never followed or copied.
+    pub fn copy_pages(&self, root: &Path, from: &str, to: &str) {
+        fn copy_dir(from: &Path, to: &Path) {
+            let Ok(entries) = std::fs::read_dir(from) else { return };
+            if std::fs::create_dir_all(to).is_err() {
+                return;
+            }
+            for entry in entries.flatten() {
+                let Ok(kind) = entry.file_type() else { continue };
+                let target = to.join(entry.file_name());
+                if kind.is_dir() {
+                    copy_dir(&entry.path(), &target);
+                } else if kind.is_file() {
+                    let _ = std::fs::copy(entry.path(), &target);
+                }
+            }
+        }
+        let source = marv_tools::swap::swap_dir(&self.file(root, from));
+        if std::fs::symlink_metadata(&source).is_ok_and(|m| m.is_dir()) {
+            copy_dir(&source, &marv_tools::swap::swap_dir(&self.file(root, to)));
+        }
+    }
+
+    /// #175: a copy of one session's images for another (a fork, the conversation a rewind leaves), so each session
+    /// owns the files its turns name and deleting one never takes another's. Copied, not shared: a fork is rare and
+    /// images are small, and nothing has to count who still refers to a file. Best effort, like `copy_pages`: an
+    /// image that can't be copied is said to be missing when that session is resumed.
+    pub fn copy_images(&self, root: &Path, from: &str, to: &str) {
+        let source = crate::images::images_dir(&self.file(root, from));
+        if std::fs::symlink_metadata(&source).is_ok_and(|m| m.is_dir()) {
+            crate::images::copy_dir(&source, &crate::images::images_dir(&self.file(root, to)));
+        }
     }
 
     /// Deletes a saved session, its saved pages (#63: a swap folder never outlives its session) and its images (#175).

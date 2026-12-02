@@ -63,6 +63,16 @@ pub const PROTECTED_HOME_PATHS: &[&str] = &[
 /// than what's plainly safe outside the project, and anything under the home is refused unless it's a *visible*
 /// top-level folder's tree (`~/Projects/…`), a git repository or the mesh's runtime dir excluded.
 fn refuse(real: &Path, home: &Path, root: &Path, runtime: &[PathBuf], config_dir: Option<&Path>) -> Option<String> {
+    if let Some(why) = refuse_outside_git(real, home, root, config_dir) {
+        return Some(why);
+    }
+    refuse_git_or_runtime(real, runtime)
+}
+
+/// [`refuse`]'s rules that don't concern git or the runtime folder: `/`, the home and what holds it, the project's
+/// parents, the home's hidden entries and Marv's config folder. Shared with the session's added folders
+/// ([`crate::roots`], #307), which protect an added repository's `.git` instead of refusing it.
+pub(crate) fn refuse_outside_git(real: &Path, home: &Path, root: &Path, config_dir: Option<&Path>) -> Option<String> {
     if real == Path::new("/") {
         return Some("it is the root of the file system".into());
     }
@@ -95,6 +105,19 @@ fn refuse(real: &Path, home: &Path, root: &Path, runtime: &[PathBuf], config_dir
             });
         }
     }
+    // Marv's own config folder (`~/.marv`, or wherever `MARV_CONFIG_DIR` puts it — a visible folder escapes the
+    // hidden-entry rule): its config.json holds the API key and the session-start hooks (run outside the sandbox at
+    // the next start), and it holds the tool-output files, the worktrees and the checkpoints.
+    if let Some(config) = config_dir.map(real_or_given)
+        && (real.starts_with(&config) || config.starts_with(real))
+    {
+        return Some(format!("it is, or holds, or is inside Marv's config folder {}", config.display()));
+    }
+    None
+}
+
+/// [`refuse`]'s git and runtime-folder rules (the config's `"writable"` only).
+fn refuse_git_or_runtime(real: &Path, runtime: &[PathBuf]) -> Option<String> {
     // A git repository — the entry itself, under a `.git` component, or one directly holding a `.git` entry (the
     // worktree kind too): a planted `.git/hooks` script runs on the host's next git command there. (A nested
     // repository planted *deeper inside* an accepted folder is not scanned — see the module doc.) Only folders can
@@ -112,14 +135,6 @@ fn refuse(real: &Path, home: &Path, root: &Path, runtime: &[PathBuf], config_dir
     // (`<runtime>/mesh`, where the sockets themselves are). Judged on the real path, like the entry.
     if runtime.iter().map(|dir| real_or_given(dir)).any(|sockets| real.starts_with(&sockets) || sockets.starts_with(real)) {
         return Some("the mesh's runtime sockets live there".into());
-    }
-    // Marv's own config folder (`~/.marv`, or wherever `MARV_CONFIG_DIR` puts it — a visible folder escapes the
-    // hidden-entry rule): its config.json holds the API key and the session-start hooks (run outside the sandbox at
-    // the next start), and it holds the tool-output files, the worktrees and the checkpoints.
-    if let Some(config) = config_dir.map(real_or_given)
-        && (real.starts_with(&config) || config.starts_with(real))
-    {
-        return Some(format!("it is, or holds, or is inside Marv's config folder {}", config.display()));
     }
     None
 }

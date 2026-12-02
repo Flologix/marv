@@ -512,6 +512,10 @@ pub struct ToolContext {
     /// `marv -p --dangerously-run-unsandboxed` (a disposable container): the file tools may read and write outside the
     /// project too, as its commands can. Inside the project every rule holds as ever. False everywhere else.
     pub files_anywhere: bool,
+    /// The session's added folders (#307, `--add-dir`, `/add-dir`), canonical: second roots the file tools read and
+    /// change like the project, every path in one checked after realpath against that folder
+    /// (`files::resolve_in_project`). The session sets them each turn (the sandbox's `added` too); empty: none.
+    pub added: Vec<PathBuf>,
     /// Marv's own configured secrets (the provider keys, MCP servers' tokens): `run_tool` takes them out of every result
     /// (docs/SECURITY.md). The session fills it; empty: nothing is redacted.
     pub secrets: Arc<marv_core::Secrets>,
@@ -580,6 +584,7 @@ impl ToolContext {
             progress: None,
             deadline: None,
             files_anywhere: false,
+            added: Vec::new(),
             secrets: Arc::default(),
             web_search: Arc::default(),
         }

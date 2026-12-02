@@ -136,6 +136,7 @@ async fn run_mode(cli: Cli, mode: Mode, quit: signals::Quit) -> i32 {
                 },
                 trust_project: cli.trust_project,
                 time_limit: cli.time_limit,
+                add_dir: cli.add_dir,
                 style: cli.style,
                 images: cli.image,
                 answer_checkpoint: cli.answer_checkpoint,
@@ -165,14 +166,16 @@ async fn run_mode(cli: Cli, mode: Mode, quit: signals::Quit) -> i32 {
             eprintln!("marv: --answers works only with -p (marv -p \"<prompt>\").");
             1
         }
-        Mode::Interactive { resume, approve } => match tui::run(resume, approve, cli.model, cli.local_model, quit).await {
-            Ok(code) => code,
-            Err(e) => {
-                // Not eprintln!, which panics when stderr is a terminal that's gone (#196: it closed).
-                let _ = writeln!(std::io::stderr(), "marv: {}", marv_core::printable(&e.to_string()));
-                1
+        Mode::Interactive { resume, approve } => {
+            match tui::run(resume, approve, cli.add_dir, cli.model, cli.local_model, quit).await {
+                Ok(code) => code,
+                Err(e) => {
+                    // Not eprintln!, which panics when stderr is a terminal that's gone (#196: it closed).
+                    let _ = writeln!(std::io::stderr(), "marv: {}", marv_core::printable(&e.to_string()));
+                    1
+                }
             }
-        },
+        }
         Mode::HtmlConvert | Mode::RunChecks { .. } | Mode::Relay { .. } | Mode::Serve { .. } | Mode::Guard { .. } => {
             unreachable!("handled before the runtime starts")
         }
