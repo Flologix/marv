@@ -36,6 +36,7 @@ pub mod local_model;
 pub mod mcp_install;
 pub mod mcp_tools;
 pub mod memory;
+pub mod mentions;
 pub mod mesh;
 pub mod mesh_process;
 pub mod paths;

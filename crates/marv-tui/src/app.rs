@@ -418,6 +418,8 @@ pub struct App {
     radio_flash: Option<(String, Instant)>,
     /// The newest received message already seen (flashed or not), so a roster change doesn't flash it again.
     radio_seen: Option<String>,
+    /// #306: the prompt's `@` list was open at the last tick (its paths were asked for when it opened).
+    mentions_asked: bool,
     /// What [`SessionPort::keyboard_held`] was last told (`None`: nothing yet).
     held_told: Option<bool>,
 
@@ -504,6 +506,7 @@ impl App {
             running_at: None,
             radio_flash: None,
             radio_seen: None,
+            mentions_asked: false,
             held_told: None,
             copy,
             copies: FuturesUnordered::new(),
@@ -634,6 +637,7 @@ impl App {
             || self.radio_panel
             || self.processes.is_some()
             || self.prompt.value.trim_start().starts_with('/')
+            || self.prompt.mention_open()
     }
 
     /// Whether the App wants to exit (`/exit`, ctrl+c twice, first-run setup cancelled).
@@ -693,6 +697,12 @@ impl App {
     pub fn tick(&mut self, now: Instant) {
         self.move_on(now);
         // The loop ticks after every event, so the port hears of a change at once.
+        // #306: the `@` list asks for the project's paths once each time it opens (the engine answers from its cache).
+        let mentioning = self.phase == Phase::Main && self.prompt.mention_open();
+        if mentioning && !self.mentions_asked {
+            self.port.list_mentions();
+        }
+        self.mentions_asked = mentioning;
         let held = self.keyboard_held();
         if self.held_told != Some(held) {
             self.held_told = Some(held);
@@ -989,6 +999,10 @@ impl App {
             }
             // After the turn, outside it: through apply_turn they would start a turn that never ends. Late (the user
             // started typing, or another turn started): dropped.
+            UiEvent::MentionPaths(paths) => {
+                self.prompt.mention_paths = Some(paths);
+                self.dirty = true;
+            }
             UiEvent::Suggestion(text) => {
                 if !self.busy() {
                     self.prompt.suggest(&text);
@@ -1575,6 +1589,8 @@ impl App {
                     // #305: an answer being typed at a question: Esc only leaves its input (the picker takes it).
                 } else if self.viewing.is_some() {
                     self.open_view(None);
+                } else if self.approval.is_none() && self.picker.is_none() && self.prompt.mention_open() {
+                    // #306: the prompt's `@` list is open: Esc only hides it (the prompt takes it), even mid-turn.
                 } else if self.busy() {
                     self.cancel_all();
                 } else if self.approval.is_none() && self.picker.is_none() {

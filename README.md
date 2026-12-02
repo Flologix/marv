@@ -226,6 +226,8 @@ Sandboxed reads, edits and test runs go ahead on their own; a commit, the networ
 
 Type `/` to open the command menu: ↑/↓ to choose, Enter to run, Tab or → to complete. Or press ctrl+k for the command palette: it opens over what you've typed (Esc brings it back) and while a reply streams, searches commands, skills, settings and keys by name and description, and shows each setting's current value (`Yolo: off`, `Model: …`): Enter on a toggle flips it as its command would.
 
+Type `@` to pick a file or folder from the project (fuzzy search, `.gitignore` respected): Tab or Enter puts `@src/app.rs` in your message, and sending it attaches the file with line numbers (a folder as a list of what's in it), so the model doesn't spend a step finding and reading it. Big files are attached in part, and secrets like `.env` and anything outside the project aren't attached. `marv -p "explain @src/app.rs"` attaches the same way.
+
 ### Keys
 
 | Key | Action |
