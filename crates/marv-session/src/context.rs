@@ -158,7 +158,7 @@ pub fn breakdown(input: &ContextInput) -> ContextBreakdown {
     for turn in input.history {
         let tokens = marv_core::estimate_turn_tokens(turn);
         match turn {
-            ChatTurn::User { text } => {
+            ChatTurn::User { text, .. } => {
                 user += tokens;
                 largest.push(item("user", format!("Your message: {}", short(text)), tokens));
             }
@@ -346,7 +346,7 @@ mod tests {
             spec("mcp__linear__list", "List issues"),
         ];
         let history = vec![
-            ChatTurn::User { text: "Fix the bug in main".into() },
+            ChatTurn::user("Fix the bug in main"),
             ChatTurn::Assistant {
                 text: String::new(),
                 tool_calls: vec![ToolCall {

@@ -95,6 +95,10 @@ pub enum CommandAction {
     /// `/trust`: use the project's instruction files, skills and agent types as the person's own
     /// (`crate::project_trust`), from the next start.
     TrustProject,
+    /// `/image <path>` (#175): read the image and put it on the prompt, to go with the next message.
+    AttachImage {
+        path: String,
+    },
     McpAdd {
         args: String,
     },
@@ -682,6 +686,15 @@ pub fn commands() -> &'static [Command] {
             while_busy: false,
             description: "Use this project's instructions, skills and agent types as yours (from the next start)",
             run: |_, _| CommandAction::TrustProject,
+        },
+        Command {
+            name: "image",
+            while_busy: true,
+            description: "Attach an image to your next message (/image <path>; ctrl+v pastes one from the clipboard)",
+            run: |args, _| match args.trim() {
+                "" => error("Usage: /image <path to a PNG, JPEG, WebP or GIF file>"),
+                path => CommandAction::AttachImage { path: path.to_string() },
+            },
         },
         Command { name: "clear", while_busy: false, description: "Clear the conversation", run: |_, _| CommandAction::Clear },
         Command { name: "exit", while_busy: false, description: "Quit Marv", run: |_, _| CommandAction::Exit },

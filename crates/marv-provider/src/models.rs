@@ -53,6 +53,9 @@ pub struct ModelInfo {
     pub max_output: Option<u64>,
     /// #159: the name to show (ChatGPT's `display_name`); the id is what's sent.
     pub name: Option<String>,
+    /// #175: reads images (OpenRouter's `architecture.input_modalities` has `image`, Ollama's capabilities have
+    /// `vision`, every current Claude and ChatGPT model). `None` = unknown: an image is sent, with a note.
+    pub vision: Option<bool>,
 }
 
 /// #159: Z.ai's OpenAI-compatible endpoint for GLM Coding Plan keys. A plan key gets 401 on the general
@@ -159,6 +162,15 @@ pub struct OpenRouterModel {
     pub reasoning: Option<OpenRouterReasoning>,
     #[serde(default)]
     pub top_provider: Option<OpenRouterTopProvider>,
+    #[serde(default)]
+    pub architecture: Option<OpenRouterArchitecture>,
+}
+
+/// #175: what a model takes in (`["text", "image"]`).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct OpenRouterArchitecture {
+    #[serde(default)]
+    pub input_modalities: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -210,6 +222,7 @@ pub fn from_openrouter(data: Vec<OpenRouterModel>) -> Vec<ModelInfo> {
                 }),
                 max_output: m.top_provider.and_then(|t| t.max_completion_tokens).filter(|&n| n > 0),
                 name: None,
+                vision: m.architecture.and_then(|a| a.input_modalities).map(|kinds| kinds.iter().any(|k| k == "image")),
                 id: m.id,
             }
         })
@@ -271,6 +284,8 @@ pub async fn list_models_with(
                     name: m.display_name,
                     id: m.slug,
                     tools: Some(true),
+                    // #175: every model a ChatGPT plan lists takes images.
+                    vision: Some(true),
                     ..Default::default()
                 })
                 .collect())
@@ -293,7 +308,9 @@ pub async fn list_models_with(
                         .as_ref()
                         .is_some_and(|c| c.iter().any(|c| c == "thinking"))
                         .then_some(ReasoningSupport::Optional);
-                    ModelInfo { id: name, tools, local: true, reasoning, ..Default::default() }
+                    // #175: `vision` in the capabilities; a model whose `/api/show` said nothing stays unknown.
+                    let vision = capabilities.as_ref().map(|c| c.iter().any(|c| c == "vision"));
+                    ModelInfo { id: name, tools, local: true, reasoning, vision, ..Default::default() }
                 }
             });
             Ok(futures::future::join_all(models).await)
@@ -436,6 +453,19 @@ mod tests {
         assert_eq!(models[1].price_in, None);
         // #96: the output limit, when the list knows it.
         assert_eq!((models[0].max_output, models[1].max_output), (Some(800), None));
+    }
+
+    /// #175: a model reads images when `architecture.input_modalities` lists `image`; without the field, unknown.
+    #[test]
+    fn openrouter_vision_comes_from_the_input_modalities() {
+        let json = r#"[
+            {"id":"a/see","supported_parameters":["tools"],"architecture":{"input_modalities":["text","image"]}},
+            {"id":"a/text","supported_parameters":["tools"],"architecture":{"input_modalities":["text"]}},
+            {"id":"a/old","supported_parameters":["tools"]}
+        ]"#;
+        let models = from_openrouter(serde_json::from_str(json).unwrap());
+        assert_eq!(models.iter().map(|m| m.vision).collect::<Vec<_>>(), [Some(true), Some(false), None]);
+        assert!(crate::anthropic::known_models().iter().all(|m| m.vision == Some(true)));
     }
 
     #[tokio::test]

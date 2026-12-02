@@ -41,7 +41,7 @@ fn v1(server: &FakeServer) -> String {
 }
 
 fn hi() -> Vec<ChatTurn> {
-    vec![ChatTurn::User { text: "hi".into() }]
+    vec![ChatTurn::user("hi")]
 }
 
 async fn collect(stream: EventStream) -> Vec<ProviderEvent> {
@@ -93,9 +93,9 @@ async fn streams_text_deltas_and_ends_with_done() {
 async fn sends_the_model_system_prompt_history_and_key() {
     let server = FakeServer::start(|_| Reply::sse(&[done()])).await;
     let history = vec![
-        ChatTurn::User { text: "hi".into() },
+        ChatTurn::user("hi"),
         ChatTurn::Assistant { text: "hello".into(), tool_calls: vec![], reasoning: None },
-        ChatTurn::User { text: "again".into() },
+        ChatTurn::user("again"),
     ];
     let options = StreamOptions { system: Some("You are Marv.".into()), ..Default::default() };
     collect(provider(&v1(&server), Some("sk-test")).stream(&history, options)).await;
@@ -154,7 +154,7 @@ async fn sends_tools_and_tool_calls_and_results_in_openai_format() {
     let tools =
         vec![ToolSpec { name: "read_file".into(), description: "Read a file".into(), parameters: json!({"type": "object"}) }];
     let history = vec![
-        ChatTurn::User { text: "read it".into() },
+        ChatTurn::user("read it"),
         ChatTurn::Assistant {
             text: "".into(),
             tool_calls: vec![ToolCall { id: "c1".into(), name: "read_file".into(), arguments: r#"{"path":"a.ts"}"#.into() }],
@@ -893,7 +893,7 @@ async fn the_stream_is_static_and_dropping_it_drops_the_request() {
     let mut history = hi();
     let mut stream = provider.stream(&history, StreamOptions::default());
     // The caller may append to its history while the reply streams.
-    history.push(ChatTurn::User { text: "more".into() });
+    history.push(ChatTurn::user("more"));
     assert_eq!(stream.next().await, Some(text("first")));
     drop(stream);
     assert_eq!(server.last().json()["messages"].as_array().unwrap().len(), 1);
@@ -1032,4 +1032,25 @@ async fn only_a_refusal_that_escapes_the_refit_is_a_context_overflow() {
     let error = events.iter().find_map(|e| if let ProviderEvent::Error(m) = e { Some(m.clone()) } else { None });
     let error = error.expect("an error reaches the loop");
     assert!(marv_provider::errors::is_context_overflow(&error), "{error}");
+}
+
+/// #175: an image goes first in the user message's content, as an `image_url` part with a data URL, then the text;
+/// a turn without one keeps its plain string. With breakpoints (an `anthropic/` model) the last part is marked.
+#[tokio::test]
+async fn an_attached_image_is_an_image_url_part_with_a_data_url() {
+    let server = FakeServer::start(|_| Reply::sse(&[done()])).await;
+    let history = vec![support::with_image("what's this?")];
+    collect(provider(&v1(&server), None).stream(&history, StreamOptions::default())).await;
+    let body = server.last().json();
+    assert_eq!(
+        body["messages"],
+        json!([{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+            {"type": "text", "text": "what's this?"}
+        ]}])
+    );
+    let options =
+        OpenAiCompatOptions { base_url: v1(&server), model: "anthropic/claude-x".into(), timing: FAST, ..Default::default() };
+    collect(OpenAiCompatProvider::new(options).stream(&history, StreamOptions::default())).await;
+    assert_eq!(server.last().json()["messages"][0]["content"][1]["cache_control"], json!({"type": "ephemeral"}));
 }

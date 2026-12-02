@@ -74,7 +74,7 @@ async fn errors_images_and_what_the_servers_environment_holds() {
     assert_eq!(call(&m, "mcp__test__fail", json!({})).await, ("it broke".into(), true));
     assert_eq!(
         call(&m, "mcp__test__picture", json!({})).await.0,
-        "here it is\n[image (image/png), 0 KB, not shown: Marv passes text only]"
+        "here it is\n[image (image/png), 0 KB, not shown: Marv never passes on a tool's images]"
     );
     m.close().await;
     // API keys don't reach it; its own env does.

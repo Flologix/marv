@@ -95,14 +95,14 @@ mod tests {
 
     #[test]
     fn the_instruction_joins_a_trailing_user_turn() {
-        let request = suggestion_request(&[ChatTurn::User { text: "hi".into() }]);
+        let request = suggestion_request(&[ChatTurn::user("hi")]);
         assert_eq!(request.len(), 1);
         assert!(crate::compact::alternates(&request));
     }
 
     fn history() -> Vec<ChatTurn> {
         vec![
-            ChatTurn::User { text: "fix the failing test".into() },
+            ChatTurn::user("fix the failing test"),
             ChatTurn::Assistant { text: "Fixed: the discount was applied twice.".into(), tool_calls: vec![], reasoning: None },
         ]
     }
@@ -126,7 +126,7 @@ mod tests {
         assert_eq!(options.system.as_deref(), Some("SYSTEM"));
         assert_eq!(options.tools, tools, "the same tools: the cached prefix holds");
         assert_eq!(&sent[..h.len()], &h[..]);
-        assert!(matches!(sent.last(), Some(ChatTurn::User { text }) if text == INSTRUCTIONS));
+        assert!(matches!(sent.last(), Some(ChatTurn::User { text, .. }) if text == INSTRUCTIONS));
         assert_eq!(h.len(), 2);
     }
 
@@ -134,7 +134,7 @@ mod tests {
     async fn nothing_mid_turn_or_after_a_tool_call_or_a_failure() {
         let model = ScriptedProvider::new(vec![]);
         let mid = vec![
-            ChatTurn::User { text: "x".into() },
+            ChatTurn::user("x"),
             ChatTurn::Assistant {
                 text: String::new(),
                 tool_calls: vec![marv_core::ToolCall { id: "c".into(), name: "bash".into(), arguments: "{}".into() }],

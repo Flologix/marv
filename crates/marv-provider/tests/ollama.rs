@@ -33,7 +33,7 @@ fn provider(base_url: &str, thinking: bool) -> OllamaProvider {
 }
 
 fn hi() -> Vec<ChatTurn> {
-    vec![ChatTurn::User { text: "hi".into() }]
+    vec![ChatTurn::user("hi")]
 }
 
 async fn collect(stream: EventStream) -> Vec<ProviderEvent> {
@@ -117,9 +117,7 @@ async fn turns_tool_calls_with_object_arguments_into_marvs_tool_calls() {
         ])
     }))
     .await;
-    let events =
-        collect(provider(&server.url(), false).stream(&[ChatTurn::User { text: "read it".into() }], StreamOptions::default()))
-            .await;
+    let events = collect(provider(&server.url(), false).stream(&[ChatTurn::user("read it")], StreamOptions::default())).await;
     assert!(events.contains(&ProviderEvent::ToolCall(ToolCall {
         id: "call_x".into(),
         name: "read_file".into(),
@@ -133,7 +131,7 @@ async fn asks_for_the_context_size_and_thinking_setting_and_sends_history_in_oll
     let tools =
         vec![ToolSpec { name: "read_file".into(), description: "Read a file".into(), parameters: json!({"type": "object"}) }];
     let history = vec![
-        ChatTurn::User { text: "read it".into() },
+        ChatTurn::user("read it"),
         ChatTurn::Assistant {
             text: "".into(),
             tool_calls: vec![ToolCall { id: "c1".into(), name: "read_file".into(), arguments: r#"{"path":"a.ts"}"#.into() }],
@@ -170,14 +168,14 @@ mod fits_the_reply_cap_to_the_room_the_prompt_leaves {
     use super::*;
 
     fn history() -> Vec<ChatTurn> {
-        vec![ChatTurn::User { text: "x".repeat(4000) }]
+        vec![ChatTurn::user("x".repeat(4000))]
     }
 
     /// The size the provider measures a prompt by: its messages (and tools) as JSON.
     fn chars(h: &[ChatTurn]) -> usize {
         let messages: Vec<Value> = h
             .iter()
-            .map(|t| if let ChatTurn::User { text } = t { json!({"role": "user", "content": text}) } else { unreachable!() })
+            .map(|t| if let ChatTurn::User { text, .. } = t { json!({"role": "user", "content": text}) } else { unreachable!() })
             .collect();
         json!({ "messages": messages }).to_string().len()
     }
@@ -217,7 +215,7 @@ mod fits_the_reply_cap_to_the_room_the_prompt_leaves {
         let p = provider(&server.url(), true);
         send(&p, &history()).await;
         let mut longer = history();
-        longer.push(ChatTurn::User { text: "y".repeat(2000) });
+        longer.push(ChatTurn::user("y".repeat(2000)));
         send(&p, &longer).await;
         let estimate = (chars(&longer) as f64 * 20000.0 * 1.05 / chars(&history()) as f64).ceil() as u64;
         assert_eq!(num_predict(&server), 32768 - estimate);
@@ -532,4 +530,15 @@ async fn a_degenerate_reply_is_aborted_and_asked_again_once_then_ends_the_turn()
             .iter()
             .any(|e| matches!(e, ProviderEvent::Error(m) if m.starts_with("Ollama: the model's reply degenerated again")))
     );
+}
+
+/// #175: images go in the user message's `images`, bare base64; a message without any has no `images` key.
+#[tokio::test]
+async fn an_attached_image_goes_in_images_as_bare_base64() {
+    let server = FakeServer::start(chat(|_| Reply::ndjson(&[end()]))).await;
+    let p = provider(&server.url(), false);
+    collect(p.stream(&[support::with_image("what's this?")], StreamOptions::default())).await;
+    assert_eq!(last_chat(&server)["messages"], json!([{"role": "user", "content": "what's this?", "images": ["iVBORw0KGgo="]}]));
+    say_hi(&p).await;
+    assert_eq!(last_chat(&server)["messages"], json!([{"role": "user", "content": "hi"}]));
 }

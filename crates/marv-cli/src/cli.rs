@@ -124,6 +124,12 @@ pub struct Cli {
     #[arg(long = "style", value_name = "NAME")]
     pub style: Option<String>,
 
+    /// In -p: attach an image (PNG, JPEG, WebP or GIF, at most 20 MB) to the prompt; repeat for more. A model that
+    /// reads images sees it; otherwise your config's "imageModel" describes it. Either way the run is treated as
+    /// holding outside content: anything that could send data out asks (or is refused, unattended).
+    #[arg(long = "image", value_name = "FILE")]
+    pub image: Vec<std::path::PathBuf>,
+
     /// In -p: after N tool calls with no word to the user, in a turn that changed no files, tell the model once to
     /// answer if it can (0: never). Default: your config's answerCheckpoint, else off in -p.
     #[arg(long = "answer-checkpoint", value_name = "N")]
@@ -404,6 +410,8 @@ mod tests {
         assert!(opted.approve_tainted && opted.approve_protected);
         assert!(!opted.trust_project && parse(&["-p", "x", "--trust-project"]).trust_project);
         assert_eq!(parse(&["-p", "x", "--style", "general"]).style.as_deref(), Some("general"));
+        let images = parse(&["-p", "x", "--image", "a.png", "--image", "b.jpg"]).image;
+        assert_eq!(images, [std::path::PathBuf::from("a.png"), std::path::PathBuf::from("b.jpg")]);
         assert_eq!(parse(&["-p", "x"]).answer_checkpoint, None);
         assert_eq!(parse(&["-p", "x", "--answer-checkpoint", "12"]).answer_checkpoint, Some(12));
         assert_eq!((cli.max_steps, cli.model.as_deref(), cli.continue_), (Some(0), Some("m"), true));

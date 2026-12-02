@@ -122,6 +122,9 @@ pub struct SessionOptions {
     /// The output style to start with (#310, `marv -p --style`, `"style"` in the config); `None`: `default`. Found among
     /// the built-in styles and, with the sources, the person's and a trusted project's.
     pub style: Option<String>,
+    /// `imageModel` and `images` (#175): see [`SessionInit::image_model`].
+    pub image_model: Option<String>,
+    pub images: crate::images::ImagesSetting,
     pub persist: Store<SessionStore>,
     pub trajectories: Store<TrajectoryStore>,
     pub transcript: Option<TranscriptFn>,
@@ -216,6 +219,8 @@ impl SessionBuilder {
                 thinking: false,
                 reasoning_effort: None,
                 style: None,
+                image_model: None,
+                images: crate::images::ImagesSetting::Auto,
                 persist: Store::Off,
                 trajectories: Store::Off,
                 transcript: None,
@@ -420,6 +425,8 @@ pub async fn create_session(options: SessionOptions) -> Result<MarvSession, Sess
     init.agents = loaded.agents;
     init.styles = loaded.styles;
     init.style = options.style;
+    init.image_model = options.image_model;
+    init.images = options.images;
     init.memory = loaded.memory;
     init.mcp = mcp;
     init.owns_mcp = true;

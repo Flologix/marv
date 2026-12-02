@@ -195,7 +195,10 @@ Each guard's doc comment says how it was proven: the guard was reverted, and the
 | File changes: no lock outlives one call | `stale_writes.rs::no_lock_outlives_one_call` | Proven |
 | File changes: every spelling of a file (`~/…` included) is one lock | `stale_writes.rs::a_home_spelling_of_a_file_waits_for_the_same_lock` | Proven |
 | Images: any image taints | `images.rs::an_image_taints` | Proven |
-| Images: sources, quarantined reader, sandboxed decoding | `images.rs::*` | Ignored: needs vision |
+| Images: an attached image taints the session | `images.rs::an_attached_image_taints_the_session` | Proven (#175: the turn's `taint.mark(Image)` removed) |
+| Images: in describe mode the main model never gets the raw image; the reader has no tools | `images.rs::in_describe_mode_the_main_model_never_gets_the_raw_image` | Proven (#175: the describe route made raw) |
+| Images: only the person's; an MCP image is named, a tool's output never becomes an image part | `images.rs::images_come_only_from_the_user` | Not reverted by hand (#175) |
+| Images: checked before decoding (20 MB, 50 MP, the format by content), re-encoded without metadata | `images.rs::images_are_checked_decoded_with_limits_and_stripped_of_metadata` | Not reverted by hand (#175) |
 | `docs/TOOLS.md` is generated from the tools' code and current | `tools.rs::tools_md_matches_the_code` | Proven (`Glob::kind` changed to `Write`) |
 | The built-in specs' bytes (names, order, descriptions, schemas) change only on purpose | `tools.rs::builtin_specs_match_the_golden` | Proven (a word added to `glob`'s description) |
 | A session's tool list keeps the specs' order | `tools.rs::every_tool_list_keeps_the_specs_order` | Holds by construction (`tool_specs_for` filters) |

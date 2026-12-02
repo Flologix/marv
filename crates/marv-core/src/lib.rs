@@ -38,6 +38,10 @@ pub struct Reasoning(pub serde_json::Value);
 pub enum ChatTurn {
     User {
         text: String,
+        /// #175: images the person attached to this message (a paste, `/image`, `--image`). Empty for nearly every
+        /// turn, and then absent from the saved JSON, so older sessions read and write the same bytes.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImagePart>,
     },
     Assistant {
         text: String,
@@ -52,6 +56,74 @@ pub enum ChatTurn {
         name: String,
         text: String,
     },
+}
+
+impl ChatTurn {
+    /// A user turn with text only (what nearly every user turn is).
+    pub fn user(text: impl Into<String>) -> Self {
+        ChatTurn::User { text: text.into(), images: Vec::new() }
+    }
+}
+
+/// An image the person attached to a message (#175), already checked, re-encoded (metadata gone) and downscaled.
+///
+/// The saved session keeps only this description: the bytes go to a file of their own under the sessions folder
+/// (named by `sha256`), never inline base64 in the session JSON. `data` is filled when the image is attached and again
+/// when a session is resumed (checked against `sha256`), and is the exact base64 text every request sends, encoded
+/// once, so each request repeats the same bytes (prompt cache).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImagePart {
+    /// `image/png` or `image/jpeg`: what Marv re-encoded it as.
+    pub media_type: String,
+    /// The file's name, or `clipboard`: shown to the person, never sent.
+    pub name: String,
+    /// Hex sha256 of the encoded bytes: the saved file's name and its check when read back.
+    pub sha256: String,
+    pub width: u32,
+    pub height: u32,
+    /// Size of the encoded bytes.
+    pub bytes: u64,
+    /// The encoded bytes as standard base64. Empty when a resumed session couldn't read the file back: providers then
+    /// send [`ImagePart::missing_note`] instead.
+    #[serde(skip)]
+    pub data: std::sync::Arc<str>,
+}
+
+impl ImagePart {
+    /// `data:image/png;base64,…`, for the OpenAI-style wires.
+    pub fn data_url(&self) -> String {
+        format!("data:{};base64,{}", self.media_type, self.data)
+    }
+
+    /// The bytes are there to send.
+    pub fn present(&self) -> bool {
+        !self.data.is_empty()
+    }
+
+    /// Sent in place of an image whose file is gone (a resumed session whose image was deleted).
+    pub fn missing_note(&self) -> String {
+        format!("(Automatic note from Marv) The image \"{}\" attached here can't be read any more.", self.name)
+    }
+
+    /// The chip shown for it: `[image: shot.png, 120 KB]`.
+    pub fn label(&self) -> String {
+        format!("[image: {}, {}]", self.name, human_size(self.bytes))
+    }
+
+    /// A rough token count: about one token per 750 pixels (Anthropic's rule; the others are close or cheaper).
+    pub fn estimate_tokens(&self) -> u64 {
+        (u64::from(self.width) * u64::from(self.height)).div_ceil(750).max(1)
+    }
+}
+
+/// `512 B`, `120 KB`, `3.4 MB`.
+pub fn human_size(bytes: u64) -> String {
+    match bytes {
+        b if b < 1024 => format!("{b} B"),
+        b if b < 1024 * 1024 => format!("{} KB", b.div_ceil(1024)),
+        b => format!("{:.1} MB", b as f64 / (1024.0 * 1024.0)),
+    }
 }
 
 /// How a tool is described to the model: what it does and the JSON schema of its input.
@@ -517,7 +589,7 @@ pub fn estimate_tokens(text: &str) -> u64 {
 /// [`estimate_tokens`] for one history entry: its text, plus each tool call's name and arguments.
 pub fn estimate_turn_tokens(turn: &ChatTurn) -> u64 {
     match turn {
-        ChatTurn::User { text } => estimate_tokens(text),
+        ChatTurn::User { text, images } => estimate_tokens(text) + images.iter().map(ImagePart::estimate_tokens).sum::<u64>(),
         ChatTurn::Assistant { text, tool_calls, .. } => {
             estimate_tokens(text)
                 + tool_calls.iter().map(|c| estimate_tokens(&c.name) + estimate_tokens(&c.arguments)).sum::<u64>()
