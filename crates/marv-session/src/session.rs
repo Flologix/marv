@@ -408,6 +408,9 @@ pub struct SessionInit {
     pub compaction: marv_agent::compact::Version,
     /// `compactTailTokens` (#63): the v2 verbatim tail's budget; `None`: `min(15k, 15% of the threshold)`; 0: no tail.
     pub compact_tail_tokens: Option<u64>,
+    /// `answerCheckpoint` (#289): the main agent's answer checkpoint (`marv_agent::agent::answer_checkpoint_note`); 0:
+    /// off. Subagents never get it: their report is their answer.
+    pub answer_checkpoint: u32,
     /// The formatter the edit tools run after a change (#67). Default on (detect from the project's config).
     pub formatter: FormatterSetting,
     /// Snapshot the project before each turn's first change and after the turn (git commits under a hidden ref, #16),
@@ -532,6 +535,7 @@ impl SessionInit {
             compact_tokens: Some(crate::config::DEFAULT_COMPACT_TOKENS),
             compaction: marv_agent::compact::Version::V1,
             compact_tail_tokens: None,
+            answer_checkpoint: marv_agent::agent::DEFAULT_ANSWER_CHECKPOINT,
             formatter: FormatterSetting::Auto,
             checkpoints: true,
             checkpoints_dir: None,
@@ -2309,6 +2313,8 @@ impl MarvSession {
         options.deadline = init.deadline;
         // The person's "send now" messages: the main agent's alone, at its step boundaries.
         options.send_now = self.state().send_now.clone();
+        // #289: a once-a-turn nudge to answer an open-ended question, appended to the history like every note.
+        options.answer_checkpoint = init.answer_checkpoint;
 
         let mut reason = TurnEndReason::Done(StopReason::Error);
         let mut subagents = 0;
@@ -7028,6 +7034,27 @@ mod turn_tests {
         // Back to default: the coding prompt, byte for byte.
         session.set_style("default").unwrap();
         assert_eq!(session.system_prompt(), coding);
+    }
+
+    /// #289: the main agent gets the answer checkpoint (12 by default): 13 quiet reads, the note once, in the history.
+    #[tokio::test]
+    async fn the_main_agent_gets_the_answer_checkpoint() {
+        let dirs = Dirs::new();
+        let mut steps: Vec<Vec<ProviderEvent>> = (0..13).map(|i| use_tools(vec![read(&format!("r{i}"))])).collect();
+        steps.push(say("Found it."));
+        let provider = Scripted::new(steps);
+        let session = scripted(&dirs, &provider, |_| {});
+        collect(go(&session, "check my config")).await;
+        let notes = |p: &Scripted| {
+            p.requests().last().unwrap().0.iter().filter(|t| text_of(t).contains("tool calls without answering")).count()
+        };
+        assert_eq!(notes(&provider), 1);
+        let mut steps: Vec<Vec<ProviderEvent>> = (0..13).map(|i| use_tools(vec![read(&format!("r{i}"))])).collect();
+        steps.push(say("Found it."));
+        let off = Scripted::new(steps);
+        let session = scripted(&dirs, &off, |i| i.answer_checkpoint = 0);
+        collect(go(&session, "check my config")).await;
+        assert_eq!(notes(&off), 0);
     }
 
     #[test]

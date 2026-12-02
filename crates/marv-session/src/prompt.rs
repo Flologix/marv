@@ -308,6 +308,9 @@ pub const SITUATION_HEADING: &str = "# Your situation";
 /// #81: local first for where/how-big questions. Asked how many lines Marv has, GLM found the GitHub URL in the
 /// installed binary and spent 20 steps on a clone the sandbox couldn't make and an estimate from the GitHub API, while
 /// the checkout was on disk (opencode ran `find` first: 6 steps, the exact count). Fixed text, so the cache holds.
+/// #289: answer a question once the main evidence is in (asked to "check my config", a model read the three files that
+/// mattered in 45 s, then ran side quests for two more minutes and never replied); the loop's answer checkpoint
+/// (`marv_agent::agent::answer_checkpoint_note`) backs it.
 /// #205: questions about Marv itself go to its docs (asked whether Marv ran on macOS, a model ran `marv --help` and
 /// said it couldn't tell, with the README on disk), where its records are, and that a turn cut off by a quit is missing
 /// from the history (the model then flatly denied a send the user had approved).
@@ -337,7 +340,7 @@ pub fn situation_section(home: bool, pre_approved: &[String], writable: &[String
         None => "",
     };
     format!(
-        "\n\n{SITUATION_HEADING}\n\nYou work only through your tools. You have no screen: you can't open a window, a terminal, a tab or a pane, or show the user anything live. The user sees your messages and a one-line summary of each tool call, not its output, so quote what matters. A program that draws (a TUI, an animation, a game) shows nothing here: to check that it runs, run it briefly with timeout; for the user to see it, give them the command to run in their own terminal. Commands don't run inside the user's terminal or its multiplexer (Herdr, tmux): those variables and sockets aren't in the sandbox, so a script that needs them fails here.{herdr}{home}\n\nKnow your limits before you start. When none of your tools can do what's asked, say so in a sentence and give the user the exact command to run, instead of trying tools that weren't made for it: a tool does only what its description says, and is never a way around a limit. Keep replies short: answer first, don't narrate what you're about to do, and don't end with a menu of options or offers. Ask a question only when you need the answer to go on. To find or measure something (where is X, how big is X, how many lines), look on this machine first (find, du, wc -l): a copy is often already on disk, and an exact local count beats an estimate from the network. Questions about Marv itself (its features, platforms, settings, why it did something) are answered by its README and docs/: read them (a checkout on disk, else github.com/Flologix/marv) before saying you can't tell, and don't guess how its interface behaves. Marv keeps its records in ~/.marv, out of your sandbox's reach: sessions/<project>/ and trajectories/<project>/. Your history can lack a turn that was cut off (Marv quit or crashed during it): when the user says you did something you can't see, say it isn't in your history, not that it didn't happen.{approved}{folders}"
+        "\n\n{SITUATION_HEADING}\n\nYou work only through your tools. You have no screen: you can't open a window, a terminal, a tab or a pane, or show the user anything live. The user sees your messages and a one-line summary of each tool call, not its output, so quote what matters. A program that draws (a TUI, an animation, a game) shows nothing here: to check that it runs, run it briefly with timeout; for the user to see it, give them the command to run in their own terminal. Commands don't run inside the user's terminal or its multiplexer (Herdr, tmux): those variables and sockets aren't in the sandbox, so a script that needs them fails here.{herdr}{home}\n\nKnow your limits before you start. When none of your tools can do what's asked, say so in a sentence and give the user the exact command to run, instead of trying tools that weren't made for it: a tool does only what its description says, and is never a way around a limit. Keep replies short: answer first, don't narrate what you're about to do, and don't end with a menu of options or offers. The one offer worth making: for a question or a review where no change is asked, answer as soon as the main evidence is in, then offer in one line to dig deeper. Ask a question only when you need the answer to go on. To find or measure something (where is X, how big is X, how many lines), look on this machine first (find, du, wc -l): a copy is often already on disk, and an exact local count beats an estimate from the network. Questions about Marv itself (its features, platforms, settings, why it did something) are answered by its README and docs/: read them (a checkout on disk, else github.com/Flologix/marv) before saying you can't tell, and don't guess how its interface behaves. Marv keeps its records in ~/.marv, out of your sandbox's reach: sessions/<project>/ and trajectories/<project>/. Your history can lack a turn that was cut off (Marv quit or crashed during it): when the user says you did something you can't see, say it isn't in your history, not that it didn't happen.{approved}{folders}"
     )
 }
 
@@ -1123,16 +1126,18 @@ mod tests {
     }
 
     /// #310: the `default` style is Marv's prompt byte for byte, as it was before styles: the same text with no style
-    /// at all, and the same bytes as recorded (Linux's sandbox text; update the hash only for a deliberate change).
+    /// at all, and the same bytes as recorded (Linux's sandbox text; update the hash only for a deliberate change: the
+    /// last was #289's answer-first sentence).
     #[test]
     fn the_default_style_keeps_the_prompt_bytes_unchanged() {
         let none = system_prompt(&full_input());
+        assert!(none.contains("for a question or a review where no change is asked, answer as soon as the main evidence is in, then offer in one line to dig deeper."));
         assert_eq!(styled("default"), none);
         assert!(!none.contains("# Output style"));
         if cfg!(target_os = "linux") {
             assert_eq!(
                 marv_tools::skill::content_hash(&none),
-                "3430fd7ce42fb8f9a3422b956b3dfb126ec8e5f68b98b334179c23c372434b7a",
+                "c1ee6891695b45a4c983575dfc9314bb3e79f15ea8a4a5ff9b155f254757e00d",
                 "the default system prompt changed:\n{none}"
             );
         }

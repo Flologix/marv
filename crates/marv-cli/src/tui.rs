@@ -1156,6 +1156,7 @@ impl Bridge {
         init.formatter = config.formatter;
         init.compact_tokens = config.compact_tokens;
         (init.compaction, init.compact_tail_tokens) = (config.compaction, config.compact_tail_tokens);
+        init.answer_checkpoint = config.answer_checkpoint;
         // #98: the config's "approve" and this run's --approve seed the session's "always" scopes; the writable
         // folders are resolved and checked already (refused ones are in approval_problems, not here).
         init.pre_approved = s.pre_approved.clone();

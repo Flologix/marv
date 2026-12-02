@@ -1,0 +1,6 @@
+BattleSize=500
+ReinforcementWaveCount=3
+AutoSaveInterval=30
+FriendlyTroopsBannerOpacity=1
+ShowBlood=1
+CombatAIDifficulty=2

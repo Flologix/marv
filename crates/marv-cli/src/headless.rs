@@ -658,6 +658,7 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
         o.files_anywhere = true;
     }
     o.reasoning_effort = config.reasoning_effort;
+    o.answer_checkpoint = config.answer_checkpoint;
     // #310: `--style` over the config's; fixed for the run (one turn), so the prompt cache holds.
     let style = options.style.clone().or(config.style.clone());
     o.style = style.clone();
