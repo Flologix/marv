@@ -33,6 +33,7 @@ approved and how its output is treated. A tool change shows up here as a diff.
 | `memory` | write | marv | authority | no | no |
 | `plan` | read | marv | authority | no | no |
 | `ask_user` | read | user | authority | no | no |
+| `secret_request` | read | marv | authority | no | no |
 | `notify` | read | project | workspace | no | no |
 | `exit_plan` | read | user | authority | no | no |
 | `agent` | execute | subagent | workspace | no | yes |
@@ -85,6 +86,8 @@ person approved ("always" on a tainted fetch) runs without asking, in a turn wit
 | `bash {"command":"cargo fetch","network":true}` | asks | asks | every time | every time | asks | yes | network (outside) | no | - |
 | `bash {"command":"git commit -m x","git_write":true}` | asks | asks | every time | every time | asks | no | project (workspace) | no | - |
 | `bash {"command":"ls ~","sandbox":false}` | every time | every time | every time | every time | every time | yes | network (outside) | no | host |
+| `bash {"command":"./deploy.sh \"$MARV_SECRET_FLY_TOKEN\""}` | every time | every time | every time | every time | every time | no | project (workspace) | no | - |
+| `bash {"command":"flyctl deploy --access-token \"$MARV_SECRET_FLY_TOKEN\"","network":true}` | every time | every time | every time | every time | every time | yes | network (outside) | no | - |
 | `process {"action":"start","command":"npm run dev"}` | asks | asks | every time | every time | refused | no | project (workspace) | no | process |
 | `process {"action":"start","command":"npm run dev","network":true}` | asks | asks | every time | every time | refused | yes | network (outside) | no | process |
 | `process {"action":"list"}` | never | never | never | never | refused | no | project (workspace) | no | - |
@@ -96,6 +99,7 @@ person approved ("always" on a tainted fetch) runs without asking, in a turn wit
 | `memory {"action":"remove","scope":"project","text":"nextest"}` | asks | asks | every time | every time | refused | no | marv (authority) | no | - |
 | `plan {"items":[{"status":"in_progress","text":"Write the test"}]}` | never | never | never | never | refused | no | marv (authority) | no | - |
 | `ask_user {"questions":[{"header":"Database","options":[{"description":"the server","label":"Postgres"},{"description":"a file","label":"SQLite"}],"question":"Which database?"}]}` | never | never | never | never | refused | no | user (authority) | no | - |
+| `secret_request {"name":"FLY_TOKEN","purpose":"Deploy the app to Fly.io"}` | never | never | never | never | refused | no | marv (authority) | no | - |
 | `notify {"level":"done","title":"Tests pass"}` | never | never | never | never | refused | no | project (workspace) | no | - |
 | `exit_plan {"plan":"Add a cache.\n\n1. Read src/db.rs\n2. Add src/cache.rs"}` | never | never | never | never | refused | no | user (authority) | no | - |
 | `agent {"description":"find the bug","prompt":"Find it."}` | never | never | never | never | refused | no | subagent (workspace) | no | - |
@@ -112,3 +116,4 @@ the network, so its output is outside text. These calls differ:
 | `bash {"command":"cargo test"}` | asks | asks | every time | every time | asks | yes | network (outside) | no | - |
 | `bash {"command":"git commit -m x","git_write":true}` | asks | asks | every time | every time | asks | yes | network (outside) | no | - |
 | `bash {"command":"ls ~","sandbox":false}` | asks | asks | every time | every time | asks | yes | network (outside) | no | - |
+| `bash {"command":"./deploy.sh \"$MARV_SECRET_FLY_TOKEN\""}` | every time | every time | every time | every time | every time | yes | network (outside) | no | - |

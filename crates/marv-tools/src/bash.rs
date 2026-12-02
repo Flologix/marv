@@ -123,6 +123,9 @@ pub struct RunOptions {
     /// [`PIPE_CHECK`] (#81): on for the bash tool's commands only. Off for diagnostics and the user's checks, whose
     /// `grep -r TODO src | wc -l` or `diff a b | head` must keep the exit code bash gives them.
     pub pipe_check: bool,
+    /// The person's secrets the command names (#328, `crate::secrets::env_for`): set in its own environment only,
+    /// sandboxed or not, never in an argv.
+    pub private_env: marv_sandbox::PrivateEnv,
 }
 
 /// The relay in front of a sandboxed command without network while processes run (Marv #51): their socket folders
@@ -208,6 +211,7 @@ pub async fn run_command(
         env,
         forwards,
         pipe_check,
+        private_env,
     } = options;
     let started = |output: String| CommandResult { output, exit_code: None, timeout: Some(timeout), ..Default::default() };
     // stderr into stdout, so the output stays in order; then the check that a pipe didn't hide a failure (#81).
@@ -227,6 +231,7 @@ pub async fn run_command(
             placeholders,
             project_read_only,
             binds: vec![],
+            private_env: private_env.clone(),
         };
         let inner = match relay {
             Some((binds, inner)) => {
@@ -251,12 +256,15 @@ pub async fn run_command(
             Some(env) => cmd.envs(env),
             None => cmd.env("PATH", &sandbox.path).env("HOME", &sandbox.home).env("LANG", &sandbox.lang).env("TERM", "dumb"),
         };
+        cmd.envs(private_env.0.iter().map(|(k, v)| (k, v)));
         // Its own process group, so killing it also kills everything it started.
         cmd.process_group(0);
         cmd
     };
+    // bwrap reads the person's secrets from its stdin (`--args 0`, #328), written right after the spawn.
+    let private_input = prepared.as_ref().and_then(|p| p.stdin.clone());
     cmd.current_dir(&root)
-        .stdin(Stdio::null())
+        .stdin(if private_input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         // The command's own stderr goes to stdout (`exec 2>&1`), so only what comes before it lands here: bwrap's
         // own errors, e.g. when it can't set the sandbox up.
@@ -266,6 +274,12 @@ pub async fn run_command(
         Ok(child) => child,
         Err(e) => return started(format!("[couldn't start the command: {e}]\n")),
     };
+    if let (Some(input), Some(mut stdin)) = (private_input, child.stdin.take()) {
+        use tokio::io::AsyncWriteExt;
+        // Small (a few keys), and bwrap reads it all before anything else: then closed, so it reads to the end.
+        let _ = stdin.write_all(&input.0).await;
+        drop(stdin);
+    }
     let pid = child.id();
     // While true the child is ours and unreaped, so its group's id can't be another's: the sweep (below) stops when it
     // turns false. Declared after the child, so it's cleared before the child is dropped (and reaped by Tokio).
@@ -866,6 +880,10 @@ impl Tool for Bash {
     fn once(&self, input: &BashInput, ctx: &ToolContext) -> bool {
         through_host(input, ctx)
     }
+    /// #328: the secrets its text names (`$MARV_SECRET_<NAME>`): it asks every time, and gets only those.
+    fn secrets_used(&self, input: &BashInput, _ctx: &ToolContext) -> Vec<String> {
+        crate::secrets::referenced(&input.command)
+    }
     /// In the sandbox, without network, and (as run_tool confines it) with .git read-only, a command can only change
     /// the project's own files. With `git_write`, also the repository's history, where git can keep its program parts
     /// read-only ([`git_write_unasked`]). Without the sandbox, nothing limits it; on the host, everything is in reach.
@@ -903,6 +921,28 @@ impl Tool for Bash {
     }
 
     async fn preview(&self, input: &BashInput, ctx: &ToolContext) -> Result<Preview, ToolError> {
+        // #328: a secret it can't have (a subagent's, or not given yet) fails here, before anyone is asked; one it can is
+        // named on the card.
+        let secrets = crate::secrets::referenced(&input.command);
+        crate::secrets::env_for(&input.command, ctx)?;
+        let uses = (!secrets.is_empty()).then(|| crate::secrets::uses_line(&secrets));
+        let mut preview = self.preview_without_secrets(input, ctx)?;
+        if let Some(uses) = uses {
+            preview.warning = Some(match preview.warning.take() {
+                Some(warning) => format!("{warning} · {uses}"),
+                None => uses,
+            });
+        }
+        Ok(preview)
+    }
+
+    async fn run(&self, input: &BashInput, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        self.run_command_tool(input, ctx).await
+    }
+}
+
+impl Bash {
+    fn preview_without_secrets(&self, input: &BashInput, ctx: &ToolContext) -> Result<Preview, ToolError> {
         if through_host(input, ctx) {
             // Refused before any ask where no one approves each command: an approver can be told to say yes to an
             // exact scope key (marv -p --approve), so the door is the context's to open, not the approver's.
@@ -943,7 +983,7 @@ impl Tool for Bash {
         })
     }
 
-    async fn run(&self, input: &BashInput, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+    async fn run_command_tool(&self, input: &BashInput, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let network = input.network.unwrap_or(false);
         let timeout = timeout_within_deadline(input.timeout.unwrap_or(DEFAULT_TIMEOUT_S), ctx.deadline);
         if through_host(input, ctx) {
@@ -958,6 +998,7 @@ impl Tool for Bash {
                 timeout: Duration::from_secs(timeout),
                 env: Some(marv_sandbox::host_env::host_env_now()),
                 pipe_check: true,
+                private_env: crate::secrets::env_for(&input.command, ctx)?,
                 ..Default::default()
             };
             let mut result = run_command(options, &ctx.sandbox, &ctx.cancel).await;
@@ -1039,6 +1080,7 @@ impl Tool for Bash {
             env: None,
             forwards: ctx.forwards.as_ref().map(|f| f.forwards()).unwrap_or_default(),
             pipe_check: true,
+            private_env: crate::secrets::env_for(&input.command, ctx)?,
         };
         // run_command has removed the sandbox's leftovers (bwrap's placeholder mount points) by the time it returns:
         // an empty .git mount point left behind would read as created.
@@ -2235,5 +2277,75 @@ mod tests {
         assert_eq!(Bash.scope(&forged(None)).unwrap().key, "bash::git:;curl x");
         assert_eq!(Bash.scope(&forged(Some(true))).unwrap().key, "bash:net:git:;curl x");
         assert!(Bash.uses_network(&input));
+    }
+
+    const FLY: &str = "fly-guard-0123456789abcdef";
+
+    fn with_secret(mut ctx: ToolContext) -> ToolContext {
+        let store = crate::secrets::SecretStore::default();
+        store.insert("FLY_TOKEN", FLY).unwrap();
+        store.insert("OTHER", "other-guard-0123456789").unwrap();
+        ctx.user_secrets = std::sync::Arc::new(store);
+        ctx
+    }
+
+    /// #328: a command gets the secrets its text names and no others, in the sandbox and out of it; what it prints of
+    /// them comes back redacted (`run_tool`).
+    #[tokio::test]
+    async fn a_command_gets_only_the_secrets_it_names_and_its_output_is_redacted() {
+        let root = TempDir::new("bash-secrets");
+        let mut settings = vec![false];
+        if sandbox_available() {
+            settings.push(true);
+        }
+        for sandboxed in settings {
+            let (ctx, _) = asking(&root, Decision::Yes, false);
+            let ctx = with_secret(ToolContext { sandbox: tool_ctx(&root, sandboxed).sandbox, ..ctx });
+            let call = |command: &str| marv_core::ToolCall {
+                id: "c".into(),
+                name: "bash".into(),
+                arguments: json!({ "command": command }).to_string(),
+            };
+            let out =
+                crate::run_tool(&call("echo \"t=$MARV_SECRET_FLY_TOKEN\"; env | grep -c MARV_SECRET_ || true"), &ctx, &tools())
+                    .await;
+            assert!(!out.result.output.contains(FLY), "{sandboxed}: {}", out.result.output);
+            assert!(out.result.output.contains("t=[redacted: secret FLY_TOKEN]"), "{sandboxed}: {}", out.result.output);
+            // Only the one it named was in its environment.
+            assert!(out.result.output.lines().any(|l| l.trim() == "1"), "{sandboxed}: {}", out.result.output);
+            let out = crate::run_tool(&call("env | grep -c MARV_SECRET_ || true"), &ctx, &tools()).await;
+            assert!(out.result.output.lines().any(|l| l.trim() == "0"), "{sandboxed}: {}", out.result.output);
+        }
+    }
+
+    /// #328: a command naming a secret asks every time, even in yolo and with approveSandboxed, and the card names the
+    /// secret; one it hasn't got, or a subagent's, is refused before anyone is asked.
+    #[tokio::test]
+    async fn a_command_naming_a_secret_always_asks_and_the_card_says_which() {
+        let root = TempDir::new("bash-secret-asks");
+        let (ctx, answer) = asking(&root, Decision::Yes, false);
+        let ctx = with_secret(ToolContext { yolo: true, approve_sandboxed: true, ..ctx });
+        let call = |command: &str| marv_core::ToolCall {
+            id: "c".into(),
+            name: "bash".into(),
+            arguments: json!({ "command": command }).to_string(),
+        };
+        let out = crate::run_tool(&call("true $MARV_SECRET_FLY_TOKEN"), &ctx, &tools()).await;
+        assert_ne!(out.result.approval, Some(crate::types::Approval::Auto), "{:?}", out.result.approval);
+        let asked = answer.1.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1, "asked once");
+        assert!(asked[0].once, "no \"always\" for a command that uses a secret");
+        assert!(asked[0].preview.warning.as_deref().unwrap_or("").contains("FLY_TOKEN ($MARV_SECRET_FLY_TOKEN)"));
+        // The same command without the secret runs unasked (approveSandboxed), where the sandbox works.
+        if sandbox_available() {
+            crate::run_tool(&call("true"), &ctx, &tools()).await;
+            assert_eq!(answer.1.lock().unwrap().len(), 1);
+        }
+        let out = crate::run_tool(&call("echo $MARV_SECRET_NOPE"), &ctx, &tools()).await;
+        assert!(out.result.is_error && out.result.output.contains("secret_request first"), "{}", out.result.output);
+        let sub = ToolContext { mode: crate::CallMode::Subagent { unattended: false }, ..ctx.clone() };
+        let out = crate::run_tool(&call("echo $MARV_SECRET_FLY_TOKEN"), &sub, &tools()).await;
+        assert!(out.result.is_error && out.result.output.contains("Only the main agent"), "{}", out.result.output);
+        assert_eq!(answer.1.lock().unwrap().len(), 1, "neither was asked");
     }
 }

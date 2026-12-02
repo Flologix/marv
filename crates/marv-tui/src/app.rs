@@ -2700,6 +2700,7 @@ mod tests {
     fn write_request(path: &str, agent: Option<&str>) -> ApprovalRequest {
         ApprovalRequest {
             questions: None,
+            secret: None,
             reason: true,
             tool: "write_file".into(),
             label: path.into(),
@@ -3503,6 +3504,7 @@ mod tests {
             crate::view::Question { question: "Which database?".into(), header: "Database".into(), options, multi_select: false };
         ApprovalRequest {
             questions: Some(crate::view::QuestionSet { questions: vec![question], plan: None }),
+            secret: None,
             once: true,
             must_ask: true,
             ..write_request("x", None)
@@ -3533,6 +3535,32 @@ mod tests {
         h.key(ESC);
         assert!(h.frame().contains("Other: redis"), "Esc left the input, the picker stays");
         assert!(!h.calls().iter().any(|c| matches!(c, Call::Answer(2, _))));
+        h.key(ESC);
+        assert!(h.calls().contains(&Call::Answer(2, Decision::No)), "{:?}", h.calls());
+    }
+
+    /// #328: a secret the model asks for shows as a masked input in the prompt's place: what's typed or pasted is never
+    /// drawn, and it reaches the engine as the answer; Esc stops, like a no.
+    #[test]
+    fn a_secret_is_given_in_a_masked_input() {
+        let mut h = harness();
+        h.typed("deploy with my Fly token");
+        let secret = crate::view::SecretPrompt { name: "FLY_TOKEN".into(), purpose: "Deploy the app".into() };
+        let request = || ApprovalRequest { secret: Some(secret.clone()), once: true, must_ask: true, ..write_request("x", None) };
+        h.events([UiEvent::Approval { id: ApprovalId(1), request: request() }]);
+        h.arm();
+        for c in "fly-guard-".chars() {
+            h.key(KeyCode::Char(c));
+        }
+        h.app.on_event(Event::Paste("0123456789".into()), h.now);
+        let frame = h.frame();
+        assert!(frame.contains("FLY_TOKEN") && frame.contains("Deploy the app"), "{frame}");
+        assert!(!frame.contains("fly-guard") && !frame.contains("0123456789"), "{frame}");
+        h.key(ENTER);
+        let given = crate::view::SecretGiven::Value(crate::view::HiddenText("fly-guard-0123456789".into()));
+        assert_eq!(h.calls().last(), Some(&Call::Answer(1, Decision::Secret(given))));
+        h.events([UiEvent::Approval { id: ApprovalId(2), request: request() }]);
+        h.arm();
         h.key(ESC);
         assert!(h.calls().contains(&Call::Answer(2, Decision::No)), "{:?}", h.calls());
     }

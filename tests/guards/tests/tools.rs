@@ -233,6 +233,9 @@ impl marv_tools::DynTool for Probe {
     fn persists(&self, input: Input<'_>, ctx: &marv_tools::ToolContext) -> bool {
         self.0.persists(input, ctx)
     }
+    fn secrets_used(&self, input: Input<'_>, ctx: &marv_tools::ToolContext) -> Vec<String> {
+        self.0.secrets_used(input, ctx)
+    }
     async fn approve_itself(
         &self,
         input: Input<'_>,

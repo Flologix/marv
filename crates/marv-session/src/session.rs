@@ -466,6 +466,9 @@ pub struct SessionInit {
     /// Marv's own configured secrets (the provider keys: [`crate::config::configured_secrets`]), redacted from every
     /// tool result with the MCP servers' tokens (docs/SECURITY.md). Never sent, shown or saved.
     pub secrets: Vec<String>,
+    /// The person's secrets (#328, [`crate::config::user_secrets`]): kept for the session, given only to the main
+    /// agent's commands that name them, redacted from every result and from what's saved. Default: none.
+    pub user_secrets: Arc<marv_tools::secrets::SecretStore>,
     /// Where `web_search` sends a query (#302): the user's search backend and keys
     /// ([`crate::config::web_search_settings`]). Default: none configured (DuckDuckGo's page).
     pub web_search: Arc<marv_tools::web::search::SearchSettings>,
@@ -625,6 +628,7 @@ impl SessionInit {
             added: Vec::new(),
             added_store: None,
             secrets: Vec::new(),
+            user_secrets: Arc::default(),
             web_search: Arc::default(),
             approve: None,
             ask: None,
@@ -2730,6 +2734,9 @@ impl MarvSession {
         // tokens as they are now (a server added mid-session counts from its next turn).
         let mcp_secrets = init.mcp.as_ref().map(|m| crate::config::mcp_secrets(&m.configs())).unwrap_or_default();
         ctx.secrets = Arc::new(marv_core::Secrets::new(init.secrets.iter().cloned().chain(mcp_secrets)));
+        // The person's secrets (#328): one store for the session's life, so a value given in one turn is still
+        // redacted in every later one.
+        ctx.user_secrets = init.user_secrets.clone();
         // web_search's backend and keys (#302): Marv sends the query itself; the keys never reach the sandbox.
         ctx.web_search = init.web_search.clone();
         // The edit tools' check-and-write locks against other Marv processes in this folder: in the runtime folder,
@@ -7055,6 +7062,9 @@ mod turn_tests {
     async fn recovery_summaries_that_overflow_walk_down_to_the_drop_in_one_hook_call() {
         let dirs = Dirs::new();
         let store = Arc::new(TrajectoryStore::new(dirs.dir.join("t")));
+        // A window whose 35% leaves level 3 a normal budget whatever the tool definitions weigh (the estimates are
+        // scaled up to 8x for a refusal without numbers): a fixed 200k stopped fitting when a tool was added (#328).
+        let fixed = fixed_step(&scripted(&dirs, &Scripted::new(vec![]), |_| {}));
         let provider = Scripted::new(vec![
             use_tools(vec![read("c1")]),
             use_tools(vec![read("c2")]),
@@ -7064,10 +7074,7 @@ mod turn_tests {
             overflowed(),
             say("Answer."),
         ])
-        // Without the refusal's numbers the estimates scale up to the window (at most 8×), the fixed part (system
-        // prompt and tool specs) with them: a window with room for levels 0–2 after it, whatever tools are added
-        // (200k stopped being enough with #323's and #324's tools).
-        .with_context(240_000);
+        .with_context(8 * (3 * fixed + 8_000));
         let session = scripted(&dirs, &provider, |i| i.trajectories = Some(store.clone()));
         let events = collect(go(&session, "first")).await;
         assert_eq!(end_reason(&events), TurnEndReason::Done(StopReason::End));

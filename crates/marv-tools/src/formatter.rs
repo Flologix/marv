@@ -114,6 +114,7 @@ pub fn sandboxed_options(run: &FormatRun) -> RunOptions {
         forwards: Vec::new(),
         // Like the checks: the formatter's own exit code, no pipe check (#81).
         pipe_check: false,
+        private_env: marv_sandbox::PrivateEnv::default(),
     }
 }
 
@@ -791,6 +792,7 @@ pub(crate) mod testing {
                         env: None,
                         forwards: vec![],
                         pipe_check: false,
+                        private_env: marv_sandbox::PrivateEnv::default(),
                     },
                     &marv_sandbox::Sandbox::from_env(false),
                     &cancel,

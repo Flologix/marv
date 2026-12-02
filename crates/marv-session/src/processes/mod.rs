@@ -44,7 +44,7 @@ use marv_sandbox::git_guard::git_guard;
 use marv_sandbox::protected::{
     ProtectedSnapshot, created_note, nested_git_dirs, protected_snapshot, revert_created, scan_created,
 };
-use marv_sandbox::{Bind, CommandMounts, Prepared, Sandbox};
+use marv_sandbox::{Bind, CommandMounts, Prepared, PrivateEnv, Sandbox};
 use marv_tools::relay::{RelaySpec, SOCKET_DIR, SOCKET_NAME};
 use marv_tools::{ProcessForward, ProcessForwards, ProcessHost, ProcessInfo, ProcessState, StartResult, ToolError};
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -343,20 +343,22 @@ impl ProcessManager {
         let base = if label.is_empty() { "serve".to_string() } else { format!("serve-{label}") };
         let name = unique_name(&self.state(), &base.chars().take(60).collect::<String>());
         // The server only reads: the project is read-only for it.
-        self.start_with(&command, Some(&name), false, true).await
+        self.start_with(&command, Some(&name), false, true, PrivateEnv::default()).await
     }
 
     pub async fn start(&self, command: &str, name: Option<&str>, network: bool) -> Result<StartResult, ToolError> {
-        self.start_with(command, name, network, false).await
+        self.start_with(command, name, network, false, PrivateEnv::default()).await
     }
 
-    /// `start`; `project_read_only`: the process sees the project read-only (a process that only reads it: `serve`).
+    /// `start`; `project_read_only`: the process sees the project read-only (a process that only reads it: `serve`);
+    /// `env`: the person's secrets its command names (#328), in its own environment only.
     async fn start_with(
         &self,
         command: &str,
         name: Option<&str>,
         network: bool,
         project_read_only: bool,
+        env: PrivateEnv,
     ) -> Result<StartResult, ToolError> {
         let taken = {
             let state = self.state();
@@ -391,7 +393,7 @@ impl ProcessManager {
         if let Some(taken) = taken {
             self.stop(&taken).await;
         }
-        let id = self.launch(command, name, network, project_read_only)?;
+        let id = self.launch(command, name, network, project_read_only, env)?;
 
         // Up to 10 s for the first port (or the end), checked more often than the steady poll.
         let deadline = tokio::time::Instant::now() + self.shared.options.start_wait;
@@ -417,7 +419,14 @@ impl ProcessManager {
     }
 
     /// Spawns its sandbox and the tasks that watch it; its id.
-    fn launch(&self, command: &str, name: Option<&str>, network: bool, project_read_only: bool) -> Result<String, ToolError> {
+    fn launch(
+        &self,
+        command: &str,
+        name: Option<&str>,
+        network: bool,
+        project_read_only: bool,
+        env: PrivateEnv,
+    ) -> Result<String, ToolError> {
         let options = &self.shared.options;
         let root = &options.root;
         let mut state = self.state();
@@ -464,17 +473,27 @@ impl ProcessManager {
             placeholders: guard.placeholders,
             project_read_only,
             binds,
+            private_env: env,
         };
         let mut sandboxed = self.shared.sandbox.prepare(root, &mounts, &inner).map_err(ToolError::from)?;
         let protected = Some(protected_snapshot(root));
         // Only the backend's environment, never Marv's. A spawn that fails drops `sandboxed`, which cleans up.
+        // bwrap reads the person's secrets from its stdin (`--args 0`, #328): written right after the spawn.
+        let private_input = sandboxed.stdin.clone();
         let mut child = tokio::process::Command::from(sandboxed.to_command(root))
-            .stdin(std::process::Stdio::null())
+            .stdin(if private_input.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() })
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| ToolError::new(format!("Couldn't start the process: {e}")))?;
+        if let (Some(input), Some(mut stdin)) = (private_input, child.stdin.take()) {
+            // A few keys, read by bwrap before anything else; then closed (dropped), so it reads to the end.
+            tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                let _ = stdin.write_all(&input.0).await;
+            });
+        }
         let pid = child.id();
         if let Some(pid) = pid {
             lock(&RUNNING).push(pid);
@@ -798,6 +817,15 @@ async fn capture(mut stream: impl AsyncRead + Unpin, log: Arc<Mutex<Vec<u8>>>) {
 impl ProcessHost for ProcessManager {
     async fn start(&self, command: &str, name: Option<&str>, network: bool) -> Result<StartResult, ToolError> {
         ProcessManager::start(self, command, name, network).await
+    }
+    async fn start_with_env(
+        &self,
+        command: &str,
+        name: Option<&str>,
+        network: bool,
+        env: PrivateEnv,
+    ) -> Result<StartResult, ToolError> {
+        self.start_with(command, name, network, false, env).await
     }
     async fn serve(&self, dir: &Path, port: Option<u16>) -> Result<StartResult, ToolError> {
         ProcessManager::serve(self, dir, port).await

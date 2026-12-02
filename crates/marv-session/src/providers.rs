@@ -172,7 +172,7 @@ pub fn to_value(providers: &BTreeMap<String, CustomProvider>) -> Value {
 /// out), stdin closed, at most [`KEY_COMMAND_TIMEOUT`]. Its first line of output is the key.
 pub type RunKeyCommand = dyn Fn(&str) -> Result<String, String> + Send + Sync;
 
-fn run_key_command(command: &str) -> Result<String, String> {
+pub fn run_key_command(command: &str) -> Result<String, String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
     let mut child = Command::new("sh")

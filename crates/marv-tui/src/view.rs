@@ -202,6 +202,35 @@ pub struct ApprovalRequest {
     /// #305: not a yes or no but questions for the person (`ask_user`, and `exit_plan`'s choice): the panel shows a
     /// picker, answered with [`Decision::Answered`] (or `No` when dismissed).
     pub questions: Option<QuestionSet>,
+    /// #328: not a yes or no but a secret the model asked for (`secret_request`): the panel shows a masked input,
+    /// answered with [`Decision::Secret`] (or `No` when dismissed).
+    pub secret: Option<SecretPrompt>,
+}
+
+/// A secret the model asked for (#328). `purpose` is the model's words: drawn through `printable()`, labelled as its.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretPrompt {
+    pub name: String,
+    pub purpose: String,
+}
+
+/// Text that must never be shown or logged (a secret's value). `Debug` shows only that it's there.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HiddenText(pub String);
+
+impl std::fmt::Debug for HiddenText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HiddenText(…)")
+    }
+}
+
+/// What the person gave for a [`SecretPrompt`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretGiven {
+    /// Typed or pasted into the masked input.
+    Value(HiddenText),
+    /// A command they typed that prints it (`pass show fly/token`): Marv runs it once on their machine.
+    Command(String),
 }
 
 /// One choice of a [`Question`] (#305).
@@ -247,6 +276,8 @@ pub enum Decision {
     Declined(String),
     /// #305: the answers to a [`QuestionSet`], one list per question (the labels picked, or the text typed in "Other").
     Answered(Vec<Vec<String>>),
+    /// #328: the secret asked for by a [`SecretPrompt`].
+    Secret(SecretGiven),
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -17,6 +17,7 @@ pub mod apply_patch;
 pub mod ask_user;
 pub mod bash;
 pub mod diff;
+pub mod documents;
 pub mod edit_file;
 pub mod edit_match;
 pub mod exit_plan;
@@ -40,6 +41,8 @@ pub mod registry;
 pub mod relay;
 pub mod repair;
 pub mod schema_repair;
+pub mod secret_request;
+pub mod secrets;
 pub mod serve;
 pub mod shown;
 pub mod skill;
@@ -67,8 +70,8 @@ pub use types::{
     AgentHost, AgentProgress, Approval, ApprovalRequest, Approver, AskAnswer, AskRequest, Asker, BeforeChange, Checkpoint,
     Decision, DiffKind, DiffLine, DiffShown, DynTool, HookPermission, MemoryPaths, NetworkFailures, NotifyHost, NotifyLevel,
     PlanHost, PlanItem, PlanStatus, Preview, PreviewFile, ProcessForward, ProcessForwards, ProcessHost, ProcessInfo,
-    ProcessState, Question, QuestionOption, Repaired, Scope, Skill, StartResult, Tool, ToolContext, ToolError, ToolOutput,
-    ToolProgress,
+    ProcessState, Question, QuestionOption, Repaired, Scope, SecretAnswer, SecretAsk, SecretValue, Skill, StartResult, Tool,
+    ToolContext, ToolError, ToolOutput, ToolProgress,
 };
 
 #[cfg(test)]
