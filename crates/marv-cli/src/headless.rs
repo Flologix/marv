@@ -752,6 +752,9 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
     // its owner's words by default.
     builder.options.trust_project = options.trust_project.then_some(true);
     builder.options.compact_tokens = config.compact_tokens;
+    // #324: the user's own notification sinks. Nobody is at a terminal: every event goes out (no bell), and the
+    // model is offered notify (rate-limited; harmless) for a long run's milestones.
+    builder.options.notify = config.notify.clone().map(|settings| marv_session::notify::Notifier::new(settings, false));
     (builder.options.compaction, builder.options.compact_tail_tokens) = (config.compaction, config.compact_tail_tokens);
     // The mesh, when asked for (`--approve mesh:<r>` or `MARV_MESH_NAME`): otherwise a one-off `marv -p` isn't on it
     // and its model isn't offered the mesh tools. Wires are granted only for the listed receptacles, from this run's

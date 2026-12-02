@@ -342,6 +342,13 @@ pub fn project_hooks_refusal(root: &Path, user_config: &Path) -> Option<String> 
                 .to_string(),
         );
     }
+    // #324: notification sinks. A project naming a webhook would have the user's notifications sent to it.
+    if raw.get("notify").is_some() {
+        notes.push(
+            "This project's .marv/config.json sets \"notify\". Notifications go only where your own config says: ignored."
+                .to_string(),
+        );
+    }
     (!notes.is_empty()).then(|| notes.join(" "))
 }
 

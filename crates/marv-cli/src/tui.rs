@@ -1094,6 +1094,8 @@ pub struct Startup {
 /// The TUI's `SessionPort` over a [`MarvSession`].
 pub struct Bridge {
     session: MarvSession,
+    /// Notifications (#324), when the user's config names a sink: told the terminal's focus and the person's keys.
+    notifier: Option<Arc<marv_session::notify::Notifier>>,
     activity: Arc<Activity>,
     root: PathBuf,
     home: PathBuf,
@@ -1322,6 +1324,18 @@ impl Bridge {
         init.on_warning = Some(Arc::new(move |text: String| {
             let _ = on_warning.send(system(text, true));
         }));
+        // #324: notifications, from the user's own config only. The bell is the App's to write (it owns the terminal):
+        // OSC 777 where the terminal is known to take it (VTE's, foot), OSC 9 elsewhere.
+        let notifier = config.notify.clone().map(|settings| {
+            let notifier = marv_session::notify::Notifier::new(settings, true);
+            let osc777 = s.env.contains_key("VTE_VERSION") || s.env.get("TERM").is_some_and(|t| t.starts_with("foot"));
+            let bell = tx.clone();
+            notifier.set_bell(Arc::new(move |note: &marv_session::notify::Note| {
+                let _ = bell.send(UiEvent::Bell { title: note.title.clone(), body: note.body.clone(), osc777 });
+            }));
+            notifier
+        });
+        init.notify = notifier.clone();
         let session = MarvSession::new(init)?;
         let mut style_problems = s.style_problems;
         if let Some(name) = &config.style
@@ -1335,6 +1349,7 @@ impl Bridge {
         let trajectories_dir = s.trajectories.as_ref().map(|t| t.dir.join(project_key(&s.root)));
         let bridge = Arc::new(Self {
             session,
+            notifier,
             activity,
             root: s.root,
             home: s.home,
@@ -3307,6 +3322,18 @@ impl SessionPort for Port {
 
     fn keyboard_held(&self, held: bool) {
         self.0.activity.set_held(held);
+    }
+
+    fn focus(&self, focused: bool) {
+        if let Some(notifier) = &self.0.notifier {
+            notifier.set_focus(focused);
+        }
+    }
+
+    fn touched(&self) {
+        if let Some(notifier) = &self.0.notifier {
+            notifier.touched();
+        }
     }
 
     /// The processes view (ctrl+p): every process, and the selected one's last lines of output.

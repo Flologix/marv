@@ -33,6 +33,7 @@ approved and how its output is treated. A tool change shows up here as a diff.
 | `memory` | write | marv | authority | no | no |
 | `plan` | read | marv | authority | no | no |
 | `ask_user` | read | user | authority | no | no |
+| `notify` | read | project | workspace | no | no |
 | `exit_plan` | read | user | authority | no | no |
 | `agent` | execute | subagent | workspace | no | yes |
 | `recall` | read | marv | authority | no | no |
@@ -95,6 +96,7 @@ person approved ("always" on a tainted fetch) runs without asking, in a turn wit
 | `memory {"action":"remove","scope":"project","text":"nextest"}` | asks | asks | every time | every time | refused | no | marv (authority) | no | - |
 | `plan {"items":[{"status":"in_progress","text":"Write the test"}]}` | never | never | never | never | refused | no | marv (authority) | no | - |
 | `ask_user {"questions":[{"header":"Database","options":[{"description":"the server","label":"Postgres"},{"description":"a file","label":"SQLite"}],"question":"Which database?"}]}` | never | never | never | never | refused | no | user (authority) | no | - |
+| `notify {"level":"done","title":"Tests pass"}` | never | never | never | never | refused | no | project (workspace) | no | - |
 | `exit_plan {"plan":"Add a cache.\n\n1. Read src/db.rs\n2. Add src/cache.rs"}` | never | never | never | never | refused | no | user (authority) | no | - |
 | `agent {"description":"find the bug","prompt":"Find it."}` | never | never | never | never | refused | no | subagent (workspace) | no | - |
 | `agent {"description":"fix the bug","isolation":"worktree","prompt":"Fix it."}` | asks | asks | every time | every time | refused | no | subagent (workspace) | no | - |

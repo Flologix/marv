@@ -61,6 +61,31 @@ impl Default for RenderOptions {
     }
 }
 
+/// Focus reporting (DEC mode 1004): the terminal sends `ESC [ I` / `ESC [ O`, crossterm's `FocusGained`/`FocusLost`.
+pub const FOCUS_ON: &str = "\x1b[?1004h";
+pub const FOCUS_OFF: &str = "\x1b[?1004l";
+
+/// The bell sink's sequence (#324): BEL, and a desktop notification through the terminal, OSC 777 (`notify;title;body`,
+/// VTE's and foot's) or OSC 9 (iTerm2's, WezTerm's, Ghostty's, kitty's: the text alone). The text is made printable and
+/// stripped of what would end the sequence early or split its fields (`;` in OSC 777).
+pub fn bell_sequence(title: &str, body: &str, osc777: bool) -> String {
+    let safe = |t: &str, semicolons: bool| -> String {
+        marv_core::printable(t)
+            .chars()
+            .map(|c| if c.is_control() || (semicolons && c == ';') { ' ' } else { c })
+            .collect::<String>()
+            .trim()
+            .to_string()
+    };
+    let notification = if osc777 {
+        format!("\x1b]777;notify;{};{}\x07", safe(title, true), safe(body, true))
+    } else {
+        let text = [safe(title, false), safe(body, false)].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(": ");
+        format!("\x1b]9;{text}\x07")
+    };
+    format!("\x07{notification}")
+}
+
 /// Holds the terminal in raw mode (+ alternate screen, + mouse) until dropped.
 #[derive(Debug)]
 pub struct TerminalGuard {
@@ -103,12 +128,15 @@ pub fn write_enter(out: &mut impl Write, options: RenderOptions) -> io::Result<(
     }
     // Always, inline too: a paste must never type its newlines as Enter (#214).
     out.write_all(BRACKETED_PASTE_ON.as_bytes())?;
+    // #324: focus reports (`FocusGained`/`FocusLost`), for notifications that go out only while Marv isn't looked at.
+    out.write_all(FOCUS_ON.as_bytes())?;
     execute!(out, cursor::Hide)?;
     out.flush()
 }
 
 /// Writes what [`restore`] turns off: everything, whatever was on, so it's safe to call twice.
 pub fn write_restore(out: &mut impl Write) -> io::Result<()> {
+    out.write_all(FOCUS_OFF.as_bytes())?;
     out.write_all(BRACKETED_PASTE_OFF.as_bytes())?;
     out.write_all(MOUSE_OFF.as_bytes())?;
     execute!(out, cursor::Show, LeaveAlternateScreen)?;
@@ -198,6 +226,27 @@ mod tests {
         assert!(!inline.contains("\x1b[?1049h"));
         assert!(!inline.contains(MOUSE_ON));
         assert!(inline.contains(BRACKETED_PASTE_ON), "{inline:?}");
+    }
+
+    #[test]
+    fn focus_reporting_goes_on_and_off_with_the_terminal() {
+        assert!(entered(RenderOptions::default()).contains(FOCUS_ON));
+        let mut out = Vec::new();
+        write_restore(&mut out).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains(FOCUS_OFF));
+    }
+
+    #[test]
+    fn the_bell_cant_end_its_sequence_early_or_split_its_fields() {
+        let nasty = "a;b\x07c\x1b]0;title\x1b\\d\u{9c}";
+        let osc9 = bell_sequence("Done", nasty, false);
+        assert!(osc9.starts_with("\x07\x1b]9;Done: ") && osc9.ends_with('\x07'), "{osc9:?}");
+        // Exactly the opening BEL, the OSC's start and its terminator: nothing in between the text could add.
+        assert_eq!(osc9.matches('\x1b').count(), 1, "{osc9:?}");
+        assert_eq!(osc9.matches('\x07').count(), 2, "{osc9:?}");
+        let osc777 = bell_sequence("Marv; done", nasty, true);
+        assert!(osc777.starts_with("\x07\x1b]777;notify;Marv  done;"), "{osc777:?}");
+        assert_eq!(osc777.matches(';').count(), 3, "{osc777:?}");
     }
 
     #[test]

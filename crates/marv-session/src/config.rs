@@ -225,6 +225,9 @@ pub struct FileConfig {
     pub tavily_api_key: Option<String>,
     /// `webSearch` (#302): which backend web_search uses and where a SearXNG instance is.
     pub web_search: Option<WebSearchSetting>,
+    /// `notify` (#324): where Marv's notifications go (desktop, bell, webhook, ntfy) and when. Read only from this
+    /// file, the user's own: a project's never sets a sink (`hooks::project_hooks_refusal` notes and ignores it).
+    pub notify: Option<crate::notify::NotifySettings>,
     /// `style` (#310): the output style sessions start with (`crate::styles`); unset: `default`.
     pub style: Option<String>,
     /// `answerCheckpoint` (#289): tool calls with no text to the user, in a turn that changed no files, before Marv
@@ -795,6 +798,10 @@ impl FileConfig {
             .map_err(|e| problems.extend(e))
             .ok()
             .flatten();
+        let notify = crate::notify::NotifySettings::from_value(map.get("notify").unwrap_or(&Value::Null))
+            .map_err(|e| problems.extend(e))
+            .ok()
+            .flatten();
         let hooks = match map.get("hooks") {
             None | Some(Value::Null) => None,
             Some(v) => crate::hooks::Hooks::from_value(v).map_err(|e| problems.push(e)).ok(),
@@ -839,6 +846,7 @@ impl FileConfig {
             brave_api_key: string("braveApiKey", &mut problems),
             tavily_api_key: string("tavilyApiKey", &mut problems),
             web_search,
+            notify,
             style: string("style", &mut problems),
             answer_checkpoint,
         };
@@ -918,6 +926,7 @@ impl FileConfig {
         put("braveApiKey", self.brave_api_key.clone().map(Value::from));
         put("tavilyApiKey", self.tavily_api_key.clone().map(Value::from));
         put("webSearch", self.web_search.as_ref().map(WebSearchSetting::to_value));
+        put("notify", self.notify.as_ref().map(crate::notify::NotifySettings::to_value));
         Value::Object(map)
     }
 }
@@ -990,6 +999,8 @@ pub struct Config {
     pub endpoint: Option<Arc<marv_provider::endpoint::Endpoint>>,
     /// #302: where web_search sends a query ([`web_search_settings`]).
     pub web_search: marv_tools::web::search::SearchSettings,
+    /// #324: the user's notification sinks, from their own file only; `None`: no notifications (and no `notify` tool).
+    pub notify: Option<crate::notify::NotifySettings>,
 }
 
 impl Config {
@@ -1169,6 +1180,7 @@ pub fn resolve_config(file: Option<&FileConfig>, env: &Env) -> Config {
             .map(|dir| dir.join(marv_provider::chatgpt::AUTH_FILE)),
         endpoint,
         web_search: web_search_settings(file, env),
+        notify: file.and_then(|f| f.notify.clone()).filter(crate::notify::NotifySettings::has_sinks),
     }
 }
 

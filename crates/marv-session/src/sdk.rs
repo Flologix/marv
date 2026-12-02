@@ -167,6 +167,9 @@ pub struct SessionOptions {
     /// stored; `Some(false)`: never. Not trusted, the instruction files are quoted to the model as the project's data,
     /// and its skills and agent types aren't loaded.
     pub trust_project: Option<bool>,
+    /// Notifications (#324, `SessionInit::notify`): a notifier made from the user's own `"notify"` settings
+    /// (`crate::notify::Notifier::new`). Default none: an SDK session notifies nobody unless given one.
+    pub notify: Option<Arc<crate::notify::Notifier>>,
 }
 
 /// How an SDK session's notice says a project's instructions get trusted.
@@ -230,6 +233,7 @@ impl SessionBuilder {
                 herdr: None,
                 tainted_at_start: false,
                 trust_project: None,
+                notify: None,
             },
         }
     }
@@ -432,6 +436,7 @@ pub async fn create_session(options: SessionOptions) -> Result<MarvSession, Sess
     init.web_search = Arc::new(crate::config::web_search_settings(file.as_ref(), &env));
     init.approve = options.approve;
     init.ask = options.ask;
+    init.notify = options.notify;
     init.mode = options.mode;
     init.mesh = options.mesh;
     init.wire_approver = options.wire_approver;

@@ -48,12 +48,19 @@ fn the_oracles_reworded_text_matches_what_marv_rs_sends() {
     assert_eq!(marv_oracle::runner::MARV_RS_BLOCKS, [marv_session::prompt::ACCESS_HEADING]);
     let bash = system_prompt(&PromptInput { tools: vec!["read_file".into(), "bash".into()], ..Default::default() });
     assert!(bash.contains(&format!("\n\n{}\n", marv_session::prompt::ACCESS_HEADING)), "{bash}");
-    // #305: `ask_user`, named between plan and agent (the built-in order); #323: `wait`, after process (the pair just
-    // before the last).
+    // #305: `ask_user`, named between plan and agent (the built-in order); #323/#324: `wait` and `notify` taken out
+    // before it (the pairs just before the last).
     let names: Vec<String> = marv_tools::tool_specs_for(true, true, true).into_iter().map(|s| s.name).collect();
     let asks = system_prompt(&PromptInput { tools: names, ..Default::default() });
-    let (wait_listed, _) = MARV_RS_TEXT[MARV_RS_TEXT.len() - 2];
+    let (wait_listed, _) = MARV_RS_TEXT[MARV_RS_TEXT.len() - 3];
+    let (notify_listed, _) = MARV_RS_TEXT[MARV_RS_TEXT.len() - 2];
     assert!(asks.contains(", process, wait, memory,") && asks.contains(wait_listed), "{asks}");
+    assert!(asks.contains(", ask_user, notify, agent,") && asks.contains(notify_listed), "{asks}");
+    let mut unworded = asks.clone();
+    for (ours, marvs) in &MARV_RS_TEXT[MARV_RS_TEXT.len() - 3..MARV_RS_TEXT.len() - 1] {
+        unworded = unworded.replace(ours, marvs);
+    }
+    let asks = unworded;
     let (ask_listed, _) = MARV_RS_TEXT[MARV_RS_TEXT.len() - 1];
     assert!(asks.contains(ask_listed), "the last MARV_RS_TEXT isn't how the prompt names ask_user:\n{asks}");
 }

@@ -39,6 +39,7 @@ pub mod memory;
 pub mod mentions;
 pub mod mesh;
 pub mod mesh_process;
+pub mod notify;
 pub mod paths;
 pub mod permissions;
 pub mod processes;

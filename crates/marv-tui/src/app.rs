@@ -334,6 +334,8 @@ impl Turn {
 pub struct App {
     port: Arc<dyn SessionPort>,
     events: UnboundedReceiver<UiEvent>,
+    /// #324: bell-sink sequences waiting for the loop to write them between frames.
+    bells: Vec<String>,
     options: AppOptions,
     phase: Phase,
     splash: Option<Splash>,
@@ -515,6 +517,7 @@ impl App {
             spinner_visible: false,
             exit: false,
             dirty: true,
+            bells: Vec::new(),
         }
     }
 
@@ -593,6 +596,15 @@ impl App {
                         while let Ok(event) = self.events.try_recv() {
                             self.apply(event, now);
                         }
+                        // #324: the bell sink's sequences, between frames (a write in a draw would land mid-frame).
+                        if !self.bells.is_empty() {
+                            use std::io::Write as _;
+                            let mut out = io::stdout();
+                            for bell in self.bells.drain(..) {
+                                let _ = out.write_all(bell.as_bytes());
+                            }
+                            let _ = out.flush();
+                        }
                     }
                     // The engine is gone.
                     None => break,
@@ -659,7 +671,11 @@ impl App {
     pub fn on_event(&mut self, event: Event, now: Instant) {
         match event {
             // Press and repeat; releases only arrive with the kitty protocol, which isn't on.
-            Event::Key(key) if key.kind != KeyEventKind::Release => self.on_key(key, now),
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                // #324: someone's here (notifications set to `idle:<n>` count from the last key).
+                self.port.touched();
+                self.on_key(key, now)
+            }
             Event::Mouse(mouse) => {
                 if let Some(event) = crate::mouse::from_crossterm(mouse) {
                     self.on_mouse(event, now);
@@ -688,6 +704,9 @@ impl App {
                 }
             }
             Event::Resize(..) => self.dirty = true,
+            // #324: for notifications that go out only while Marv isn't looked at.
+            Event::FocusGained => self.port.focus(true),
+            Event::FocusLost => self.port.focus(false),
             _ => {}
         }
     }
@@ -992,6 +1011,10 @@ impl App {
                 self.dirty = true;
             }
             UiEvent::Exit => self.exit = true,
+            // Written by the loop between frames (`run`), never in the middle of one.
+            UiEvent::Bell { title, body, osc777 } => {
+                self.bells.push(crate::render_options::bell_sequence(&title, &body, osc777));
+            }
             // The main agent's plan call: a new list (an empty one clears it). Subagents have no plan tool.
             UiEvent::Plan(items) => {
                 self.plan = (!items.is_empty()).then_some(items);

@@ -30,6 +30,7 @@ pub mod glob;
 pub mod grep;
 pub mod guard;
 pub mod memory;
+pub mod notify;
 pub mod output;
 pub mod plan;
 pub mod process;
@@ -64,9 +65,9 @@ pub use registry::{
 pub use schema_repair::RepairMode;
 pub use types::{
     AgentHost, AgentProgress, Approval, ApprovalRequest, Approver, AskAnswer, AskRequest, Asker, BeforeChange, Checkpoint,
-    Decision, DiffKind, DiffLine, DiffShown, DynTool, MemoryPaths, NetworkFailures, PlanHost, PlanItem, PlanStatus, Preview,
-    PreviewFile, ProcessForward, ProcessForwards, ProcessHost, ProcessInfo, ProcessState, Question, QuestionOption, Repaired,
-    Scope, Skill, StartResult, Tool, ToolContext, ToolError, ToolOutput, ToolProgress,
+    Decision, DiffKind, DiffLine, DiffShown, DynTool, MemoryPaths, NetworkFailures, NotifyHost, NotifyLevel, PlanHost, PlanItem,
+    PlanStatus, Preview, PreviewFile, ProcessForward, ProcessForwards, ProcessHost, ProcessInfo, ProcessState, Question,
+    QuestionOption, Repaired, Scope, Skill, StartResult, Tool, ToolContext, ToolError, ToolOutput, ToolProgress,
 };
 
 #[cfg(test)]

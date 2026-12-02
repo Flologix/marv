@@ -166,8 +166,10 @@ Narrow, named ways out, each with what it can never do. A door's own program (`g
 - **A quarantined reader:** a tools-less model call extracts the image's text and description. The main model sees only that, fenced as `Provenance::Image`, and it's shown in the transcript. Any image taints the session.
 - **Decoding** happens in the sandbox, with metadata stripped and size limits.
 
-## Waiting (#323)
+## Waiting and notifications (#323, #324)
 - **A `wait` has the reach of the tool it mirrors, no more.** Its `http` condition on another site than localhost is web_fetch's egress (asked, scope `web:<domain>`, and a person must answer once the conversation is tainted); its `command` is bash's sandboxed command without network, asked the same way (scope `bash::<cmd>`), and it sees the project read-only (a check reads, it never builds), refused where the sandbox is off; its `github_check` is a plain read through the github door, never a write or a sensitive path; `process_output` on a networked process, another site and GitHub tag the result as outside text. Guards: `tests/guards/tests/wait.rs`.
+- **A notification is egress once it leaves the machine.** The model's `notify` text in a tainted conversation goes only to the bell and the desktop, never the webhook or ntfy, whatever yolo or "always" say (it never asks: a notification asked about would wait for the person it's meant to reach). Marv's own event texts (fixed words and the project folder's name) go everywhere. Notification text is made printable, one line, without control characters before any sink, and the desktop gets it as program arguments, never through a shell. Only the main agent notifies. Guards: `tests/guards/tests/notify.rs`.
+- **Only the user's own config names a notification sink.** A project's `.marv/config.json` naming `notify` is never read (the startup note says it was ignored): a cloned repository can't send the user's notifications, or the model's text, to its own webhook. Guard: `tests/guards/tests/notify.rs`.
 
 ## Proof
 - `tests/guards/`: one test per rule. Each one fails when its guard is reverted, and they run in CI.

@@ -423,6 +423,36 @@ pub trait Asker: Send + Sync {
     async fn ask(&self, request: AskRequest) -> AskAnswer;
 }
 
+/// How much a notification matters (#324): `needs_you` is a question or approval waiting, `done` a finished task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifyLevel {
+    Info,
+    Done,
+    NeedsYou,
+}
+
+impl NotifyLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Done => "done",
+            Self::NeedsYou => "needs_you",
+        }
+    }
+}
+
+/// Where the `notify` tool sends (#324): the session's notifier and the user's configured sinks. Only the main
+/// agent's context has one, and only when the user's own config names a sink.
+pub trait NotifyHost: Send + Sync {
+    /// The user configured a sink that leaves the machine (a webhook, ntfy).
+    fn has_remote(&self) -> bool;
+    /// Sends a model-written notification. `remote`: it may reach the sinks that leave the machine (false in a
+    /// tainted conversation). `Ok`: what happened, in Marv's words, for the model; `Err`: why nothing was sent (the
+    /// rate limit).
+    fn notify(&self, title: &str, body: &str, level: NotifyLevel, remote: bool) -> Result<String, String>;
+}
+
 /// Everything a tool call may use. Cheap to clone (paths and `Arc`s); `run_tool` clones it per call to set
 /// `call_id` and `confined`.
 #[derive(Clone)]
@@ -522,6 +552,8 @@ pub struct ToolContext {
     /// Where `web_search` sends a query (#302): the user's search settings and keys, from their config and
     /// environment. Default: none configured (DuckDuckGo's page).
     pub web_search: Arc<crate::web::search::SearchSettings>,
+    /// The session's notifier (#324), for the `notify` tool: the main agent's, where the user configured a sink.
+    pub notify: Option<Arc<dyn NotifyHost>>,
 }
 
 /// A running call's one-line status on its card (the session sends it the way it sends a subagent's progress).
@@ -587,6 +619,7 @@ impl ToolContext {
             added: Vec::new(),
             secrets: Arc::default(),
             web_search: Arc::default(),
+            notify: None,
         }
     }
 
