@@ -70,6 +70,10 @@ pub struct Usage {
     pub completion_tokens: u64,
     /// Prompt tokens served from the provider's cache, when reported.
     pub cached_tokens: Option<u64>,
+    /// Prompt tokens written to the provider's cache, when reported (#276: Anthropic bills them above the input
+    /// price). Part of `prompt_tokens`, like the cached ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
     /// USD, when the provider reports it (OpenRouter does).
     pub cost: Option<f64>,
 }
@@ -80,6 +84,10 @@ impl Usage {
         self.prompt_tokens += other.prompt_tokens;
         self.completion_tokens += other.completion_tokens;
         self.cached_tokens = match (self.cached_tokens, other.cached_tokens) {
+            (None, None) => None,
+            (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+        };
+        self.cache_write_tokens = match (self.cache_write_tokens, other.cache_write_tokens) {
             (None, None) => None,
             (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
         };
@@ -630,8 +638,20 @@ mod tests {
     #[test]
     fn usage_adds_optional_fields() {
         let mut total = Usage::default();
-        total.add(&Usage { prompt_tokens: 10, completion_tokens: 2, cached_tokens: Some(8), cost: None });
-        total.add(&Usage { prompt_tokens: 5, completion_tokens: 1, cached_tokens: None, cost: Some(0.01) });
+        total.add(&Usage {
+            prompt_tokens: 10,
+            completion_tokens: 2,
+            cached_tokens: Some(8),
+            cost: None,
+            cache_write_tokens: None,
+        });
+        total.add(&Usage {
+            prompt_tokens: 5,
+            completion_tokens: 1,
+            cached_tokens: None,
+            cost: Some(0.01),
+            cache_write_tokens: None,
+        });
         assert_eq!(total.prompt_tokens, 15);
         assert_eq!(total.cached_tokens, Some(8));
         assert_eq!(total.cost, Some(0.01));

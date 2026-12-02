@@ -2,7 +2,7 @@
 //! `src/config/config.ts` (and `providerFactory` from `src/provider/factory.ts`, which needs `resolve_config`).
 //!
 //! Two layers, later wins: `~/.marv/config.json` (validated, written 0600 because it can hold the API keys), then env
-//! vars (`OPENROUTER_API_KEY`, `ZAI_API_KEY`, `KIMI_API_KEY`, `DEEPSEEK_API_KEY`, `QWEN_API_KEY`, `MARV_MODEL`, `OLLAMA_HOST`, `MARV_MAX_STEPS`; web_search's `BRAVE_API_KEY`, `TAVILY_API_KEY`). [`FileConfig`] is what's on disk;
+//! vars (`OPENROUTER_API_KEY`, `ZAI_API_KEY`, `KIMI_API_KEY`, `DEEPSEEK_API_KEY`, `QWEN_API_KEY`, `ANTHROPIC_API_KEY`, `MARV_MODEL`, `OLLAMA_HOST`, `MARV_MAX_STEPS`; web_search's `BRAVE_API_KEY`, `TAVILY_API_KEY`). [`FileConfig`] is what's on disk;
 //! [`resolve_config`] produces the [`Config`] the app runs on.
 //!
 //! **Security (docs/SECURITY.md):** the config folder comes only from `~/.marv` or `MARV_CONFIG_DIR` *in the real
@@ -117,6 +117,14 @@ pub fn preset(kind: ProviderKind) -> Preset {
             key_url: Some("modelstudio.console.alibabacloud.com"),
             default_model: marv_provider::models::QWEN_CODING_MODELS[0].0,
         },
+        // #276: Anthropic's Messages API with the person's own key; always Anthropic's own host (`baseUrl` is ignored).
+        ProviderKind::Anthropic => Preset {
+            label: "Anthropic",
+            base_url: marv_provider::anthropic::API_BASE_URL,
+            key_env: Some("ANTHROPIC_API_KEY"),
+            key_url: Some("console.anthropic.com/settings/keys"),
+            default_model: marv_provider::anthropic::DEFAULT_MODEL,
+        },
         // #278: a GGUF file on this machine, through a llama-server Marv starts; the model is the file's path.
         ProviderKind::LlamaCpp => {
             Preset { label: "llama.cpp (local)", base_url: "", key_env: None, key_url: None, default_model: "" }
@@ -157,6 +165,8 @@ pub struct FileConfig {
     pub deepseek_api_key: Option<String>,
     /// `qwenApiKey`: the Qwen Coding Plan key (`sk-sp-…`).
     pub qwen_api_key: Option<String>,
+    /// `anthropicApiKey` (#276): the Anthropic API key (`sk-ant-…`).
+    pub anthropic_api_key: Option<String>,
     /// Overrides the preset endpoint, e.g. Ollama on another machine.
     pub base_url: Option<String>,
     pub thinking: Option<bool>,
@@ -505,6 +515,7 @@ impl FileConfig {
             ProviderKind::Kimi => self.kimi_api_key.as_deref(),
             ProviderKind::DeepSeek => self.deepseek_api_key.as_deref(),
             ProviderKind::Qwen => self.qwen_api_key.as_deref(),
+            ProviderKind::Anthropic => self.anthropic_api_key.as_deref(),
             // #275: a custom provider's key is in its own entry.
             ProviderKind::Ollama | ProviderKind::ChatGpt | ProviderKind::Custom | ProviderKind::LlamaCpp => None,
         }
@@ -518,6 +529,7 @@ impl FileConfig {
             ProviderKind::Kimi => self.kimi_api_key = Some(key),
             ProviderKind::DeepSeek => self.deepseek_api_key = Some(key),
             ProviderKind::Qwen => self.qwen_api_key = Some(key),
+            ProviderKind::Anthropic => self.anthropic_api_key = Some(key),
             ProviderKind::Ollama | ProviderKind::ChatGpt | ProviderKind::Custom | ProviderKind::LlamaCpp => {}
         }
     }
@@ -588,6 +600,9 @@ impl FileConfig {
                 custom_provider = Some(name.to_string());
                 Some(ProviderKind::Custom)
             }
+            // #276: after the user's own endpoints, so one they named "anthropic" before this provider existed keeps
+            // working.
+            Some("anthropic") => Some(ProviderKind::Anthropic),
             _ => None, // a provider Marv no longer has (or an endpoint taken out of "providers") is dropped, so setup opens
         };
         let base_url = string("baseUrl", &mut problems);
@@ -780,6 +795,7 @@ impl FileConfig {
             kimi_api_key: string("kimiApiKey", &mut problems),
             deepseek_api_key: string("deepseekApiKey", &mut problems),
             qwen_api_key: string("qwenApiKey", &mut problems),
+            anthropic_api_key: string("anthropicApiKey", &mut problems),
             base_url,
             thinking: boolean("thinking", &mut problems),
             reasoning_effort,
@@ -833,6 +849,7 @@ impl FileConfig {
         put("kimiApiKey", self.kimi_api_key.clone().map(Value::from));
         put("deepseekApiKey", self.deepseek_api_key.clone().map(Value::from));
         put("qwenApiKey", self.qwen_api_key.clone().map(Value::from));
+        put("anthropicApiKey", self.anthropic_api_key.clone().map(Value::from));
         put("baseUrl", self.base_url.clone().map(Value::from));
         put("thinking", self.thinking.map(Value::from));
         put("reasoningEffort", self.reasoning_effort.map(|e| Value::from(e.map_or("default", |e| e.as_str()))));
@@ -1070,7 +1087,8 @@ pub fn resolve_config(file: Option<&FileConfig>, env: &Env) -> Config {
                 | ProviderKind::ChatGpt
                 | ProviderKind::Kimi
                 | ProviderKind::DeepSeek
-                | ProviderKind::Qwen => preset.base_url.into(),
+                | ProviderKind::Qwen
+                | ProviderKind::Anthropic => preset.base_url.into(),
                 ProviderKind::Custom => custom.map(|(_, entry)| entry.base_url.clone()).unwrap_or_default(),
                 ProviderKind::LlamaCpp => endpoint.as_ref().map(|e| e.base_url.clone()).unwrap_or_default(),
             }),
@@ -1148,8 +1166,14 @@ pub fn needs_setup(file: Option<&FileConfig>, config: &Config) -> bool {
 /// a custom provider's key read by its `command:`, its headers' values), and web_search's keys (#302). Values too
 /// short to be keys are dropped by [`marv_core::Secrets`].
 pub fn configured_secrets(file: Option<&FileConfig>, env: &Env, config: Option<&Config>) -> Vec<String> {
-    const KINDS: [ProviderKind; 5] =
-        [ProviderKind::OpenRouter, ProviderKind::Zai, ProviderKind::Kimi, ProviderKind::DeepSeek, ProviderKind::Qwen];
+    const KINDS: [ProviderKind; 6] = [
+        ProviderKind::OpenRouter,
+        ProviderKind::Zai,
+        ProviderKind::Kimi,
+        ProviderKind::DeepSeek,
+        ProviderKind::Qwen,
+        ProviderKind::Anthropic,
+    ];
     let mut out: Vec<String> = Vec::new();
     for kind in KINDS {
         out.extend(file.and_then(|f| f.key_for(kind)).map(str::to_string));
@@ -1184,7 +1208,8 @@ pub fn provider_option_secrets(option: &ProviderOption) -> Vec<String> {
         | ProviderOption::Zai { api_key, .. }
         | ProviderOption::Kimi { api_key, .. }
         | ProviderOption::DeepSeek { api_key, .. }
-        | ProviderOption::Qwen { api_key, .. } => vec![api_key.clone()],
+        | ProviderOption::Qwen { api_key, .. }
+        | ProviderOption::Anthropic { api_key, .. } => vec![api_key.clone()],
         ProviderOption::Endpoint { endpoint, .. } => {
             endpoint.api_key.iter().cloned().chain(endpoint.headers.iter().map(|(_, v)| v.clone())).collect()
         }
@@ -1362,6 +1387,15 @@ pub fn provider_factory(
             },
             Env::new(),
         ),
+        ProviderOption::Anthropic { api_key, model } => (
+            FileConfig {
+                provider: Some(ProviderKind::Anthropic),
+                anthropic_api_key: Some(api_key),
+                model,
+                ..FileConfig::default()
+            },
+            Env::new(),
+        ),
     };
     config_factory(Config { thinking, reasoning_effort, ..resolve_config(Some(&file), &env) })
 }
@@ -1408,10 +1442,22 @@ mod tests {
             }
         }))
         .unwrap();
-        let env = env(&[("KIMI_API_KEY", "kimi-fake-env-key"), ("ACME_FAKE_KEY", "acme-fake-env-key"), ("PATH", "/usr/bin")]);
+        let env = env(&[
+            ("KIMI_API_KEY", "kimi-fake-env-key"),
+            ("ANTHROPIC_API_KEY", "sk-ant-fake-env-key"),
+            ("ACME_FAKE_KEY", "acme-fake-env-key"),
+            ("PATH", "/usr/bin"),
+        ]);
         let config = resolve_config(Some(&file), &env);
         let got = configured_secrets(Some(&file), &env, Some(&config));
-        for key in ["sk-or-v1-fake-file-key", "zai-fake-file-key", "lit-fake-key-123", "acme-fake-env-key", "kimi-fake-env-key"] {
+        for key in [
+            "sk-or-v1-fake-file-key",
+            "zai-fake-file-key",
+            "lit-fake-key-123",
+            "acme-fake-env-key",
+            "kimi-fake-env-key",
+            "sk-ant-fake-env-key",
+        ] {
             assert!(got.iter().any(|g| g == key), "{key} missing");
         }
         assert!(!got.iter().any(|g| g == "/usr/bin" || g.starts_with("command:")));
@@ -1886,6 +1932,14 @@ mod tests {
                 "QWEN_API_KEY",
                 "https://coding-intl.dashscope.aliyuncs.com/v1",
                 "qwen3.7-plus",
+            ),
+            (
+                ProviderKind::Anthropic,
+                "anthropic",
+                "anthropicApiKey",
+                "ANTHROPIC_API_KEY",
+                "https://api.anthropic.com/v1",
+                "claude-opus-5-5",
             ),
         ] {
             let f = FileConfig::from_value(&json!({"provider": id, field: "file-key", "apiKey": "sk-or"})).unwrap();

@@ -2948,7 +2948,8 @@ mod tests {
     fn shows_token_usage_and_cache_hits_in_the_status_bar() {
         let mut h = harness();
         h.typed("hi");
-        let last = Usage { prompt_tokens: 1200, completion_tokens: 30, cached_tokens: Some(1000), cost: None };
+        let last =
+            Usage { prompt_tokens: 1200, completion_tokens: 30, cached_tokens: Some(1000), cost: None, cache_write_tokens: None };
         let totals = Totals {
             requests: 1,
             prompt_tokens: 1200,

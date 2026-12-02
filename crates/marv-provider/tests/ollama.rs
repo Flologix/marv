@@ -100,7 +100,7 @@ async fn streams_thinking_and_text_then_usage_and_done() {
             ProviderEvent::TextDelta("Hel".into()),
             ProviderEvent::TextDelta("lo".into()),
             ProviderEvent::Usage(
-                Usage { prompt_tokens: 298, completion_tokens: 26, cached_tokens: None, cost: None },
+                Usage { prompt_tokens: 298, completion_tokens: 26, cached_tokens: None, cost: None, cache_write_tokens: None },
                 marv_core::ReplyEnd { finish_reason: Some("stop".into()), raw_response: None },
             ),
             ProviderEvent::Done { reason: Some("stop".into()) },

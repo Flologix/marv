@@ -11,6 +11,8 @@
 //!   documents no model list, and the plan offers a handful of models: the table is the one place to update.
 //! - Kimi Code, DeepSeek and Qwen's Coding Plan: Marv's own tables too ([`KIMI_MODELS`], [`DEEPSEEK_MODELS`],
 //!   [`QWEN_CODING_MODELS`]), for the same reason: a handful of models, and no list Marv can read without a key.
+//! - Anthropic (#276): `GET /v1/models` with the person's key, priced from Marv's table
+//!   ([`crate::anthropic::CLAUDE_MODELS`]); without a key, the table itself.
 //! - `reasoning`: "optional" can be turned off, "mandatory" can't (OpenRouter rejects trying):
 //!   `crate::reasoning_for` depends on this. An Ollama model that lists the `thinking` capability reasons (optional).
 //! - `efforts`: the reasoning levels OpenRouter says the model takes (`reasoning.supported_efforts`), so a request's
@@ -38,6 +40,8 @@ pub struct ModelInfo {
     pub price_out: Option<f64>,
     /// For input served from the provider's cache.
     pub price_cache_read: Option<f64>,
+    /// #276: for input written to the provider's cache (Anthropic bills it above the input price).
+    pub price_cache_write: Option<f64>,
     pub context: Option<u64>,
     /// Runs on this machine (Ollama).
     pub local: bool,
@@ -135,6 +139,7 @@ pub fn table_for(provider: ProviderKind) -> Option<Vec<ModelInfo>> {
         ProviderKind::OpenRouter
         | ProviderKind::Ollama
         | ProviderKind::ChatGpt
+        | ProviderKind::Anthropic
         | ProviderKind::Custom
         | ProviderKind::LlamaCpp => None,
     }
@@ -189,6 +194,7 @@ pub fn from_openrouter(data: Vec<OpenRouterModel>) -> Vec<ModelInfo> {
                 price_in: per_million(pricing.prompt.as_deref()),
                 price_out: per_million(pricing.completion.as_deref()),
                 price_cache_read: pricing.input_cache_read.as_deref().and_then(|p| per_million(Some(p))),
+                price_cache_write: None,
                 context: m.context_length,
                 local: false,
                 reasoning: m
@@ -245,6 +251,12 @@ pub async fn list_models_with(
         ProviderKind::Zai | ProviderKind::Kimi | ProviderKind::DeepSeek | ProviderKind::Qwen => {
             Ok(table_for(provider).unwrap_or_default())
         }
+        // #276: the models the key can use (`GET /v1/models`, always on Anthropic's own API: the key goes nowhere
+        // else), with Marv's prices; before a key is entered (setup asks for the model first), Marv's own table.
+        ProviderKind::Anthropic => match api_key.filter(|k| !k.trim().is_empty()) {
+            Some(key) => crate::anthropic::list_models(client, crate::anthropic::API_BASE_URL, Some(key), &[]).await,
+            None => Ok(crate::anthropic::known_models()),
+        },
         // #159: the signed-in account's models (`api_key` is the sign-in's access token): the entries listed for
         // display, by slug.
         ProviderKind::ChatGpt => {

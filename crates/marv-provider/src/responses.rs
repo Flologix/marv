@@ -443,6 +443,7 @@ impl ReplyAssembler {
                 prompt_tokens: u.input_tokens,
                 completion_tokens: u.output_tokens,
                 cached_tokens: u.input_tokens_details.as_ref().and_then(|d| d.cached_tokens),
+                cache_write_tokens: None,
                 cost: None,
             });
         }
@@ -932,7 +933,13 @@ mod tests {
                 ProviderEvent::TextDelta("Hel".into()),
                 ProviderEvent::TextDelta("lo".into()),
                 ProviderEvent::Usage(
-                    Usage { prompt_tokens: 100, completion_tokens: 5, cached_tokens: Some(80), cost: None },
+                    Usage {
+                        prompt_tokens: 100,
+                        completion_tokens: 5,
+                        cached_tokens: Some(80),
+                        cost: None,
+                        cache_write_tokens: None
+                    },
                     ReplyEnd { finish_reason: Some("stop".into()), raw_response: None }
                 ),
                 ProviderEvent::Done { reason: Some("stop".into()) },

@@ -4509,7 +4509,7 @@ mod tests {
         let s = session(|_| {}).unwrap();
         let factory = s.state().factory.clone();
         s.count(
-            &Usage { prompt_tokens: 900, completion_tokens: 10, cached_tokens: None, cost: Some(0.01) },
+            &Usage { prompt_tokens: 900, completion_tokens: 10, cached_tokens: None, cost: Some(0.01), cache_write_tokens: None },
             factory.as_ref(),
             None,
             None,
@@ -4517,12 +4517,14 @@ mod tests {
         assert_eq!(s.usage().totals.requests, 1);
         // Per model: the turn's own model, then a subagent whose type named another one (counted under that name).
         let own = factory.model().to_string();
-        let usage = Usage { prompt_tokens: 10, completion_tokens: 1, cached_tokens: None, cost: Some(0.5) };
+        let usage =
+            Usage { prompt_tokens: 10, completion_tokens: 1, cached_tokens: None, cost: Some(0.5), cache_write_tokens: None };
         s.count(&usage, factory.as_ref(), None, Some("other/model"));
         let totals = s.usage().totals;
         assert_eq!((totals.requests, totals.models[&own].requests, totals.models["other/model"].requests), (2, 1, 1));
         assert_eq!(totals.models["other/model"].cost, Some(0.5));
-        s.state().last = Some(Usage { prompt_tokens: 900, completion_tokens: 10, cached_tokens: None, cost: None });
+        s.state().last =
+            Some(Usage { prompt_tokens: 900, completion_tokens: 10, cached_tokens: None, cost: None, cache_write_tokens: None });
         assert!(s.nearly_full());
     }
 
@@ -4530,7 +4532,8 @@ mod tests {
     #[test]
     fn compact_tokens_compacts_before_the_window_would() {
         let used = |s: &MarvSession, prompt_tokens| {
-            s.state().last = Some(Usage { prompt_tokens, completion_tokens: 0, cached_tokens: None, cost: None });
+            s.state().last =
+                Some(Usage { prompt_tokens, completion_tokens: 0, cached_tokens: None, cost: None, cache_write_tokens: None });
             s.nearly_full()
         };
         // The window (1000, so 850) comes first with the default 100k.
@@ -4564,7 +4567,8 @@ mod tests {
     #[test]
     fn plan_models_have_a_window_so_compaction_can_fire() {
         let used = |s: &MarvSession, prompt_tokens| {
-            s.state().last = Some(Usage { prompt_tokens, completion_tokens: 0, cached_tokens: None, cost: None });
+            s.state().last =
+                Some(Usage { prompt_tokens, completion_tokens: 0, cached_tokens: None, cost: None, cache_write_tokens: None });
             s.nearly_full()
         };
         let chatgpt = |model: &str| {
@@ -4752,7 +4756,10 @@ mod turn_tests {
         call(id, "read_file", serde_json::json!({ "path": id }))
     }
     fn used(prompt_tokens: u64) -> ProviderEvent {
-        ProviderEvent::Usage(Usage { prompt_tokens, completion_tokens: 0, cached_tokens: None, cost: None }, ReplyEnd::default())
+        ProviderEvent::Usage(
+            Usage { prompt_tokens, completion_tokens: 0, cached_tokens: None, cost: None, cache_write_tokens: None },
+            ReplyEnd::default(),
+        )
     }
     fn text_of(turn: &ChatTurn) -> &str {
         match turn {
@@ -5162,7 +5169,7 @@ mod turn_tests {
     async fn usage_adds_up_and_the_last_requests_size_is_kept() {
         let dirs = Dirs::new();
         let mut events = vec![ProviderEvent::Usage(
-            Usage { prompt_tokens: 100, completion_tokens: 20, cached_tokens: None, cost: None },
+            Usage { prompt_tokens: 100, completion_tokens: 20, cached_tokens: None, cost: None, cache_write_tokens: None },
             ReplyEnd::default(),
         )];
         events.extend(say("Hi."));
@@ -6651,7 +6658,7 @@ mod turn_tests {
         let provider = Scripted::new(vec![
             with(
                 ProviderEvent::Usage(
-                    Usage { prompt_tokens: 100, completion_tokens: 5, cached_tokens: None, cost: None },
+                    Usage { prompt_tokens: 100, completion_tokens: 5, cached_tokens: None, cost: None, cache_write_tokens: None },
                     ReplyEnd { finish_reason: Some("stop".into()), raw_response: None },
                 ),
                 vec![ProviderEvent::TextDelta("Both modes work. Now let me look at issue #7 and comment:".into())],
@@ -7183,7 +7190,13 @@ mod turn_tests {
                     .unwrap();
             }
             let mut events = vec![ProviderEvent::Usage(
-                Usage { prompt_tokens: 1_000_000, completion_tokens: 500_000, cached_tokens: None, cost: None },
+                Usage {
+                    prompt_tokens: 1_000_000,
+                    completion_tokens: 500_000,
+                    cached_tokens: None,
+                    cost: None,
+                    cache_write_tokens: None,
+                },
                 ReplyEnd::default(),
             )];
             events.extend(say("Hi."));
