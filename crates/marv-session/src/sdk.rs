@@ -105,7 +105,7 @@ pub struct SessionOptions {
     /// Whether gh is there and logged in, when the caller already asked (`marv -p` asks before it joins the mesh);
     /// None: asked here, when `github` is set.
     pub github_known: Option<bool>,
-    /// Offer `web_fetch` (`SessionInit::web`). Default true; `marv -p` turns it off when nothing approves the web
+    /// Offer `web_fetch` and `web_search` (`SessionInit::web`). Default true; `marv -p` turns it off when nothing approves the web
     /// scope, since every fetch would be refused there.
     pub web: bool,
     pub yolo: bool,
@@ -402,6 +402,8 @@ pub async fn create_session(options: SessionOptions) -> Result<MarvSession, Sess
     let file = crate::config::ConfigStore::new(&config_dir).load().ok().flatten();
     init.secrets = crate::config::configured_secrets(file.as_ref(), &env, None);
     init.secrets.extend(given_key);
+    // Where web_search goes (#302), from the same file and environment; its keys are among the secrets above.
+    init.web_search = Arc::new(crate::config::web_search_settings(file.as_ref(), &env));
     init.approve = options.approve;
     init.mesh = options.mesh;
     init.wire_approver = options.wire_approver;

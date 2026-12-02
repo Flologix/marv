@@ -22,6 +22,7 @@ approved and how its output is treated. A tool change shows up here as a diff.
 | `glob` | read | project | workspace | no | no |
 | `grep` | read | project | workspace | no | no |
 | `web_fetch` | egress | web | outside | no | no |
+| `web_search` | egress | web | outside | no | no |
 | `github` | read | github | outside | no | no |
 | `skill` | read | project | workspace | no | no |
 | `edit_file` | write | project | workspace | yes | no |
@@ -68,6 +69,7 @@ person approved ("always" on a tainted fetch) runs without asking, in a turn wit
 | `grep {"pattern":"fn main"}` | never | never | never | never | never | no | project (workspace) | no | - |
 | `web_fetch {"url":"https://example.com/"}` | asks | asks | every time | every time | asks | yes | web (outside) | no | - |
 | `web_fetch {"offset":2000,"url":"https://example.com/"}` | asks | asks | every time | every time | asks | yes | web (outside) | no | - |
+| `web_search {"query":"ripgrep latest release"}` | never | never | every time | every time | never | yes | web (outside) | no | - |
 | `github {"args":["issue","list"]}` | never | never | never | never | never | no | github (outside) | no | github |
 | `github {"args":["api","repos/o/r/actions/secrets"]}` | every time | every time | every time | every time | every time | yes | github (outside) | no | github |
 | `github {"args":["issue","comment","1","--body","done"]}` | asks | asks | every time | every time | asks | yes | github (outside) | no | github |

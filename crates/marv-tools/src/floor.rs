@@ -111,7 +111,7 @@ pub fn approval_floor(tool: &dyn DynTool, input: &(dyn std::any::Any + Send + Sy
     if !offered_in_mode(tool.name(), ctx.mode) {
         return Floor::Refused;
     }
-    if !tool.needs_approval(input).unwrap_or(tool.kind() != ToolKind::Read) {
+    if !tool.needs_approval(input, ctx).unwrap_or(tool.kind() != ToolKind::Read) {
         return Floor::NeverAsks;
     }
     if asked_every_time(tool, input, ctx) { Floor::AsksEveryTime } else { Floor::Asks }

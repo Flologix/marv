@@ -46,6 +46,7 @@ pub mod table;
 pub mod types;
 pub mod web;
 pub mod web_fetch;
+pub mod web_search;
 pub mod write_file;
 
 pub use file_versions::FileVersions;

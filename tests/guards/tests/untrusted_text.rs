@@ -60,7 +60,7 @@ impl marv_tools::Tool for Declares {
 async fn every_tool_declares_a_source_class() {
     for tool in builtin_tools() {
         let expected = match tool.name() {
-            "web_fetch" | "github" => SourceClass::Outside,
+            "web_fetch" | "web_search" | "github" => SourceClass::Outside,
             "read_file" | "glob" | "grep" | "edit_file" | "write_file" | "bash" | "process" | "skill" | "agent" => {
                 SourceClass::Workspace
             }

@@ -12,3 +12,4 @@ memory
 plan
 agent
 recall
+web_search

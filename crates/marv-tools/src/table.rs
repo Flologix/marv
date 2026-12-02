@@ -47,6 +47,7 @@ pub fn examples() -> Vec<Example> {
         ex("grep", json!({"pattern": "fn main"})),
         ex("web_fetch", json!({"url": "https://example.com/"})),
         ex("web_fetch", json!({"url": "https://example.com/", "offset": 2000})),
+        ex("web_search", json!({"query": "ripgrep latest release"})),
         ex("github", json!({"args": ["issue", "list"]})),
         ex("github", json!({"args": ["api", "repos/o/r/actions/secrets"]})),
         ex("github", json!({"args": ["issue", "comment", "1", "--body", "done"]})),

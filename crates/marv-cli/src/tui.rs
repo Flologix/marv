@@ -1135,6 +1135,8 @@ impl Bridge {
         init.mcp = s.mcp.clone();
         // Marv's own keys, redacted from every tool result (docs/SECURITY.md; the MCP servers' tokens are added per turn).
         init.secrets = marv_session::config::configured_secrets(s.file.as_ref(), &s.env, Some(&config));
+        // Where web_search goes (#302); its keys are among the secrets above.
+        init.web_search = Arc::new(config.web_search.clone());
         // The CLI started them, so the CLI closes them (on the way out).
         init.owns_mcp = false;
         init.approve = Some(Arc::new(TuiApprover(activity.clone())));

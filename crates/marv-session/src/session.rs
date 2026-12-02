@@ -84,6 +84,8 @@ pub const BUSY: &str = "Marv is working on a turn: wait for it to end, or interr
 pub const CLOSED: &str = "This session is closed.";
 /// `send_now()` with no turn to deliver to.
 pub const NOT_RUNNING: &str = "No turn is running: send it as a message instead.";
+/// The built-in tools `SessionInit::web` switches on and off together (#302).
+pub const WEB_TOOLS: [&str; 2] = ["web_fetch", "web_search"];
 
 /// What a turn is doing between the model's replies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -383,6 +385,9 @@ pub struct SessionInit {
     /// Marv's own configured secrets (the provider keys: [`crate::config::configured_secrets`]), redacted from every
     /// tool result with the MCP servers' tokens (docs/SECURITY.md). Never sent, shown or saved.
     pub secrets: Vec<String>,
+    /// Where `web_search` sends a query (#302): the user's search backend and keys
+    /// ([`crate::config::web_search_settings`]). Default: none configured (DuckDuckGo's page).
+    pub web_search: Arc<marv_tools::web::search::SearchSettings>,
     /// Asked for every call that needs a yes; without it only what yolo vouches for runs. Wrapped by the session
     /// (`SessionApprover`): "always" scopes, `must_ask`, a stop answers "no".
     pub approve: Option<Arc<dyn Approver>>,
@@ -424,7 +429,7 @@ pub struct SessionInit {
     /// exists, since the tool list is fixed for the session (the prompt cache). Default false. Subagents get it for
     /// reads only.
     pub github: bool,
-    /// Offer `web_fetch`. Default true. `marv -p` turns it off when nothing approves the `web` scope (no `--approve
+    /// Offer `web_fetch` and `web_search` (#302). Default true. `marv -p` turns it off when nothing approves the `web` scope (no `--approve
     /// web`, no config `"approve": ["web"]`): there every fetch would be refused, and each try costs the model a step
     /// (10 refused fetches of the upstream fix in 6 SWE-bench instances in a benchmark run). Decided once, before
     /// the session exists: the tool list is fixed for the session (the prompt cache). Subagents follow it.
@@ -516,6 +521,7 @@ impl SessionInit {
             deadline: None,
             files_anywhere: false,
             secrets: Vec::new(),
+            web_search: Arc::default(),
             approve: None,
             max_steps: None,
             plan: true,
@@ -1223,8 +1229,9 @@ impl MarvSession {
             specs = specs.into_iter().map(marv_tools::bash::unsandboxed_spec).collect();
         }
         specs.retain(|s| process_on || s.name != "process");
-        // web_fetch only where a fetch can be approved (`marv -p` without the web scope leaves it out); fixed here.
-        specs.retain(|s| init.web || s.name != "web_fetch");
+        // web_fetch only where a fetch can be approved (`marv -p` without the web scope leaves it out), and web_search
+        // with it (#302: one web switch; a search's results lead to fetches); fixed here.
+        specs.retain(|s| init.web || !WEB_TOOLS.contains(&s.name.as_str()));
         specs.extend(init.tools.iter().map(|t| t.spec()));
         // The Herdr door (#74), after the caller's tools: fixed for the session (the cache).
         if let Some(setup) = &init.herdr {
@@ -2115,6 +2122,8 @@ impl MarvSession {
         // tokens as they are now (a server added mid-session counts from its next turn).
         let mcp_secrets = init.mcp.as_ref().map(|m| crate::config::mcp_secrets(&m.configs())).unwrap_or_default();
         ctx.secrets = Arc::new(marv_core::Secrets::new(init.secrets.iter().cloned().chain(mcp_secrets)));
+        // web_search's backend and keys (#302): Marv sends the query itself; the keys never reach the sandbox.
+        ctx.web_search = init.web_search.clone();
         // The edit tools' check-and-write locks against other Marv processes in this folder: in the runtime folder,
         // else in Marv's own folder (`file_locks_dir`); with neither, within this process only.
         ctx.file_locks = marv_sandbox::runtime_dir_for(&marv_sandbox::runtime_env(), Some(&init.root))
@@ -2785,7 +2794,7 @@ impl MarvSession {
                 fenced(text).unwrap_or(match name.as_str() {
                     // As `SavedSession::taint_sources` reads an old file: GitHub's text is GitHub's (a networked
                     // command's output carries its own `network` fence, read above).
-                    "web_fetch" | "agent" => Provenance::Web,
+                    "web_fetch" | "web_search" | "agent" => Provenance::Web,
                     "github" => Provenance::Github,
                     n if n.starts_with("mcp") => Provenance::Mcp,
                     n if n.starts_with("mesh") || n.starts_with("radio") => Provenance::Mesh,
@@ -4036,7 +4045,7 @@ impl MarvSession {
                 (init.plan || t.name() != "plan")
                     && (self.inner.process_on || t.name() != "process")
                     && (init.github || t.name() != "github")
-                    && (init.web || t.name() != "web_fetch")
+                    && (init.web || !WEB_TOOLS.contains(&t.name()))
             })
             .cloned()
             .collect();
@@ -7382,7 +7391,7 @@ mod turn_tests {
         collect(go(&session, "one")).await;
         collect(go(&session, "two")).await;
         let requests = provider.requests();
-        assert!(requests.iter().all(|r| !r.1.tools.iter().any(|t| t.name == "web_fetch")));
+        assert!(requests.iter().all(|r| !r.1.tools.iter().any(|t| WEB_TOOLS.contains(&t.name.as_str()))));
         assert_eq!(requests[0].1.tools, requests[2].1.tools, "the tool list is fixed for the session");
         assert!(!requests[0].1.system.as_deref().unwrap().contains("# Web"));
         let answer = requests[1].0.iter().find_map(|t| match t {
@@ -7398,6 +7407,11 @@ mod turn_tests {
         let options = &with.requests()[0].1;
         assert!(options.tools.iter().any(|t| t.name == "web_fetch"));
         assert!(options.system.as_deref().unwrap().contains("# Web"));
+        // web_search with it (#302), right after it, and the sentence that sends a search on to web_fetch.
+        let names: Vec<&str> = options.tools.iter().map(|t| t.name.as_str()).collect();
+        let fetch = names.iter().position(|n| *n == "web_fetch").unwrap();
+        assert_eq!(names.get(fetch + 1), Some(&"web_search"), "{names:?}");
+        assert!(options.system.as_deref().unwrap().contains(crate::prompt::WEB_SEARCH_SENTENCE));
     }
 
     /// A door of any kind, as the github and host doors are: it asks, once.
