@@ -439,6 +439,15 @@ pub struct HeadlessOptions {
     pub time_limit: Option<u64>,
     /// `--style` (#310): the output style for this run, over the config's `style`.
     pub style: Option<String>,
+    /// `--answer-checkpoint` (#289), over the config's `answerCheckpoint`.
+    pub answer_checkpoint: Option<u32>,
+}
+
+/// #289: the answer checkpoint for `marv -p`: the flag, else the config's `answerCheckpoint`, else off. Unattended runs
+/// (Terminal-Bench tasks are often all bash) would get a misleading "answer the user now" nudge; only an explicit
+/// setting turns it on here.
+pub fn headless_answer_checkpoint(flag: Option<u32>, config: Option<u32>) -> u32 {
+    flag.or(config).unwrap_or(0)
 }
 
 /// Runs one headless turn and writes the result to stdout. Returns the exit code.
@@ -658,7 +667,7 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
         o.files_anywhere = true;
     }
     o.reasoning_effort = config.reasoning_effort;
-    o.answer_checkpoint = config.answer_checkpoint;
+    o.answer_checkpoint = headless_answer_checkpoint(options.answer_checkpoint, config.answer_checkpoint);
     // #310: `--style` over the config's; fixed for the run (one turn), so the prompt cache holds.
     let style = options.style.clone().or(config.style.clone());
     o.style = style.clone();
@@ -988,6 +997,14 @@ mod tests {
         for kind in [OpenRouter, Ollama, Zai, ChatGpt, Kimi, DeepSeek] {
             assert_eq!(headless_refusal(kind), None, "{kind:?}");
         }
+    }
+
+    #[test]
+    fn the_answer_checkpoint_is_off_in_marv_p_unless_set() {
+        assert_eq!(headless_answer_checkpoint(None, None), 0);
+        assert_eq!(headless_answer_checkpoint(None, Some(12)), 12);
+        assert_eq!(headless_answer_checkpoint(Some(5), Some(12)), 5);
+        assert_eq!(headless_answer_checkpoint(Some(0), Some(12)), 0);
     }
 
     #[test]

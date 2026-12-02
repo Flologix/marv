@@ -212,7 +212,7 @@ pub struct FileConfig {
     /// `style` (#310): the output style sessions start with (`crate::styles`); unset: `default`.
     pub style: Option<String>,
     /// `answerCheckpoint` (#289): tool calls with no text to the user, in a turn that changed no files, before Marv
-    /// tells the model to answer if it can (once a turn); `0`: never. Unset: `marv_agent::agent::DEFAULT_ANSWER_CHECKPOINT`.
+    /// tells the model to answer if it can (once a turn); `0`: never. Unset: the TUI's 12, `marv -p`'s off.
     pub answer_checkpoint: Option<u32>,
 }
 
@@ -867,8 +867,10 @@ pub struct Config {
     pub herdr_peers: u32,
     /// `style` (#310): the output style sessions start with; `None`: `default`.
     pub style: Option<String>,
-    /// `answerCheckpoint` (#289): the main agent's answer checkpoint; 0: off.
-    pub answer_checkpoint: u32,
+    /// `answerCheckpoint` (#289) when the file sets it; 0: off. Unset, each front end picks its own: the TUI
+    /// `marv_agent::agent::DEFAULT_ANSWER_CHECKPOINT` (a person is waiting for the answer), `marv -p` off (unattended
+    /// runs such as Terminal-Bench are often all bash, where an "answer now" nudge would mislead).
+    pub answer_checkpoint: Option<u32>,
     /// #159: the ChatGPT sign-in's token file, `chatgpt.json` in the config folder (`MARV_CONFIG_DIR`, else
     /// `$HOME/.marv`); `None` when the environment names neither.
     pub auth_file: Option<PathBuf>,
@@ -1046,7 +1048,7 @@ pub fn resolve_config(file: Option<&FileConfig>, env: &Env) -> Config {
         radio_titles: file.and_then(|f| f.mesh_radio).is_none_or(|r| r.titles),
         herdr_peers: file.and_then(|f| f.herdr_peers).unwrap_or(DEFAULT_HERDR_PEERS),
         style: file.and_then(|f| f.style.clone()).filter(|s| !s.trim().is_empty()),
-        answer_checkpoint: file.and_then(|f| f.answer_checkpoint).unwrap_or(marv_agent::agent::DEFAULT_ANSWER_CHECKPOINT),
+        answer_checkpoint: file.and_then(|f| f.answer_checkpoint),
         auth_file: env
             .get("MARV_CONFIG_DIR")
             .map(PathBuf::from)
@@ -1654,13 +1656,14 @@ mod tests {
         assert!(FileConfig::from_value(&json!({ "compactTailTokens": -1 })).unwrap_err().contains("compactTailTokens"));
     }
 
-    /// #289: `answerCheckpoint` defaults to 12, 0 turns it off, anything but a whole number is a problem.
+    /// #289: `answerCheckpoint` is unset unless the file sets it (the front ends pick the default), 0 turns it off,
+    /// anything but a whole number is a problem.
     #[test]
     fn answer_checkpoint_is_read_and_written() {
-        assert_eq!(resolve_config(None, &Env::new()).answer_checkpoint, 12);
+        assert_eq!(resolve_config(None, &Env::new()).answer_checkpoint, None);
         let file = FileConfig::from_value(&json!({ "answerCheckpoint": 0 })).unwrap();
         assert_eq!(file.to_value()["answerCheckpoint"], json!(0));
-        assert_eq!(resolve_config(Some(&file), &Env::new()).answer_checkpoint, 0);
+        assert_eq!(resolve_config(Some(&file), &Env::new()).answer_checkpoint, Some(0));
         for bad in [json!(-1), json!("lots"), json!(2.5)] {
             assert!(FileConfig::from_value(&json!({ "answerCheckpoint": bad })).unwrap_err().contains("answerCheckpoint"));
         }

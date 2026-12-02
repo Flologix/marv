@@ -170,7 +170,8 @@
 //!   own text stays Marv's (`Use offset=N to read more.` ends every truncated page already).
 //! - **Answer checkpoint** (marv-rs, #289): asked to "check my config", a model ran 32 commands over three minutes and
 //!   never replied, each step adding evidence that didn't change the answer. With `answer_checkpoint` N (the session's
-//!   main agent: [`DEFAULT_ANSWER_CHECKPOINT`], config `answerCheckpoint`, 0 off), once N calls have run since the
+//!   main agent in the TUI: [`DEFAULT_ANSWER_CHECKPOINT`]; `marv -p` and the SDK: off unless `answerCheckpoint` or
+//!   `--answer-checkpoint` sets it, since unattended runs are often all bash; 0 off), once N calls have run since the
 //!   model last wrote text to the user, in a turn that changed no files, [`answer_checkpoint_note`] goes into the
 //!   history once a turn, after the step's `after_step` note. It's appended like every note (the system prompt is
 //!   untouched), so the cache holds. A turn whose calls changed a file (`ToolRun::changed`) is doing a task, not

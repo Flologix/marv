@@ -85,7 +85,8 @@ pub struct SessionOptions {
     pub compaction: marv_agent::compact::Version,
     /// `compactTailTokens` (#63): v2's verbatim tail; `None`: the default.
     pub compact_tail_tokens: Option<u64>,
-    /// `answerCheckpoint` (#289): see `SessionInit::answer_checkpoint`; 0: off.
+    /// `answerCheckpoint` (#289): see `SessionInit::answer_checkpoint`. Default 0 (off): a library session, like
+    /// `marv -p`, usually runs unattended, where the nudge to answer the user misleads.
     pub answer_checkpoint: u32,
     /// The formatter the edit tools run after a change (#67). Default on (detect from the project's config).
     pub formatter: FormatterSetting,
@@ -189,7 +190,7 @@ impl SessionBuilder {
                 compact_tokens: Some(crate::config::DEFAULT_COMPACT_TOKENS),
                 compaction: marv_agent::compact::Version::V1,
                 compact_tail_tokens: None,
-                answer_checkpoint: marv_agent::agent::DEFAULT_ANSWER_CHECKPOINT,
+                answer_checkpoint: 0,
                 formatter: FormatterSetting::Auto,
                 checkpoints: true,
                 mcp_tools: McpToolsSetting::Auto,
