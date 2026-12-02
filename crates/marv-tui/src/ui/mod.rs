@@ -21,6 +21,7 @@ pub mod question_picker;
 pub mod radio_view;
 pub mod rewind_picker;
 pub mod scroll_view;
+pub mod secret_input;
 pub mod select;
 pub mod session_picker;
 pub mod setup;

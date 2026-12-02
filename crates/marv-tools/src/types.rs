@@ -230,6 +230,17 @@ pub struct StartResult {
 #[async_trait]
 pub trait ProcessHost: Send + Sync {
     async fn start(&self, command: &str, name: Option<&str>, network: bool) -> Result<StartResult, ToolError>;
+    /// `start`, with the person's secrets its command names (#328) in its own environment only. Default: refused (a
+    /// host that can't keep them out of an argv).
+    async fn start_with_env(
+        &self,
+        _command: &str,
+        _name: Option<&str>,
+        _network: bool,
+        _env: marv_sandbox::PrivateEnv,
+    ) -> Result<StartResult, ToolError> {
+        Err(ToolError::new("This session can't give secrets to a background process."))
+    }
     /// Its last `lines` lines of output (at most `MAX_LOG_LINES`).
     fn logs(&self, name: &str, lines: usize) -> Result<String, ToolError>;
     /// Stops it and forgets it; false when there's none of that name.
@@ -421,6 +432,42 @@ pub enum AskAnswer {
 #[async_trait]
 pub trait Asker: Send + Sync {
     async fn ask(&self, request: AskRequest) -> AskAnswer;
+    /// #328: asks the person for a secret's value (`secret_request`): the TUI's masked input, or a command they type
+    /// that prints it. Default: nobody can give one here (`marv -p`, an SDK client).
+    async fn secret(&self, _request: SecretAsk) -> SecretAnswer {
+        SecretAnswer::Unavailable(crate::ask_user::NO_ONE_TO_ASK.into())
+    }
+}
+
+/// What [`Asker::secret`] puts to the person (#328). `purpose` is the model's words: shown through `printable()`, and
+/// as the model's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretAsk {
+    pub name: String,
+    pub purpose: String,
+}
+
+/// A secret's value in transit from the person to the session's store. `Debug` never shows it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretValue(pub String);
+
+impl std::fmt::Debug for SecretValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretValue(…)")
+    }
+}
+
+/// The person's answer to a [`SecretAsk`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretAnswer {
+    /// Typed or pasted into the masked input.
+    Value(SecretValue),
+    /// A command the person typed (and so chose) that prints it: run once on the host, its first line kept.
+    Command(String),
+    /// Nobody can answer here: why, for the model.
+    Unavailable(String),
+    /// Esc, or the turn was stopped: declined, and the run stops.
+    Dismissed,
 }
 
 /// Everything a tool call may use. Cheap to clone (paths and `Arc`s); `run_tool` clones it per call to set
@@ -519,6 +566,10 @@ pub struct ToolContext {
     /// Marv's own configured secrets (the provider keys, MCP servers' tokens): `run_tool` takes them out of every result
     /// (docs/SECURITY.md). The session fills it; empty: nothing is redacted.
     pub secrets: Arc<marv_core::Secrets>,
+    /// The person's secrets (#328, [`crate::secrets`]): the session's, shared with its subagents. `run_tool` takes
+    /// their values out of every result like [`Self::secrets`]; only the main agent's bash and process commands that
+    /// name one get it. Default: none.
+    pub user_secrets: Arc<crate::secrets::SecretStore>,
     /// Where `web_search` sends a query (#302): the user's search settings and keys, from their config and
     /// environment. Default: none configured (DuckDuckGo's page).
     pub web_search: Arc<crate::web::search::SearchSettings>,
@@ -605,6 +656,7 @@ impl ToolContext {
             files_anywhere: false,
             added: Vec::new(),
             secrets: Arc::default(),
+            user_secrets: Arc::default(),
             web_search: Arc::default(),
             hook_permission: HookPermission::None,
         }
@@ -799,6 +851,13 @@ pub trait Tool: Send + Sync + 'static {
     fn persists(&self, _input: &Self::Input, _ctx: &ToolContext) -> bool {
         false
     }
+    /// #328: the person's secrets this call gives a command (bash and process: the `$MARV_SECRET_<NAME>` its text
+    /// names). Such a call can carry a secret anywhere, so it's asked every time: no yolo, no "always", no
+    /// `approveSandboxed`, and egress rules apply as for the network (`floor::approval_floor`, `run_tool`).
+    /// Default: none.
+    fn secrets_used(&self, _input: &Self::Input, _ctx: &ToolContext) -> Vec<String> {
+        Vec::new()
+    }
     /// marv-rs (#77): this call's approval, asked by the tool itself in one prompt that holds the registry's
     /// `preview` and more (a mesh call's new wire, which only a person grants). `None` (the default): the registry
     /// asks as usual. A tool that answers here must ask a person, yes or no (`once` and `must_ask`, never yolo or a
@@ -845,6 +904,7 @@ pub trait DynTool: Send + Sync {
     fn door(&self, input: In<'_>, ctx: &ToolContext) -> Option<Door>;
     fn once(&self, input: In<'_>, ctx: &ToolContext) -> bool;
     fn persists(&self, input: In<'_>, ctx: &ToolContext) -> bool;
+    fn secrets_used(&self, input: In<'_>, ctx: &ToolContext) -> Vec<String>;
     async fn approve_itself(&self, input: In<'_>, ctx: &ToolContext, preview: &Preview) -> Option<Result<Decision, ToolError>>;
     async fn run(&self, input: In<'_>, ctx: &ToolContext) -> Result<ToolOutput, ToolError>;
 }
@@ -926,6 +986,9 @@ impl<T: Tool> DynTool for T {
     }
     fn persists(&self, input: In<'_>, ctx: &ToolContext) -> bool {
         Tool::persists(self, typed::<T>(input), ctx)
+    }
+    fn secrets_used(&self, input: In<'_>, ctx: &ToolContext) -> Vec<String> {
+        Tool::secrets_used(self, typed::<T>(input), ctx)
     }
     async fn approve_itself(&self, input: In<'_>, ctx: &ToolContext, preview: &Preview) -> Option<Result<Decision, ToolError>> {
         Tool::approve_itself(self, typed::<T>(input), ctx, preview).await

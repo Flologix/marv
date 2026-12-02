@@ -269,6 +269,13 @@ impl Tool for ProcessTool {
     fn auto_sandboxed(&self, input: &ProcessInput, ctx: &ToolContext) -> bool {
         input.action == ProcessAction::Serve && !ctx.mode.sandboxed_unasked_project_read_only()
     }
+    /// #328: a start whose command names `$MARV_SECRET_<NAME>` gets those secrets, and asks every time.
+    fn secrets_used(&self, input: &ProcessInput, _ctx: &ToolContext) -> Vec<String> {
+        match (input.action, &input.command) {
+            (ProcessAction::Start, Some(command)) => crate::secrets::referenced(command),
+            _ => Vec::new(),
+        }
+    }
 
     async fn preview(&self, input: &ProcessInput, ctx: &ToolContext) -> Result<Preview, ToolError> {
         // Refused before any ask: the door is the context's to open (set for the main agent only), not the approver's.
@@ -293,6 +300,10 @@ impl Tool for ProcessTool {
         } else {
             "its own sandbox · no network · its ports forwarded to your 127.0.0.1"
         };
+        // #328: a secret it can't have fails before anyone is asked; one it can is named on the card.
+        let command = input.command.as_deref().unwrap_or("");
+        crate::secrets::env_for(command, ctx)?;
+        let secrets = crate::secrets::referenced(command);
         Ok(Preview {
             title: match &input.name {
                 Some(name) => format!("Start a background process ({name})"),
@@ -300,6 +311,7 @@ impl Tool for ProcessTool {
             },
             command: input.command.clone(),
             note: Some(note.into()),
+            warning: (!secrets.is_empty()).then(|| crate::secrets::uses_line(&secrets)),
             ..Preview::default()
         })
     }
@@ -353,7 +365,13 @@ impl Tool for ProcessTool {
                     return Err(ToolError::new(NO_PROCESS_DOOR));
                 }
                 let command = input.command.as_deref().unwrap_or("");
-                let started = processes.start(command, input.name.as_deref(), input.network.unwrap_or(false)).await?;
+                let env = crate::secrets::env_for(command, ctx)?;
+                let network = input.network.unwrap_or(false);
+                let started = if env.0.is_empty() {
+                    processes.start(command, input.name.as_deref(), network).await?
+                } else {
+                    processes.start_with_env(command, input.name.as_deref(), network, env).await?
+                };
                 Ok(start_output(&started.info, &started.output, processes.one_shot()))
             }
         }

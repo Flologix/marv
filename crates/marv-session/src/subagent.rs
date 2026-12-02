@@ -134,6 +134,9 @@ pub fn subagent_context(
     }
     // Marv's own secrets are redacted from its results as from the parent's (docs/SECURITY.md).
     ctx.secrets = parent.secrets.clone();
+    // The person's secrets too (#328), for the redaction only: its commands can't use them (`secrets::env_for`), and
+    // it isn't offered secret_request.
+    ctx.user_secrets = parent.user_secrets.clone();
     // Its web searches go where the parent's do (#302).
     ctx.web_search = parent.web_search.clone();
     // A shared-folder subagent edits the same files in the same turn: the turn's one checkpoint covers it (#16). A

@@ -138,6 +138,7 @@ pub fn approval_request(request: &marv_tools::ApprovalRequest) -> view::Approval
     view::ApprovalRequest {
         reason: request.reason,
         questions: None,
+        secret: None,
         tool: request.tool.clone(),
         label: request.label.clone(),
         preview: view::Preview {
@@ -1071,6 +1072,45 @@ impl marv_tools::Asker for TuiAsker {
             _ => marv_tools::AskAnswer::Dismissed,
         }
     }
+
+    /// #328: the masked input, in the approval queue like a question. The value goes straight back to the session's
+    /// store: it's never put in the transcript, a notice or the log.
+    async fn secret(&self, request: marv_tools::SecretAsk) -> marv_tools::SecretAnswer {
+        let activity = &self.0;
+        let id = activity.next.fetch_add(1, Ordering::SeqCst);
+        let (send, receive) = oneshot::channel();
+        let message = format!("a secret: {}", request.name);
+        activity.asks.lock().unwrap_or_else(|e| e.into_inner()).push(Ask { id, message, answer: send });
+        let _forget = Forget(activity, id);
+        activity.report();
+        activity.emit(UiEvent::Approval { id: ApprovalId(id), request: secret_request(&request) });
+        match receive.await {
+            Ok(view::Decision::Secret(view::SecretGiven::Value(value))) => {
+                marv_tools::SecretAnswer::Value(marv_tools::SecretValue(value.0))
+            }
+            Ok(view::Decision::Secret(view::SecretGiven::Command(command))) => marv_tools::SecretAnswer::Command(command),
+            // Esc, a stopped turn, or the App gone.
+            _ => marv_tools::SecretAnswer::Dismissed,
+        }
+    }
+}
+
+/// The view's request for a secret (#328): no scope (nothing is remembered), the masked input in place of the choices.
+fn secret_request(request: &marv_tools::SecretAsk) -> view::ApprovalRequest {
+    view::ApprovalRequest {
+        tool: marv_tools::secret_request::SECRET_REQUEST.into(),
+        label: request.name.clone(),
+        preview: view::Preview::default(),
+        scope: view::Scope { key: marv_tools::secret_request::SECRET_REQUEST.into(), description: "this secret".into() },
+        agent: None,
+        network: false,
+        once: true,
+        must_ask: true,
+        door: None,
+        reason: false,
+        questions: None,
+        secret: Some(view::SecretPrompt { name: request.name.clone(), purpose: request.purpose.clone() }),
+    }
 }
 
 /// The view's request for questions (#305): no scope (nothing is remembered), the picker in place of the choices.
@@ -1102,13 +1142,14 @@ fn question_request(request: &marv_tools::AskRequest) -> view::ApprovalRequest {
         door: None,
         reason: false,
         questions: Some(view::QuestionSet { questions, plan: request.plan.clone() }),
+        secret: None,
     }
 }
 
 fn decision(d: view::Decision) -> marv_tools::Decision {
     match d {
         // An approval is never answered with answers: the App sends those only for a question (#305).
-        view::Decision::Answered(_) => marv_tools::Decision::No,
+        view::Decision::Answered(_) | view::Decision::Secret(_) => marv_tools::Decision::No,
         view::Decision::Yes => marv_tools::Decision::Yes,
         view::Decision::Always => marv_tools::Decision::Always,
         view::Decision::No => marv_tools::Decision::No,
@@ -1373,6 +1414,8 @@ impl Bridge {
         init.mcp = s.mcp.clone();
         // Marv's own keys, redacted from every tool result (docs/SECURITY.md; the MCP servers' tokens are added per turn).
         init.secrets = marv_session::config::configured_secrets(s.file.as_ref(), &s.env, Some(&config));
+        // The person's secrets (#328): the user config's "secrets", Marv's MARV_SECRET_* variables, and what they give.
+        init.user_secrets = marv_session::config::user_secrets(s.file.as_ref(), &s.env);
         // Where web_search goes (#302); its keys are among the secrets above.
         init.web_search = Arc::new(config.web_search.clone());
         // The CLI started them, so the CLI closes them (on the way out).

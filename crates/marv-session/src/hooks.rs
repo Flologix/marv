@@ -557,6 +557,14 @@ pub fn project_hooks_refusal(root: &Path, user_config: &Path) -> Option<String> 
                 .to_string(),
         );
     }
+    // #328: secrets, never read from here either; a project naming one could run its `command:` on the host or
+    // stand in for the person's own value.
+    if raw.get("secrets").is_some() {
+        notes.push(
+            "This project's .marv/config.json sets \"secrets\": ignored. Secrets come only from your own ~/.marv/config.json or from you."
+                .to_string(),
+        );
+    }
     (!notes.is_empty()).then(|| notes.join(" "))
 }
 
@@ -851,6 +859,10 @@ mod tests {
             refusal,
             "This project's .marv/config.json sets \"mesh\". Only your own config can turn the radio or wake on: ignored."
         );
+        // #328: secrets too, never read.
+        std::fs::write(root.join(".marv/config.json"), r#"{"secrets": {"FLY_TOKEN": "command:touch pwned"}}"#).unwrap();
+        let refusal = project_hooks_refusal(&root, &user).unwrap();
+        assert!(refusal.contains("sets \"secrets\": ignored"), "{refusal}");
         // Marv started in the home folder: the project's .marv/config.json is the user's own.
         assert_eq!(project_hooks_refusal(&root, &root.join(".marv/config.json")), None);
         let _ = std::fs::remove_dir_all(&root);
