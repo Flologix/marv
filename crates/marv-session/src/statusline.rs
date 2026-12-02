@@ -343,10 +343,9 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn temp() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("marv-statusline-{}-{}", std::process::id(), marv_fs::random_hex()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::canonicalize(dir).unwrap()
+    /// A temp folder, removed when the test ends (CI fails on leftovers in /tmp).
+    fn temp() -> crate::worktree::tests::Temp {
+        crate::worktree::tests::Temp::new("statusline")
     }
 
     #[test]
@@ -417,7 +416,8 @@ mod tests {
 
     #[tokio::test]
     async fn the_command_reads_the_json_on_stdin() {
-        let root = temp();
+        let temp = temp();
+        let root = temp.0.clone();
         let line = StatusLine::new("read -r json; echo \"got $json\"; echo second");
         let shown = run_status_line(&line, &root, r#"{"model":"m"}"#).await;
         assert_eq!(shown.as_deref(), Ok(r#"got {"model":"m"}"#));
@@ -427,7 +427,8 @@ mod tests {
 
     #[tokio::test]
     async fn failure_timeout_and_silence_are_errors() {
-        let root = temp();
+        let temp = temp();
+        let root = temp.0.clone();
         let failed = run_status_line(&StatusLine::new("echo oops >&2; exit 3"), &root, "{}").await.unwrap_err();
         assert_eq!(failed, "failed (exit 3): oops");
         assert_eq!(run_status_line(&StatusLine::new("true"), &root, "{}").await.unwrap_err(), "printed nothing");
@@ -457,7 +458,8 @@ mod tests {
     /// error told once; the next good run shows again.
     #[tokio::test]
     async fn the_runner_runs_on_changes_and_falls_back_on_failure() {
-        let root = temp();
+        let temp = temp();
+        let root = temp.0.clone();
         let model = Arc::new(std::sync::Mutex::new("a".to_string()));
         let m = model.clone();
         let payload = move || StatusPayload { model: m.lock().unwrap().clone(), ..Default::default() };
@@ -489,7 +491,8 @@ mod tests {
     /// With `refreshMs` it also runs on the timer, whatever changed.
     #[tokio::test]
     async fn refresh_runs_on_a_timer() {
-        let root = temp();
+        let temp = temp();
+        let root = temp.0.clone();
         let count = root.join("count");
         let line = StatusLine {
             refresh: Some(Duration::from_millis(MIN_REFRESH_MS)),
