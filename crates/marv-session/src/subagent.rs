@@ -121,6 +121,16 @@ pub fn subagent_context(
     // The run's time limit is the subagent's too (`marv -p --time-limit`).
     ctx.deadline = parent.deadline;
     ctx.files_anywhere = parent.files_anywhere;
+    // The session's added folders (#307) are a shared-folder subagent's too. A worktree subagent works in its
+    // worktree alone: its automatic yes (`SubagentApprover`) must not reach another root, so it gets neither the
+    // folders nor their sandbox mounts.
+    if worktree.is_some() {
+        if !parent.sandbox.added.is_empty() {
+            ctx.sandbox = Arc::new(marv_sandbox::Sandbox { added: Vec::new(), ..(*parent.sandbox).clone() });
+        }
+    } else {
+        ctx.added = parent.added.clone();
+    }
     // Marv's own secrets are redacted from its results as from the parent's (docs/SECURITY.md).
     ctx.secrets = parent.secrets.clone();
     // A shared-folder subagent edits the same files in the same turn: the turn's one checkpoint covers it (#16). A

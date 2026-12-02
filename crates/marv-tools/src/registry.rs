@@ -180,11 +180,17 @@ pub fn schema_repaired(tool: &dyn DynTool, raw: Value) -> (Value, Option<String>
 /// files` answers it per call as it answers every home-folder change.
 pub const HOME_FOLDER_FILES: &str = "files:home:";
 
+/// The scope-key prefix of a file change in one of the session's added folders (#307, `files:dir:/home/me/other`):
+/// "always" works per root, so a person's "always" for the project's files ("files") or another folder's never covers
+/// it, nor does a pre-approved "files" (`AlwaysScopes`); yolo does, as in the project, and `marv -p --approve files`
+/// answers it per call.
+pub const ADDED_FOLDER_FILES: &str = "files:dir:";
+
 /// Whether a call is a file change (a `Write` tool with a "files" scope: edit_file, write_file, apply_patch) in a
 /// project that is the home folder or holds it ([`marv_sandbox::home_project`]). Such a call never runs on yolo.
 pub fn home_file_write(kind: ToolKind, scope_key: &str, ctx: &ToolContext) -> bool {
     kind == ToolKind::Write
-        && (scope_key == "files" || scope_key.starts_with(HOME_FOLDER_FILES))
+        && (scope_key == "files" || scope_key.starts_with(HOME_FOLDER_FILES) || scope_key.starts_with(ADDED_FOLDER_FILES))
         && !ctx.home.as_os_str().is_empty()
         && marv_sandbox::home_project(&ctx.root, &ctx.home)
 }

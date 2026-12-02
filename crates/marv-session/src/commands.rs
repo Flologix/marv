@@ -70,6 +70,14 @@ pub enum CommandAction {
         every: u32,
     },
     McpTrust,
+    /// `/add-dir <path>` (#307): add a folder to the session (`crate::MarvSession::add_dir`); without a path, list them.
+    AddDir {
+        path: Option<String>,
+    },
+    /// `/remove-dir <path>` (#307): take an added folder out of the session.
+    RemoveDir {
+        path: String,
+    },
     /// `/trust`: use the project's instruction files, skills and agent types as the person's own
     /// (`crate::project_trust`), from the next start.
     TrustProject,
@@ -368,6 +376,22 @@ pub fn commands() -> &'static [Command] {
                         markdown(crate::permissions::permissions_text(p, Some(saved), ctx.mcp.map(|m| m.0)))
                     }
                 }
+            },
+        },
+        Command {
+            name: "add-dir",
+            // It changes what the next turn's tools reach and what's saved: never under a running reply.
+            while_busy: false,
+            description: "Work in another folder too (/add-dir <path>; /add-dir lists them)",
+            run: |args, _| CommandAction::AddDir { path: Some(args.trim().to_string()).filter(|a| !a.is_empty()) },
+        },
+        Command {
+            name: "remove-dir",
+            while_busy: false,
+            description: "Stop working in an added folder (/remove-dir <path>)",
+            run: |args, _| match args.trim() {
+                "" => error("Usage: /remove-dir <path> (/add-dir lists the added folders)"),
+                path => CommandAction::RemoveDir { path: path.to_string() },
             },
         },
         Command {
@@ -1291,6 +1315,15 @@ fn agents_text(agents: &[AgentType], problems: &[String]) -> String {
         parts.push(problems.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n"));
     }
     parts.join("\n\n")
+}
+
+/// `/add-dir` without a path (#307): the session's added folders, or how to add one.
+pub fn added_dirs_text(dirs: &[std::path::PathBuf], home: &std::path::Path) -> String {
+    if dirs.is_empty() {
+        return "No folders added. /add-dir <path> adds one: Marv can then read and change files there, and sandboxed commands can write there. It's saved for this project.".into();
+    }
+    let shown: Vec<String> = dirs.iter().map(|d| format!("- {}", printable(&crate::paths::shorten_home(d, home)))).collect();
+    format!("Added folders (saved for this project; /remove-dir <path> drops one):\n{}", shown.join("\n"))
 }
 
 #[cfg(test)]

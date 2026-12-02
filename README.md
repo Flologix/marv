@@ -195,6 +195,7 @@ Sandboxed reads, edits and test runs go ahead on their own; a commit, the networ
 | `/sandbox` | Show or set the command sandbox (`/sandbox on`, `/sandbox off`) |
 | `/yolo` | Run edits and sandboxed commands without asking (`/yolo on`, `/yolo off`) |
 | `/permissions` | What Marv may do without asking: this session's "always" answers, pre-approved scopes, yolo, the sandbox and doors, and what's saved in your config |
+| `/add-dir` | Work in another folder too (`/add-dir ../other-repo`): Marv reads and changes files there, asked like the project's, and sandboxed commands can write there; saved for this project. `/add-dir` alone lists them, `/remove-dir <path>` drops one, and `marv --add-dir <path>` adds one at the start. Secret folders, the home folder and `/` are refused |
 | `/processes` | List the background processes Marv started (dev servers, watchers); `/processes stop <name>` stops one |
 | `/good`, `/bad` | Rate the last turn, with an optional note (`/bad edited the wrong file`) |
 | `/label` | Tag the last turn (`/label refactor, tests`) |
@@ -570,6 +571,7 @@ Two kinds of call ask a person every time, even in yolo, so `--approve` alone do
 | `--approve <name>` | Auto-approve calls in this scope (repeatable) |
 | `--approve-tainted` | Also approve egress in those scopes after the session read untrusted content |
 | `--approve-protected` | Also approve writes to protected paths (with `--approve files`) |
+| `--add-dir <path>` | Work in this folder too (repeatable): its files change as the project's do, and sandboxed commands can write there. Not saved |
 | `--max-steps <N>` | Steps before the turn stops (`0` never stops) |
 | `-m`, `--model <name>` | Use a different model |
 | `-c` / `--continue` | Continue the latest saved session |
