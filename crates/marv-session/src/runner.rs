@@ -214,13 +214,16 @@ pub struct AlwaysScopes {
 pub const NOT_INHERITED: [&str; 5] = ["bash:net:", "bash:net+git:", "web:", "mcp:", "mesh:"];
 
 impl AlwaysScopes {
-    /// A home folder's file changes in one folder (`files:home:<folder>`) are answered only by a person's "always" for
-    /// that folder: a pre-approved "files" means a project's files, and in the home folder it covers nothing.
+    /// A home folder's file changes in one folder (`files:home:<folder>`), and an added folder's (`files:dir:<folder>`,
+    /// #307), are answered only by a person's "always" for that folder: a pre-approved "files" means a project's files,
+    /// and in the home folder it covers nothing.
     pub fn contains(&self, key: &str) -> bool {
         if self.exact.lock().unwrap_or_else(|e| e.into_inner()).contains(key) {
             return true;
         }
-        if key.starts_with(marv_tools::registry::HOME_FOLDER_FILES) {
+        // An added folder's file changes (#307) likewise: "always" works per root, so a pre-approved "files" (the
+        // project's) doesn't reach another folder.
+        if key.starts_with(marv_tools::registry::HOME_FOLDER_FILES) || key.starts_with(marv_tools::registry::ADDED_FOLDER_FILES) {
             return false;
         }
         let seeds = self.seeds.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect::<Vec<_>>();

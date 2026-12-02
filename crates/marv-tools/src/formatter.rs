@@ -285,7 +285,9 @@ pub async fn after_write(ctx: &ToolContext, shown: &str, absolute: &Path, wrote:
     // Never through a symlinked file either: the sandbox can't bind the one writable file on a link (bubblewrap
     // refuses), so the run could only fail and hand the model bubblewrap's error as a formatter failure.
     let link = std::fs::symlink_metadata(absolute).is_ok_and(|m| m.file_type().is_symlink());
+    // An added folder's file (#307) isn't the project's: the project's formatter never runs on it.
     let protected = link
+        || crate::files::added_root(ctx, absolute).is_some()
         || crate::edit_file::protected_target(shown, ctx).is_some()
         || absolute.file_name().is_some_and(|name| name.to_str() == Some("package.json"));
     if protected {

@@ -55,6 +55,22 @@ impl BackgroundReports {
         self.changed.notify_waiters();
     }
 
+    /// A background subagent ended whose report no one should read any more (its conversation was left: `/clear`,
+    /// a rewind, a fork): the count goes down, nothing is queued.
+    pub fn dropped(&self) {
+        {
+            let mut s = self.state();
+            s.running = s.running.saturating_sub(1);
+        }
+        self.changed.notify_waiters();
+    }
+
+    /// Drops every report not yet delivered (the conversation they were for was left).
+    pub fn discard(&self) {
+        self.state().waiting.clear();
+        self.changed.notify_waiters();
+    }
+
     /// How many background subagents still run.
     pub fn running(&self) -> usize {
         self.state().running
@@ -103,6 +119,12 @@ mod tests {
         assert_eq!(r.running(), 0);
         assert_eq!(r.take(), vec!["one", "two"]);
         assert!(r.take().is_empty() && r.is_empty());
+        r.started();
+        r.finished("left".into());
+        r.discard();
+        r.started();
+        r.dropped();
+        assert!(r.is_empty() && r.running() == 0);
     }
 
     #[tokio::test]

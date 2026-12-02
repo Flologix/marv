@@ -12,6 +12,10 @@
 //!   [`MAX_KEPT`] of them (the oldest goes first); `send_to_agent` with an id that's gone says so. A running one
 //!   takes a message at its next step boundary (its own "send now"). A worktree subagent can't carry on: its worktree
 //!   is finished (committed and removed) when it ends.
+//! - **A subagent belongs to its conversation.** A new one (`/clear`, `/resume`, a `/rewind` of the conversation,
+//!   `/fork`) stops the running ones, drops the reports not yet delivered and forgets the finished ones
+//!   ([`Subagents::new_conversation`]): their work was for messages that are gone (or, after a fork, for the saved
+//!   original, which can't receive them). Ids keep counting, so an old id never names a new subagent.
 //! - Nothing here decides an approval: a background subagent asks through the session's approver like any other
 //!   (`SubagentApprover`), and a person's answer is never assumed because nobody is watching.
 
@@ -45,6 +49,8 @@ pub struct SubagentInfo {
 
 struct Entry {
     id: String,
+    /// The conversation it was started (or last resumed) in ([`Kept::conversation`]).
+    conversation: u64,
     label: String,
     input: AgentInput,
     history: History,
@@ -63,6 +69,8 @@ struct Running {
 #[derive(Default)]
 struct Kept {
     next: u32,
+    /// Counts the session's conversations: a report from an earlier one is dropped.
+    conversation: u64,
     /// Oldest first.
     entries: Vec<Entry>,
 }
@@ -128,8 +136,10 @@ impl Subagents {
             let mut kept = self.kept();
             kept.next += 1;
             let id = format!("agent-{}", kept.next);
+            let conversation = kept.conversation;
             kept.entries.push(Entry {
                 id: id.clone(),
+                conversation,
                 label: label.to_string(),
                 input: input.clone(),
                 history: history.clone(),
@@ -154,7 +164,8 @@ impl Subagents {
     pub fn follow_up(&self, id: &str, message: &str, background: bool, parent: &CancellationToken) -> Result<FollowUp, String> {
         let launch = {
             let mut kept = self.kept();
-            let Some(entry) = kept.entries.iter_mut().find(|e| e.id == id) else {
+            let current = kept.conversation;
+            let Some(entry) = kept.entries.iter_mut().find(|e| e.id == id && e.conversation == current) else {
                 return Err(format!(
                     "There's no subagent {id} any more: Marv keeps the last {MAX_KEPT} finished subagents' conversations, and older ones are dropped. Start a new subagent with what it needs."
                 ));
@@ -210,8 +221,13 @@ impl Subagents {
     /// waiting is dropped (it was answered by the report, which the main agent reads next), and a background one's
     /// `report` goes to [`Self::reports`].
     pub fn finished(&self, id: &str, taint: Arc<TaintState>, report: Option<String>) {
-        let label = {
+        let (label, stale) = {
             let mut kept = self.kept();
+            let current = kept.conversation;
+            let stale = !kept.entries.iter().any(|e| e.id == id && e.conversation == current);
+            if stale {
+                kept.entries.retain(|e| e.id != id);
+            }
             let label = kept.entries.iter_mut().find(|e| e.id == id).map(|entry| {
                 if let Some(running) = entry.running.take() {
                     running.send_now.close();
@@ -226,8 +242,15 @@ impl Subagents {
                 extra -= usize::from(drop);
                 !drop
             });
-            label
+            (label, stale)
         };
+        if stale {
+            if report.is_some() {
+                self.reports.dropped();
+            }
+            self.changed();
+            return;
+        }
         if let Some(report) = report {
             self.reports.finished(report);
             if !self.turn_open.load(Ordering::SeqCst)
@@ -251,6 +274,28 @@ impl Subagents {
                 true
             }
             None => false,
+        }
+    }
+
+    /// The session left its conversation (module docs): running subagents are stopped and their reports will be
+    /// dropped, waiting reports are dropped, finished subagents are forgotten.
+    pub fn new_conversation(&self) {
+        let had_any = {
+            let mut kept = self.kept();
+            kept.conversation += 1;
+            let had_any = !kept.entries.is_empty();
+            kept.entries.retain(|e| e.running.is_some());
+            for entry in &kept.entries {
+                if let Some(running) = &entry.running {
+                    running.cancel.cancel();
+                }
+            }
+            had_any
+        };
+        self.reports.discard();
+        // Only a change the UI shows: a session that never had a subagent says nothing.
+        if had_any {
+            self.changed();
         }
     }
 
@@ -314,6 +359,23 @@ mod tests {
         // Never two user turns in a row (here its run never replied).
         assert_eq!(*again.history.lock().unwrap(), vec![ChatTurn::User { text: "find it\n\nand c?".into() }]);
         assert!(s.stop(&l.id) && again.cancel.is_cancelled());
+    }
+
+    #[test]
+    fn a_new_conversation_stops_them_and_drops_their_reports() {
+        let s = Subagents::default();
+        let stop = CancellationToken::new();
+        let done = s.start(&input("p"), "x", true, &stop);
+        s.reports.started();
+        s.finished(&done.id, Arc::new(TaintState::new()), Some("old report".into()));
+        let running = s.start(&input("p"), "x", true, &stop);
+        s.reports.started();
+        s.new_conversation();
+        assert!(running.cancel.is_cancelled() && s.reports.is_empty());
+        assert!(s.follow_up(&done.id, "m", false, &stop).is_err(), "forgotten");
+        s.finished(&running.id, Arc::new(TaintState::new()), Some("late report".into()));
+        assert!(s.reports.is_empty() && s.reports.running() == 0 && s.list().is_empty());
+        assert_eq!(s.start(&input("p"), "x", false, &stop).id, "agent-3", "ids keep counting");
     }
 
     #[test]

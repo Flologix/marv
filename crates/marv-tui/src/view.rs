@@ -373,6 +373,46 @@ pub struct Resumed {
     pub plan: Option<Vec<PlanItem>>,
 }
 
+/// #308: one of your earlier messages, for `/rewind`'s picker (newest first).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewindPoint {
+    /// The turn's number: what names it to [`SessionPort::rewind`].
+    pub turn: u32,
+    /// Unix ms.
+    pub at_ms: u64,
+    pub text: String,
+    pub files: RewindFiles,
+}
+
+/// Whether a rewind point's files can be put back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RewindFiles {
+    /// This many later turns changed files the checkpoints hold.
+    Restore(usize),
+    Unchanged,
+    /// A checkpoint they'd need is missing: why.
+    Missing(String),
+}
+
+/// What a rewind puts back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RewindKind {
+    Both,
+    Conversation,
+    Files,
+}
+
+/// #308: a rewind of the conversation happened: replace the transcript and put the message back in the prompt.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rewound {
+    pub transcript: Vec<Message>,
+    pub plan: Option<Vec<PlanItem>>,
+    /// The message, back for editing.
+    pub prompt: String,
+    /// What happened, for the transcript.
+    pub notice: String,
+}
+
 /// One item of the plan tool's checklist (Marv `src/tools/types.ts` `PlanItem`, #15).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanItem {
@@ -608,6 +648,9 @@ pub enum UiEvent {
     },
     /// After a turn: the user's likely next message, for the empty prompt (Tab takes it).
     Suggestion(String),
+    /// #306: the project's files and folders (folders end in `/`) for the prompt's `@` list, answering
+    /// [`SessionPort::list_mentions`].
+    MentionPaths(std::sync::Arc<Vec<String>>),
     Status(TurnStatus),
     /// Streamed reply text. The UI batches these (see `app`: revealed at a pace, `REVEAL_MS`).
     TextDelta(String),
@@ -738,6 +781,10 @@ pub enum UiEvent {
     SignIn(SignInProgress),
     /// A session was brought back: replace the transcript.
     Resumed(Resumed),
+    /// #308: `/rewind`'s list (newest first): the picker.
+    RewindPoints(Vec<RewindPoint>),
+    /// #308: the conversation went back to an earlier message.
+    Rewound(Rewound),
     /// A short-lived status bar message ("Copied 3 lines").
     Flash(String),
     /// Work outside a turn started or stopped (`/mcp add`'s lookup...): shows the waiting line.
@@ -920,8 +967,18 @@ pub trait SessionPort: Send + Sync {
         let _ = name;
     }
 
+    /// #306: the prompt's `@` list opened: send the project's paths ([`UiEvent::MentionPaths`]), cached ones at once
+    /// (refreshed in the background when they're old).
+    fn list_mentions(&self) {}
+
     /// `/resume` picked a session, or `marv -c` (`None` = the latest here).
     fn resume(&self, id: Option<String>);
+
+    /// #308: `/rewind`'s picker chose a message (by its turn) and what to put back. The answer is
+    /// [`UiEvent::Rewound`] (the conversation) or a transcript message (files only, or why not).
+    fn rewind(&self, turn: u32, kind: RewindKind) {
+        let _ = (turn, kind);
+    }
 
     /// Before the process exits: save the session and flush the trajectory. The returned future is
     /// awaited (bounded) after the terminal is restored.

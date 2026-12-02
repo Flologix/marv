@@ -38,6 +38,8 @@ pub struct Permissions {
     pub pre_approved: Vec<String>,
     /// Extra writable sandbox folders (#98), resolved.
     pub writable: Vec<PathBuf>,
+    /// The session's added folders (#307, `--add-dir`, `/add-dir`).
+    pub added: Vec<PathBuf>,
     /// What tainted the session (empty: clean).
     pub tainted: Vec<Provenance>,
     /// URL prefixes a person approved after taint.
@@ -85,6 +87,7 @@ const GROUPS: &[(&str, &str)] = &[
     ("herdr:", "herdr door"),
     ("mesh:", "Mesh calls"),
     ("files:home:", "File changes in a home folder"),
+    ("files:dir:", "File changes in an added folder"),
     ("files", "File changes"),
     ("memory", "Memory changes"),
     ("agent:worktree", "Subagents in worktrees"),
@@ -202,6 +205,14 @@ pub fn permissions_text(p: &Permissions, saved: Option<SavedGrants>, mcp: Option
         pre.push(format!("- writable sandbox folders: {}", list(&folders)));
     }
     parts.push(pre.join("\n"));
+
+    if !p.added.is_empty() {
+        let folders: Vec<String> = p.added.iter().map(|w| w.display().to_string()).collect();
+        parts.push(format!(
+            "**Added folders** (`--add-dir`, `/add-dir`): {}. The file tools read and change files there, asked like the project's (\"always\" covers one folder at a time); sandboxed commands can write there, each folder's `.git` and protected files aside.",
+            list(&folders)
+        ));
+    }
 
     let mut always = vec!["**\"Always\" this session** (your answers, and links you pasted):".to_string()];
     if p.remembered.is_empty() {

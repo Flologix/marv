@@ -684,3 +684,223 @@ async fn a_resumed_conversation_hasnt_read_what_the_one_it_replaced_read() {
     collect(go(&session, "change a.txt")).await;
     assert_eq!(std::fs::read_to_string(dirs.project.0.join("a.txt")).unwrap(), "one\n", "written unread");
 }
+
+// --- #308: /rewind and /fork, on top of the checkpoints ---
+
+use crate::session::rewind::{BEFORE_REWIND, FILES_CHANGED_NOTE, LEFT_NOTE, RewindFiles, RewindKind};
+
+fn user_texts(history: &[ChatTurn]) -> Vec<String> {
+    history.iter().filter_map(|t| if let ChatTurn::User { text } = t { Some(text.clone()) } else { None }).collect()
+}
+
+/// Two turns: "first" writes a.txt "two", "second" writes b.txt. Saved in `dirs`' store.
+async fn two_turns(dirs: &Dirs, provider: &Scripted, edit: impl FnOnce(&mut SessionInit)) -> MarvSession {
+    let session = scripted(dirs, provider, |init| {
+        init.sessions = Some(dirs.sessions());
+        edit(init);
+    });
+    collect(go(&session, "first")).await;
+    collect(go(&session, "second")).await;
+    session
+}
+
+fn two_turn_script(after: usize) -> Scripted {
+    let mut steps = vec![
+        use_tools(vec![read_call("r", "a.txt"), write_call("w", "a.txt", "two\n")]),
+        say("did first"),
+        use_tools(vec![write_call("w2", "b.txt", "b\n")]),
+        say("did second"),
+    ];
+    steps.extend((0..after).map(|_| say("ok")));
+    Scripted::new(steps)
+}
+
+#[tokio::test]
+async fn rewinding_the_conversation_cuts_it_before_the_message_and_keeps_the_old_branch_saved() {
+    let dirs = Dirs::new();
+    let provider = two_turn_script(1);
+    let session = two_turns(&dirs, &provider, |_| {}).await;
+    let id = session.id();
+    let points = session.rewind_points().await.unwrap();
+    let listed: Vec<(u32, &str)> = points.iter().map(|p| (p.turn, p.text.as_str())).collect();
+    assert_eq!(listed, [(2, "second"), (1, "first")], "newest first");
+    assert_eq!(points[0].files, RewindFiles::Restore { turns: vec![2] });
+    assert_eq!(points[1].files, RewindFiles::Restore { turns: vec![2, 1] });
+
+    let rewound = session.rewind(2, RewindKind::Conversation).await.unwrap();
+    assert_eq!(rewound.prompt.as_deref(), Some("second"));
+    assert!(rewound.files.is_empty());
+    assert_eq!(session.id(), id, "the session carries on under its own id");
+    assert_eq!(user_texts(&session.conversation()), ["first"]);
+    let shown: Vec<&str> = rewound.transcript.iter().map(|m| m.text.as_str()).collect();
+    assert_eq!(shown, ["first", "did first"]);
+    // The files stay as the later turn left them.
+    assert_eq!(read(dirs.root().join("b.txt")), "b\n");
+
+    // The conversation left is a session of its own, listed by /resume, never deleted.
+    let store = dirs.sessions();
+    let old_id = rewound.saved_as.clone().unwrap();
+    assert_ne!(old_id, id);
+    let old = store.load(dirs.root(), &old_id).await.unwrap();
+    assert_eq!(old.forked_from.as_deref(), Some(id.as_str()));
+    assert_eq!(user_texts(&old.conversation), ["first", "second"]);
+    assert_eq!(old.pending_note().as_deref(), Some(LEFT_NOTE), "resumed, it hears its files moved on");
+    let title = crate::sessions::title_of(&old);
+    assert_eq!(title, format!("first{BEFORE_REWIND}"));
+    session.flush().await;
+    let ids: Vec<String> = store.list(dirs.root()).await.into_iter().map(|s| s.id).collect();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&id) && ids.contains(&old_id));
+    assert_eq!(store.latest(dirs.root()).await.unwrap().id, id, "`marv -c` picks up the rewound one");
+    assert_eq!(user_texts(&store.load(dirs.root(), &id).await.unwrap().conversation), ["first"]);
+    // One point left; the next message is told the files moved on, and starts the new branch.
+    assert_eq!(session.rewind_points().await.unwrap().len(), 1);
+    collect(go(&session, "second, but better")).await;
+    let request = provider.requests().last().unwrap().clone();
+    assert_eq!(user_texts(&request).len(), 2);
+    let last = last_user_text(&request);
+    assert!(last.starts_with(FILES_CHANGED_NOTE) && last.ends_with("second, but better"), "{last}");
+    session.flush().await;
+    assert_eq!(user_texts(&store.load(dirs.root(), &id).await.unwrap().conversation).len(), 2);
+    assert_eq!(user_texts(&store.load(dirs.root(), &old_id).await.unwrap().conversation), ["first", "second"]);
+}
+
+#[tokio::test]
+async fn rewinding_the_files_puts_them_back_and_keeps_the_conversation() {
+    let dirs = Dirs::new();
+    let provider = two_turn_script(1);
+    let session = two_turns(&dirs, &provider, |_| {}).await;
+    let before = session.conversation();
+    let rewound = session.rewind(1, RewindKind::Files).await.unwrap();
+    assert_eq!(rewound.prompt, None);
+    assert_eq!(rewound.saved_as, None, "nothing of the conversation is left behind");
+    assert_eq!(rewound.files.len(), 2, "{:?}", rewound.files);
+    assert_eq!(read(dirs.root().join("a.txt")), "one\n");
+    assert!(!dirs.root().join("b.txt").exists());
+    assert_eq!(session.conversation(), before);
+    let points = session.rewind_points().await.unwrap();
+    assert_eq!(points.len(), 2);
+    assert!(points.iter().all(|p| p.files == RewindFiles::Unchanged), "{points:?}");
+    // /undo agrees: both turns are undone.
+    assert!(refusal_of(&session).await.contains("nothing to undo"));
+    // The model hears of both undos, as after /undo.
+    collect(go(&session, "now?")).await;
+    let last = last_user_text(provider.requests().last().unwrap());
+    assert_eq!(last.matches("Marv: the user undid your changes").count(), 2, "{last}");
+    session.flush().await;
+    assert_eq!(dirs.sessions().list(dirs.root()).await.len(), 1);
+}
+
+#[tokio::test]
+async fn rewinding_both_puts_files_and_conversation_back_and_says_nothing_of_undos() {
+    let dirs = Dirs::new();
+    let provider = two_turn_script(1);
+    let session = two_turns(&dirs, &provider, |_| {}).await;
+    let rewound = session.rewind(1, RewindKind::Both).await.unwrap();
+    assert_eq!(rewound.prompt.as_deref(), Some("first"));
+    assert!(rewound.transcript.is_empty());
+    assert_eq!(read(dirs.root().join("a.txt")), "one\n");
+    assert!(!dirs.root().join("b.txt").exists());
+    assert!(session.conversation().is_empty());
+    assert!(session.rewind_points().await.unwrap().is_empty());
+    assert!(rewound.saved_as.is_some());
+    collect(go(&session, "first, again")).await;
+    let request = provider.requests().last().unwrap().clone();
+    assert_eq!(user_texts(&request), ["first, again"], "no undo note: the turns that changed the files are gone too");
+}
+
+#[tokio::test]
+async fn a_missing_checkpoint_leaves_only_the_conversation() {
+    let dirs = Dirs::new();
+    let provider = two_turn_script(0);
+    let session = two_turns(&dirs, &provider, |init| init.checkpoints = false).await;
+    let points = session.rewind_points().await.unwrap();
+    assert!(points.iter().all(|p| matches!(p.files, RewindFiles::Missing(_))), "{points:?}");
+    for kind in [RewindKind::Both, RewindKind::Files] {
+        let err = session.rewind(1, kind).await.unwrap_err().to_string();
+        assert!(err.contains("can't be put back") && err.contains("conversation only"), "{err}");
+    }
+    // Refused before anything changed.
+    assert_eq!(user_texts(&session.conversation()), ["first", "second"]);
+    session.rewind(1, RewindKind::Conversation).await.unwrap();
+    assert!(session.conversation().is_empty());
+    assert_eq!(read(dirs.root().join("a.txt")), "two\n");
+}
+
+#[tokio::test]
+async fn the_plan_and_the_points_follow_the_rewind_and_a_resume() {
+    let dirs = Dirs::new();
+    let plan_call =
+        |id: &str, text: &str| call(id, "plan", serde_json::json!({ "items": [{ "text": text, "status": "pending" }] }));
+    let provider = Scripted::new(vec![
+        use_tools(vec![plan_call("p1", "one")]),
+        say("planned"),
+        use_tools(vec![plan_call("p2", "two")]),
+        say("replanned"),
+    ]);
+    let sessions = dirs.sessions();
+    let session = scripted(&dirs, &provider, |init| {
+        init.sessions = Some(sessions.clone());
+        init.plan = true;
+    });
+    collect(go(&session, "plan it")).await;
+    collect(go(&session, "plan again")).await;
+    assert_eq!(session.plan().unwrap()[0].text, "two");
+    session.close().await;
+    // A resume brings the points back.
+    let resumed = scripted(&dirs, &provider, |init| {
+        init.sessions = Some(sessions.clone());
+        init.plan = true;
+    });
+    resumed.resume(ResumeTarget::Id(session.id())).await.unwrap().unwrap();
+    assert_eq!(resumed.rewind_points().await.unwrap().len(), 2);
+    let rewound = resumed.rewind(2, RewindKind::Conversation).await.unwrap();
+    assert_eq!(rewound.plan.unwrap()[0].text, "one");
+    resumed.rewind(1, RewindKind::Conversation).await.unwrap();
+    assert_eq!(resumed.plan(), None);
+    // A point gone is refused, plainly.
+    let err = resumed.rewind(2, RewindKind::Conversation).await.unwrap_err().to_string();
+    assert!(err.contains("can't be gone back to"), "{err}");
+    resumed.close().await;
+}
+
+#[tokio::test]
+async fn fork_carries_on_in_a_copy_and_both_are_listed() {
+    let dirs = Dirs::new();
+    let provider = two_turn_script(1);
+    let session = two_turns(&dirs, &provider, |_| {}).await;
+    let old = session.id();
+    let forked = session.fork(Some("try another way")).await.unwrap();
+    assert_eq!(forked.from, old);
+    assert_ne!(forked.id, old);
+    assert_eq!(session.id(), forked.id);
+    let store = dirs.sessions();
+    let list = store.list(dirs.root()).await;
+    assert_eq!(list.len(), 2);
+    assert!(list.iter().any(|s| s.id == forked.id && s.title == "try another way"), "{list:?}");
+    assert!(list.iter().any(|s| s.id == old && s.title == "first"), "{list:?}");
+    assert_eq!(store.load(dirs.root(), &forked.id).await.unwrap().forked_from.as_deref(), Some(old.as_str()));
+    // The fork goes on; the original stays as it was.
+    collect(go(&session, "third")).await;
+    session.flush().await;
+    assert_eq!(user_texts(&store.load(dirs.root(), &forked.id).await.unwrap().conversation).len(), 3);
+    assert_eq!(user_texts(&store.load(dirs.root(), &old).await.unwrap().conversation).len(), 2);
+    assert_eq!(store.latest(dirs.root()).await.unwrap().id, forked.id);
+    // A fork with no title is named after its original.
+    let again = session.fork(None).await.unwrap();
+    assert_eq!(again.title, "try another way (fork)");
+}
+
+#[tokio::test]
+async fn rewind_and_fork_are_refused_while_a_turn_runs() {
+    let dirs = Dirs::new();
+    let session = make(&dirs, Arc::new(Hang), |init| init.sessions = Some(dirs.sessions()));
+    let turn = go(&session, "go");
+    assert!(session.rewind_points().await.unwrap_err().to_string().contains("working on a turn"));
+    assert!(session.rewind(1, RewindKind::Conversation).await.unwrap_err().to_string().contains("working on a turn"));
+    assert!(session.fork(None).await.unwrap_err().to_string().contains("working on a turn"));
+    turn.finish().await;
+    // And with nothing to fork yet, it says so.
+    let empty = make(&dirs, Arc::new(Hang), |init| init.sessions = Some(dirs.sessions()));
+    assert!(empty.fork(None).await.unwrap_err().to_string().contains("Nothing to fork yet"));
+}
