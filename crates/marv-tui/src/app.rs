@@ -109,6 +109,7 @@ use crate::ui::plan_view::{self, PLAN_MIN_WINDOW};
 use crate::ui::process_panel::{ProcessKey, ProcessPanel};
 use crate::ui::prompt_input::{self, PromptInput, PromptOutcome};
 use crate::ui::radio_view::{self, RadioPanel};
+use crate::ui::rewind_picker::{RewindOutcome, RewindPicker};
 use crate::ui::scroll_view::ScrollView;
 use crate::ui::session_picker::{PickerOutcome, SessionPicker};
 use crate::ui::setup::{Setup, SetupOutcome};
@@ -188,6 +189,31 @@ pub const STEP_ENDS: [&str; 7] = ["assistant", "tool_start", "tool_skipped", "cu
 
 /// Said when `/resume` would swap a session in under a running turn.
 const WORKING: &str = "Marv is working: stop the current turn (Esc) before resuming another session.";
+
+/// Esc again within this long, idle at an empty prompt, opens `/rewind` (#308).
+const DOUBLE_ESC: Duration = Duration::from_millis(600);
+
+/// What sits in the prompt's place and takes the keyboard: `/resume`'s sessions, or `/rewind`'s messages (#308).
+enum Picker {
+    Sessions(SessionPicker),
+    Rewind(RewindPicker),
+}
+
+impl Picker {
+    fn height(&self) -> u16 {
+        match self {
+            Self::Sessions(p) => p.height(),
+            Self::Rewind(p) => p.height(),
+        }
+    }
+
+    fn render(&self, area: Rect, buf: &mut Buffer) {
+        match self {
+            Self::Sessions(p) => p.render(area, buf),
+            Self::Rewind(p) => p.render(area, buf),
+        }
+    }
+}
 
 /// The earliest of several optional wake-up times: what the loop sleeps until.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -374,7 +400,9 @@ pub struct App {
     approval: Option<(ApprovalId, ApprovalView)>,
     /// Until when the approval on screen ignores keys that would answer it ([`APPROVAL_ARM_MS`]).
     approval_armed_at: Option<Instant>,
-    picker: Option<SessionPicker>,
+    picker: Option<Picker>,
+    /// #308: when Esc was last pressed idle at an empty prompt: a second one soon after opens `/rewind`.
+    last_esc: Option<Instant>,
     setup: Option<Setup>,
     /// The mesh radio (#124): the strip above the prompt while it's on.
     radio: RadioView,
@@ -467,6 +495,7 @@ impl App {
             approval: None,
             approval_armed_at: None,
             picker: None,
+            last_esc: None,
             setup: None,
             radio: RadioView::default(),
             radio_panel: false,
@@ -869,7 +898,7 @@ impl App {
                 } else {
                     // The picker takes the keyboard (#113): a palette opened while the list loaded goes.
                     self.palette = None;
-                    self.picker = Some(SessionPicker::new(&list, unix_ms()));
+                    self.picker = Some(Picker::Sessions(SessionPicker::new(&list, unix_ms())));
                     self.dirty = true;
                 }
             }
@@ -891,6 +920,29 @@ impl App {
                 };
                 let ago = crate::ui::session_picker::time_ago(resumed.updated_at, unix_ms());
                 self.system(format!("Resumed a session from {ago}{switched}."));
+                self.scroll.follow();
+            }
+            UiEvent::RewindPoints(points) => {
+                if self.busy() {
+                    self.system_error("Marv is working: stop the current turn (Esc) before going back to an earlier message.");
+                } else if points.is_empty() {
+                    self.system("No earlier messages to go back to in this conversation (a compaction or /clear starts over).");
+                } else {
+                    self.palette = None;
+                    self.picker = Some(Picker::Rewind(RewindPicker::new(points, unix_ms())));
+                    self.dirty = true;
+                }
+            }
+            UiEvent::Rewound(rewound) => {
+                self.selection.reset();
+                self.agent_logs.clear();
+                self.viewing = None;
+                self.last_usage = None;
+                self.plan = rewound.plan;
+                self.transcript.replace(rewound.transcript);
+                self.system(rewound.notice);
+                // The message comes back to edit; whatever was being typed meanwhile is replaced by it.
+                self.prompt.set(rewound.prompt);
                 self.scroll.follow();
             }
             UiEvent::Flash(text) => {
@@ -1528,6 +1580,17 @@ impl App {
                 } else if self.approval.is_none() && self.picker.is_none() {
                     // Idle, at the prompt: Esc also says no to the suggestion (shown or on its way, Greptile #83).
                     self.port.stop_suggesting();
+                    // #308: Esc Esc at an empty prompt opens /rewind. Only idle (busy, Esc stops the turn above, so it
+                    // never takes an interrupt) and only with nothing typed (Esc there never loses a draft).
+                    if self.prompt.value.is_empty() && self.queued.is_empty() {
+                        if self.last_esc.take().is_some_and(|at| now.duration_since(at) <= DOUBLE_ESC) {
+                            self.port.run_command("/rewind".into());
+                        } else {
+                            self.last_esc = Some(now);
+                        }
+                    } else {
+                        self.last_esc = None;
+                    }
                 }
             }
             // ctrl+o: show or hide details under their entries: subagents' steps and whole diffs.
@@ -1556,7 +1619,10 @@ impl App {
             _ => {}
         }
 
-        if let Some(picker) = self.picker.as_mut().filter(|_| self.approval.is_none()) {
+        if key.code != KeyCode::Esc {
+            self.last_esc = None;
+        }
+        if let Some(Picker::Sessions(picker)) = self.picker.as_mut().filter(|_| self.approval.is_none()) {
             match picker.on_key(key) {
                 Some(PickerOutcome::Pick(id)) => {
                     self.picker = None;
@@ -1567,6 +1633,21 @@ impl App {
                     }
                 }
                 Some(PickerOutcome::Cancel) => self.picker = None,
+                None => {}
+            }
+        } else if let Some(Picker::Rewind(picker)) = self.picker.as_mut().filter(|_| self.approval.is_none()) {
+            match picker.on_key(key) {
+                Some(RewindOutcome::Pick(turn, kind)) => {
+                    self.picker = None;
+                    if self.busy() {
+                        self.system_error(
+                            "Marv is working: stop the current turn (Esc) before going back to an earlier message.",
+                        );
+                    } else {
+                        self.port.rewind(turn, kind);
+                    }
+                }
+                Some(RewindOutcome::Cancel) => self.picker = None,
                 None => {}
             }
         } else if let Some((_, view)) = &mut self.approval {
@@ -2239,6 +2320,7 @@ mod tests {
         Queue(String),
         LoadProcesses(Option<String>),
         StopProcess(String),
+        Rewind(u32, crate::view::RewindKind),
     }
 
     #[derive(Default)]
@@ -2311,6 +2393,9 @@ mod tests {
         }
         fn resume(&self, id: Option<String>) {
             self.calls.lock().unwrap().push(Call::Resume(id));
+        }
+        fn rewind(&self, turn: u32, kind: crate::view::RewindKind) {
+            self.calls.lock().unwrap().push(Call::Rewind(turn, kind));
         }
         fn flush(&self) -> BoxFuture<'static, ()> {
             Box::pin(async {})
@@ -3009,6 +3094,74 @@ mod tests {
         assert!(!h.frame().contains("commit this"), "{}", h.frame());
         h.key(ENTER);
         assert_eq!(h.calls().iter().filter(|c| matches!(c, Call::Send(_))).count(), 2, "nothing was sent");
+    }
+
+    // #308: Esc Esc at an empty prompt, idle, opens /rewind; it never takes an interrupt or a draft.
+    #[test]
+    fn esc_esc_idle_at_an_empty_prompt_opens_rewind_and_nothing_else_does() {
+        let rewinds = |h: &Harness| h.calls().iter().filter(|c| **c == Call::Command("/rewind".into())).count();
+        let mut h = harness();
+        h.typed("go");
+        h.events([UiEvent::TextDelta("Done.".into()), turn_end()]);
+        h.key(ESC);
+        h.advance(200);
+        h.key(ESC);
+        assert_eq!(rewinds(&h), 1);
+        // Too far apart: two single Escs.
+        h.key(ESC);
+        h.advance(1000);
+        h.key(ESC);
+        assert_eq!(rewinds(&h), 1);
+        // With a draft typed: Esc keeps it, and doesn't rewind.
+        h.advance(1000);
+        h.key(KeyCode::Char('x'));
+        h.key(ESC);
+        h.key(ESC);
+        assert_eq!(rewinds(&h), 1);
+        assert_eq!(h.app.prompt.value, "x");
+        h.ctrl('c');
+        // During a turn, Esc Esc stops it, and only that.
+        h.typed("again");
+        h.key(ESC);
+        h.key(ESC);
+        assert_eq!(rewinds(&h), 1);
+        assert!(h.calls().contains(&Call::Abort));
+    }
+
+    #[test]
+    fn the_rewind_picker_chooses_a_message_and_what_to_put_back_then_the_message_comes_back() {
+        use crate::view::{RewindFiles, RewindKind, RewindPoint, Rewound};
+        let mut h = harness();
+        h.typed("first");
+        h.events([UiEvent::TextDelta("Done.".into()), turn_end()]);
+        h.typed("second");
+        h.events([UiEvent::TextDelta("Done again.".into()), turn_end()]);
+        h.event(UiEvent::RewindPoints(vec![
+            RewindPoint { turn: 2, at_ms: 0, text: "second".into(), files: RewindFiles::Restore(1) },
+            RewindPoint { turn: 1, at_ms: 0, text: "first".into(), files: RewindFiles::Restore(2) },
+        ]));
+        let frame = h.frame();
+        assert!(frame.contains("Go back to an earlier message"), "{frame}");
+        h.key(DOWN);
+        h.key(ENTER);
+        assert!(h.frame().contains("Restore the conversation and files"), "{}", h.frame());
+        h.key(ENTER);
+        assert_eq!(h.calls().last(), Some(&Call::Rewind(1, RewindKind::Both)));
+        assert!(h.app.picker.is_none());
+        h.event(UiEvent::Rewound(Rewound {
+            transcript: vec![],
+            plan: None,
+            prompt: "first".into(),
+            notice: "↶ Went back to your message.".into(),
+        }));
+        let frame = h.frame();
+        assert!(!frame.contains("Done again."), "{frame}");
+        assert!(frame.contains("Went back to your message"), "{frame}");
+        assert_eq!(h.app.prompt.value, "first");
+        // Nothing to go back to: said, no picker.
+        h.event(UiEvent::RewindPoints(vec![]));
+        assert!(h.app.picker.is_none());
+        assert!(h.frame().contains("No earlier messages to go back to"));
     }
 
     #[test]

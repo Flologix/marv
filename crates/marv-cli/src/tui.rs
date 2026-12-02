@@ -229,6 +229,23 @@ fn plan_of(run: &marv_agent::ToolRun) -> Option<Vec<view::PlanItem>> {
     display.plan.as_deref().map(view_plan)
 }
 
+/// Said when `/rewind` comes during a turn (#308).
+const REWIND_WORKING: &str = "Marv is working: stop the current turn (Esc) before going back to an earlier message.";
+
+/// A rewind point, for the picker (#308).
+fn view_rewind_point(point: marv_session::RewindChoice) -> view::RewindPoint {
+    view::RewindPoint {
+        turn: point.turn,
+        at_ms: point.at_ms,
+        text: point.text,
+        files: match point.files {
+            marv_session::RewindFiles::Restore { turns } => view::RewindFiles::Restore(turns.len()),
+            marv_session::RewindFiles::Unchanged => view::RewindFiles::Unchanged,
+            marv_session::RewindFiles::Missing(why) => view::RewindFiles::Missing(why),
+        },
+    }
+}
+
 fn view_plan(items: &[marv_tools::PlanItem]) -> Vec<view::PlanItem> {
     items
         .iter()
@@ -1985,6 +2002,90 @@ impl Bridge {
         }
     }
 
+    /// `/rewind` and Esc Esc (#308): the person's earlier messages, for the picker. Outside a turn only.
+    fn rewind_list(self: &Arc<Self>) {
+        if self.activity.busy.load(Ordering::SeqCst) || self.session.busy() {
+            return self.emit(system(REWIND_WORKING, true));
+        }
+        let me = self.clone();
+        tokio::spawn(async move {
+            match me.session.rewind_points().await {
+                Ok(points) => me.emit(UiEvent::RewindPoints(points.into_iter().map(view_rewind_point).collect())),
+                Err(e) => me.emit(system(format!("Couldn't list your earlier messages: {e}"), true)),
+            }
+        });
+    }
+
+    /// The rewind picker's choice: puts it back, then shows what happened (the message back in the prompt for a
+    /// rewind of the conversation).
+    fn rewind_to(self: &Arc<Self>, turn: u32, kind: view::RewindKind) {
+        if self.activity.busy.load(Ordering::SeqCst) || self.session.busy() {
+            return self.emit(system(REWIND_WORKING, true));
+        }
+        let me = self.clone();
+        self.activity.set_busy(true);
+        tokio::spawn(async move {
+            let kind = match kind {
+                view::RewindKind::Both => marv_session::RewindKind::Both,
+                view::RewindKind::Conversation => marv_session::RewindKind::Conversation,
+                view::RewindKind::Files => marv_session::RewindKind::Files,
+            };
+            me.emit(UiEvent::Busy(Some("Going back…".into())));
+            let rewound = me.session.rewind(turn, kind).await;
+            me.emit(UiEvent::Busy(None));
+            match rewound {
+                Ok(rewound) => me.show_rewound(rewound),
+                Err(e) => me.emit(system(format!("Couldn't go back: {e}"), true)),
+            }
+            me.activity.set_busy(false);
+        });
+    }
+
+    fn show_rewound(&self, rewound: marv_session::Rewound) {
+        let files = rewound.files.join("; ");
+        let Some(prompt) = rewound.prompt else {
+            let text = if files.is_empty() { "No file changed since that message: nothing to put back.".into() } else { files };
+            return self.emit(system(text, false));
+        };
+        let mut notice = "↶ Went back to your message: edit it and press Enter to carry on from there".to_string();
+        if rewound.saved_as.is_some() {
+            notice.push_str(". The conversation you left is kept as a session of its own (/resume)");
+        }
+        if !files.is_empty() {
+            notice.push_str(&format!(". {files}"));
+        }
+        notice.push('.');
+        self.emit(UiEvent::Rewound(view::Rewound {
+            transcript: rewound.transcript.iter().filter_map(transcript_message).collect(),
+            plan: rewound.plan.as_deref().map(view_plan),
+            prompt,
+            notice,
+        }));
+        self.emit(UiEvent::StatusInfo(self.status_info()));
+    }
+
+    /// `/fork [title]` (#308): carries on in a copy of this session; the original stays for /resume.
+    fn fork(self: &Arc<Self>, title: Option<String>) {
+        if self.activity.busy.load(Ordering::SeqCst) || self.session.busy() {
+            return self.emit(system("Marv is working: stop the current turn (Esc) before /fork.", true));
+        }
+        let me = self.clone();
+        tokio::spawn(async move {
+            match me.session.fork(title.as_deref()).await {
+                Ok(forked) => {
+                    let text = format!(
+                        "Forked: you're now in \"{}\". The original stays as it was (/resume).",
+                        printable(&forked.title)
+                    );
+                    me.emit(system(text, false));
+                    me.radio_title();
+                    me.report_session().await;
+                }
+                Err(e) => me.emit(system(format!("Couldn't fork: {e}"), true)),
+            }
+        });
+    }
+
     /// Saves the config, has the session use it from its next turn, and says `notice`.
     fn save_config(&self, next: FileConfig, notice: String) {
         if let Err(e) = self.store.save(&next) {
@@ -2247,6 +2348,8 @@ impl Bridge {
                 )),
             },
             CommandAction::Undo => self.undo(),
+            CommandAction::Rewind => self.rewind_list(),
+            CommandAction::Fork { title } => self.fork(title),
             CommandAction::Steps { every } => {
                 let saved = self.with_file(|f| f.max_steps = Some(MaxStepsSetting::Every(every)));
                 // MARV_MAX_STEPS still wins over the file: say what's saved, and what this session actually uses.
@@ -3338,6 +3441,10 @@ impl SessionPort for Port {
         });
     }
 
+    fn rewind(&self, turn: u32, kind: view::RewindKind) {
+        self.0.rewind_to(turn, kind);
+    }
+
     fn resume(&self, id: Option<String>) {
         let bridge = self.0.clone();
         tokio::spawn(async move {
@@ -3851,7 +3958,7 @@ mod tests {
     mod undo {
         use super::*;
 
-        fn repo(dirs: &Dirs) {
+        pub(super) fn repo(dirs: &Dirs) {
             for args in [
                 &["init", "-q", "-b", "main"][..],
                 &["add", "-A"],
@@ -3862,23 +3969,23 @@ mod tests {
         }
 
         /// One reply that reads `path`, then writes it: the edit tools change an existing file only once it's read.
-        fn read_and_write(path: &str, content: &str) -> Vec<ProviderEvent> {
+        pub(super) fn read_and_write(path: &str, content: &str) -> Vec<ProviderEvent> {
             let mut reply = write("w", path, content);
             let arguments = serde_json::json!({ "path": path }).to_string();
             reply.insert(0, ProviderEvent::ToolCall(ToolCall { id: "r".into(), name: "read_file".into(), arguments }));
             reply
         }
 
-        fn note(dirs: &Dirs) -> String {
+        pub(super) fn note(dirs: &Dirs) -> String {
             std::fs::read_to_string(dirs.project.join("notes.txt")).unwrap()
         }
 
-        fn is_message(e: &UiEvent, part: &str) -> bool {
+        pub(super) fn is_message(e: &UiEvent, part: &str) -> bool {
             matches!(e, UiEvent::Message(m) if m.text.contains(part))
         }
 
         /// A bridge whose first turn ("change the note") read notes.txt and wrote it, approved.
-        async fn after_a_turn(dirs: &Dirs) -> (Port, UnboundedReceiver<UiEvent>) {
+        pub(super) async fn after_a_turn(dirs: &Dirs) -> (Port, UnboundedReceiver<UiEvent>) {
             repo(dirs);
             let replies = vec![read_and_write("notes.txt", "buy bread\n"), say("Changed the note.")];
             let (tx, mut rx) = unbounded_channel();
@@ -3954,6 +4061,55 @@ mod tests {
             port.answer(*id, view::Decision::Yes);
             until(&mut rx, |e| matches!(e, UiEvent::TurnEnd { .. })).await;
             assert_eq!(note(&dirs), "x\n");
+        }
+    }
+
+    // #308: /rewind lists the person's messages; the picker's choice goes back, the message returns to the prompt.
+    mod rewind {
+        use super::undo::{after_a_turn, is_message, note, read_and_write, repo};
+        use super::*;
+
+        #[tokio::test]
+        async fn rewind_lists_the_messages_and_going_back_restores_files_and_conversation() {
+            let dirs = Dirs::new();
+            let (port, mut rx) = after_a_turn(&dirs).await;
+            // /fork carries on in a copy; its messages can be gone back to as well.
+            port.run_command("/fork try again".into());
+            let seen = until(&mut rx, |e| is_message(e, "ork")).await;
+            let text = texts(&seen).last().cloned().unwrap_or_default();
+            assert!(text.contains("Forked: you're now in \"try again\""), "{text}");
+            port.run_command("/rewind".into());
+            let seen = until(&mut rx, |e| matches!(e, UiEvent::RewindPoints(_))).await;
+            let Some(UiEvent::RewindPoints(points)) = seen.last() else { unreachable!() };
+            assert_eq!(points.len(), 1);
+            assert_eq!(points[0].text, "change the note");
+            assert_eq!(points[0].files, view::RewindFiles::Restore(1));
+            port.rewind(points[0].turn, view::RewindKind::Both);
+            let seen = until(&mut rx, |e| matches!(e, UiEvent::Rewound(_))).await;
+            let Some(UiEvent::Rewound(rewound)) = seen.last() else { unreachable!() };
+            assert_eq!(rewound.prompt, "change the note");
+            assert!(rewound.transcript.is_empty());
+            assert!(rewound.notice.contains("kept as a session of its own"), "{}", rewound.notice);
+            assert_eq!(note(&dirs), "hi\n");
+        }
+
+        #[tokio::test]
+        async fn refused_during_a_turn() {
+            let dirs = Dirs::new();
+            repo(&dirs);
+            let replies = vec![read_and_write("notes.txt", "x\n"), say("Done.")];
+            let (tx, mut rx) = unbounded_channel();
+            let port = Port(Bridge::start(startup(&dirs, Some(asks()), replies, None), tx).unwrap());
+            port.send("go".into());
+            let seen = until(&mut rx, |e| matches!(e, UiEvent::Approval { .. })).await;
+            let Some(UiEvent::Approval { id, .. }) = seen.last() else { unreachable!() };
+            port.run_command("/rewind".into());
+            let seen = until(&mut rx, |e| is_message(e, "before going back")).await;
+            assert!(!seen.iter().any(|e| matches!(e, UiEvent::RewindPoints(_))));
+            port.run_command("/fork".into());
+            until(&mut rx, |e| is_message(e, "before /fork")).await;
+            port.answer(*id, view::Decision::Yes);
+            until(&mut rx, |e| matches!(e, UiEvent::TurnEnd { .. })).await;
         }
     }
 
