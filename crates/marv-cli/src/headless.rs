@@ -256,7 +256,8 @@ pub fn build_approver(names: &[String], must_ask: MustAsk) -> Result<HeadlessApp
 
 /// Whether `marv -p` offers web_fetch: when `--approve` or the config's `"approve"` names the `web` scope. A fetch is
 /// always asked (yolo doesn't run it), and nothing else in `marv -p` could say yes, so without it every call would be
-/// refused.
+/// refused. web_search (#302) comes and goes with it: a search's results lead to fetches, and a run without the web
+/// scope (a benchmark) shouldn't go looking online at all.
 pub fn offers_web(approve: &[String], config_approve: &[String]) -> bool {
     approve.iter().chain(config_approve).any(|name| name == "web")
 }
@@ -426,6 +427,11 @@ impl Collector {
             }
             E::Compaction(result) => Some(marv_session::compaction_json(result)),
             E::Notice { text } => Some(json!({"type": "notice", "text": text})),
+            // #306: what the prompt's @-mentions attached.
+            E::Attached { items } => Some(json!({
+                "type": "attached",
+                "items": items.iter().map(|a| json!({"path": a.path, "summary": a.summary})).collect::<Vec<_>>(),
+            })),
             E::TurnEnd { reason, .. } => {
                 self.reason = reason.as_str().into();
                 None
@@ -522,6 +528,8 @@ pub struct HeadlessOptions {
     pub trust_project: bool,
     /// `--time-limit`: seconds for the whole run.
     pub time_limit: Option<u64>,
+    /// `--add-dir` (#307): folders this run works in besides the project, as typed. Not saved, none restored.
+    pub add_dir: Vec<String>,
     /// `--answers`: a JSON file of answers to the model's questions (#305).
     pub answers: Option<std::path::PathBuf>,
     /// `--mode plan` (#303): the run explores read-only and its result carries the plan; nothing is carried out.
@@ -693,8 +701,21 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
         let shown: Vec<String> = writable.iter().map(|d| marv_session::paths::shorten_home(d, &home)).collect();
         eprintln!("Writable in the sandbox besides the project (config): {}", shown.join(", "));
     }
+    // `--add-dir` (#307): checked like /add-dir; a refused one stops the run (it was asked for by name).
+    let here = marv_sandbox::roots::HereRules::new(&root);
+    let (added, added_problems) = marv_session::added_dirs::restore(&[], &options.add_dir, &root, &here.rules());
+    if !added_problems.is_empty() {
+        for problem in &added_problems {
+            eprintln!("marv: {problem}");
+        }
+        return ExitCode::Error;
+    }
+    if let Some(line) = marv_session::added_dirs::startup_line(&added, &home) {
+        eprintln!("{line}");
+    }
     // Where a door's program (gh, herdr) is never taken from: the project and the sandbox's writable folders.
-    let door_outside: Vec<std::path::PathBuf> = std::iter::once(root.clone()).chain(writable.iter().cloned()).collect();
+    let door_outside: Vec<std::path::PathBuf> =
+        std::iter::once(root.clone()).chain(writable.iter().cloned()).chain(added.iter().cloned()).collect();
     let mut builder = marv_session::SessionBuilder::new(root.clone(), provider)
         .sources(&[marv_session::sources::Source::User, marv_session::sources::Source::Project])
         .max_steps(options.max_steps.unwrap_or(config.max_steps))
@@ -704,7 +725,8 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
         .persist(marv_session::sdk::Store::Default)
         .trajectories(if config.trajectories { marv_session::sdk::Store::Default } else { marv_session::sdk::Store::Off })
         .pre_approve(&seeds)
-        .writable(writable);
+        .writable(writable)
+        .added(added);
     if let Some(approve) = approve {
         builder = builder.approve(approve);
     }

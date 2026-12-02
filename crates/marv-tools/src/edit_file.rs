@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use crate::diff::{change_summary, diff_text, shown_diff};
 use crate::edit_match::{EditResult, Fuzzy, apply_edit, closest_lines};
 use crate::file_lock::with_file_lock;
-use crate::files::{is_directory, project_path, refuse_git, require_regular_file, resolve_in_project, touches_git};
+use crate::files::{is_directory, project_path, refuse_git_in, require_regular_file, resolve_in_project, touches_git};
 use crate::read_file::numbered_line;
 use crate::repair::repair_path_field;
 use crate::syntax::{broken_by, syntax_note};
@@ -101,7 +101,7 @@ pub fn not_found(shown: &str, text: &str, old_string: &str) -> String {
 pub async fn plan(input: &EditFileInput, ctx: &ToolContext) -> Result<Plan, ToolError> {
     let absolute = resolve_in_project(ctx, &input.path)?;
     if ctx.confined {
-        refuse_git(&ctx.root, &absolute)?;
+        refuse_git_in(ctx, &absolute)?;
     }
     let shown = project_path(&ctx.root, &absolute);
     if is_directory(&absolute) {
@@ -273,12 +273,28 @@ pub(crate) fn package_json(path: &str, ctx: &ToolContext) -> Option<std::path::P
     (absolute.file_name()? == "package.json").then_some(absolute)
 }
 
-/// What "always" covers for a file change: every file change ("files"), or, when the project is the home folder (or
-/// holds it) and every path lies in one visible two-level folder of the home (`marv_sandbox::home::home_subfolder`),
-/// file changes in that folder only (`registry::HOME_FOLDER_FILES`). Any other home-folder change keeps "files", which
-/// is asked every time there (`registry::home_file_write`).
+/// What "always" covers for a file change: every file change in the project ("files"); file changes in one of the
+/// session's added folders when every path lies in that one (`registry::ADDED_FOLDER_FILES` and its real path, #307:
+/// "always" works per root); or, when the project is the home folder (or holds it) and every path lies in one visible
+/// two-level folder of the home (`marv_sandbox::home::home_subfolder`), file changes in that folder only
+/// (`registry::HOME_FOLDER_FILES`). Any other home-folder change keeps "files", which is asked every time there
+/// (`registry::home_file_write`).
 pub(crate) fn files_scope(paths: &[&str], ctx: &ToolContext) -> Scope {
     let everything = Scope { key: "files".into(), description: "file changes".into() };
+    let roots: Vec<Option<std::path::PathBuf>> = paths
+        .iter()
+        .map(|path| resolve_in_project(ctx, path).ok().and_then(|a| crate::files::added_root(ctx, &a).map(Into::into)))
+        .collect();
+    if roots.iter().any(Option::is_some) {
+        // One added folder for every path, or a key no other change shares: neither a project's "always" nor another
+        // folder's covers a change here.
+        let mut named: Vec<String> = roots.iter().map(|r| r.as_deref().unwrap_or(&ctx.root).display().to_string()).collect();
+        named.dedup();
+        return Scope {
+            key: format!("{}{}", crate::registry::ADDED_FOLDER_FILES, named.join("|")),
+            description: format!("file changes in {}", named.join(", ")),
+        };
+    }
     if ctx.home.as_os_str().is_empty() || paths.is_empty() || !marv_sandbox::home_project(&ctx.root, &ctx.home) {
         return everything;
     }
@@ -296,8 +312,9 @@ pub(crate) fn files_scope(paths: &[&str], ctx: &ToolContext) -> Scope {
     Scope { key: format!("{}{shown}", crate::registry::HOME_FOLDER_FILES), description: format!("file changes in ~/{shown}") }
 }
 
-/// The protected rule a project path falls under (marv-rs); a path outside the project is left to `resolve_in_project`.
-/// When the project is the home folder (or holds it), the home's dotfiles and git hooks folders are protected too
+/// The protected rule a path falls under (marv-rs); a path outside the project is left to `resolve_in_project`. In an
+/// added folder (#307), that folder's rules, as if it were the project (its `.git`, `AGENTS.md`, `.envrc`...). When the
+/// project is the home folder (or holds it), the home's dotfiles and git hooks folders are protected too
 /// (`marv_sandbox::protected::home_rule`): this tool writes outside the sandbox.
 pub(crate) fn protected_target(path: &str, ctx: &ToolContext) -> Option<marv_sandbox::ProtectedRule> {
     let absolute = resolve_in_project(ctx, path).ok()?;
@@ -306,8 +323,16 @@ pub(crate) fn protected_target(path: &str, ctx: &ToolContext) -> Option<marv_san
     if crate::files::outside_project(ctx, &absolute) {
         return marv_sandbox::protected::home_rule(&ctx.root, &ctx.home, &absolute);
     }
+    let fails_closed = Some(marv_sandbox::ProtectedRule::GitDir);
+    if let Some(root) = crate::files::added_root(ctx, &absolute) {
+        let rule = marv_sandbox::protected_rule(root, &absolute).unwrap_or(fails_closed);
+        // An added folder outside the project has no project rule on top; one inside it (a home-folder project) does.
+        if rule.is_some() || marv_sandbox::resolve_in_project(&ctx.root, &absolute.to_string_lossy(), &ctx.home).is_err() {
+            return rule.or_else(|| marv_sandbox::protected::home_rule(&ctx.root, &ctx.home, &absolute));
+        }
+    }
     marv_sandbox::protected_rule(&ctx.root, &absolute)
-        .unwrap_or(Some(marv_sandbox::ProtectedRule::GitDir))
+        .unwrap_or(fails_closed)
         .or_else(|| marv_sandbox::protected::home_rule(&ctx.root, &ctx.home, &absolute))
 }
 

@@ -48,6 +48,7 @@ pub mod table;
 pub mod types;
 pub mod web;
 pub mod web_fetch;
+pub mod web_search;
 pub mod write_file;
 
 pub use exit_plan::{PlanModeHost, plan_items};

@@ -186,6 +186,9 @@ Each guard's doc comment says how it was proven: the guard was reverted, and the
 | Hidden web text: off-screen and zero-size styles | `web.rs::text_hidden_off_screen_or_in_a_zero_size_box_is_dropped` | Proven (#5) |
 | Hidden web text: zero-width and tag characters | `web.rs::invisible_characters_never_reach_the_model` | Proven (#5) |
 | Hidden web text: HTML comments in raw Markdown | `web.rs::html_comments_in_raw_markdown_are_dropped` | Proven (#5) |
+| web_search: tainted, every search asks a person (`must_ask`, even in yolo); a no sends nothing | `web.rs::a_tainted_search_asks_a_person_every_time_and_a_no_sends_nothing` | Proven (#302) |
+| web_search: unasked only in an untainted turn the person started; its results taint | `web.rs::a_search_runs_unasked_only_in_an_untainted_turn_the_person_started` | Proven (#302) |
+| web_search: a search key never comes back in a result | `web.rs::a_search_key_never_comes_back_in_a_result` | Proven (#302) |
 | File changes: an edit after another session's write is refused until the file is read again (two processes) | `stale_writes.rs::an_edit_after_another_sessions_write_is_refused_until_reread` | Proven |
 | File changes: an existing file the session never read can't be overwritten or edited; a new file can | `stale_writes.rs::an_existing_file_never_read_cant_be_overwritten` | Proven |
 | File changes: the check and the write are one step under a cross-process lock | `stale_writes.rs::the_check_and_write_are_atomic_across_processes` | Proven |

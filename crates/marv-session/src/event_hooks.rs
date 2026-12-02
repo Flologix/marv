@@ -118,12 +118,23 @@ fn quoted(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"))
 }
 
-/// A fresh folder only this user can read, for one hook's stdin and stderr.
-fn private_dir() -> std::io::Result<PathBuf> {
-    use std::os::unix::fs::DirBuilderExt;
-    let dir = std::env::temp_dir().join(format!("marv-hook-{}-{}", std::process::id(), marv_fs::random_hex()));
-    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
-    Ok(dir)
+/// A fresh folder only this user can read, for one hook's stdin and stderr. Removed when dropped, however the run
+/// ends: finished, timed out, stopped, or its future dropped mid-run (a turn that ends while a hook runs).
+struct PrivateDir(PathBuf);
+
+impl PrivateDir {
+    fn new() -> std::io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::env::temp_dir().join(format!("marv-hook-{}-{}", std::process::id(), marv_fs::random_hex()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// Runs one lifecycle hook in `root` with `input` on its stdin: bash, outside the sandbox, the host door's
@@ -142,17 +153,16 @@ pub async fn run_event_hook(hook: &HookCommand, root: &Path, input: &str, stop: 
         stderr: String::new(),
         ms: 0,
     };
-    let dir = match private_dir() {
+    let dir = match PrivateDir::new() {
         Ok(dir) => dir,
         Err(err) => {
             run.stderr = format!("no folder for its input: {err}");
             return run;
         }
     };
-    let (stdin, stderr) = (dir.join("input.json"), dir.join("stderr"));
+    let (stdin, stderr) = (dir.0.join("input.json"), dir.0.join("stderr"));
     if let Err(err) = std::fs::write(&stdin, input) {
         run.stderr = format!("couldn't write its input: {err}");
-        let _ = std::fs::remove_dir_all(&dir);
         return run;
     }
     // On lines of their own: the command may end with a comment, or be several lines.
@@ -167,7 +177,7 @@ pub async fn run_event_hook(hook: &HookCommand, root: &Path, input: &str, stop: 
     };
     let result = marv_tools::bash::run_command(options, &marv_sandbox::Sandbox::from_env(false), stop).await;
     let err = std::fs::read(&stderr).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(dir);
     run.exit_code = result.exit_code;
     run.timed_out = result.timed_out;
     run.stdout = cap_output(&result.output, OUTPUT_CAP).to_string();
@@ -456,10 +466,19 @@ mod tests {
     use crate::hooks::EventHook;
     use serde_json::json;
 
-    fn temp() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("marv-event-hooks-{}-{}", std::process::id(), marv_fs::random_hex()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::canonicalize(dir).unwrap()
+    /// A temp project folder, removed on drop (a failing test leaves nothing behind either).
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("marv-event-hooks-{}-{}", std::process::id(), marv_fs::random_hex()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(std::fs::canonicalize(dir).unwrap())
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     fn hooks(event: HookEvent, list: Vec<EventHook>, root: &Path) -> EventHooks {
@@ -550,7 +569,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_hook_reads_its_input_on_stdin_and_answers_with_exit_2_on_stderr() {
-        let root = temp();
+        let dir = Temp::new();
+        let root = dir.0.clone();
         let h = hooks(
             HookEvent::PreToolUse,
             vec![hook(Some("Bash"), "cat > input.json; echo 'rm -rf is not allowed' >&2; exit 2"), hook(None, "touch never")],
@@ -579,12 +599,12 @@ mod tests {
         // Another tool: the Bash matcher doesn't pick it, the unmatched one does.
         let out = h.run(HookEvent::PreToolUse, Some("read_file"), Map::new(), &CancellationToken::new()).await;
         assert!(out.block.is_none() && root.join("never").exists());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
     async fn json_on_stdout_answers_and_ask_wins_over_allow() {
-        let root = temp();
+        let dir = Temp::new();
+        let root = dir.0.clone();
         let allow = r#"echo '{"hookSpecificOutput":{"permissionDecision":"allow"}}'"#;
         let ask = r#"echo '{"hookSpecificOutput":{"permissionDecision":"ask"}}'"#;
         let h = hooks(HookEvent::PreToolUse, vec![hook(None, allow), hook(None, ask), hook(None, allow)], &root);
@@ -595,12 +615,12 @@ mod tests {
             h.run(HookEvent::PreToolUse, Some("bash"), Map::new(), &CancellationToken::new()).await.permission,
             HookPermission::Allow
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
     async fn a_hook_past_its_timeout_is_killed_and_only_noted() {
-        let root = temp();
+        let dir = Temp::new();
+        let root = dir.0.clone();
         let mut slow = hook(None, "sleep 30; exit 2");
         slow.hook.timeout = Duration::from_millis(300);
         let h = hooks(HookEvent::PreToolUse, vec![slow], &root);
@@ -609,7 +629,38 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
         assert!(out.block.is_none(), "a timeout never blocks");
         assert_eq!(out.notes, ["preToolUse hook sleep 30; exit 2: timed out after 0 s (not waited for)"]);
-        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The private folder for a hook's stdin and stderr is gone after a run, a timeout, and a run whose future was
+    /// dropped mid-hook (a turn that ended). CI fails on leftover `/tmp/marv-*` folders. The hook names its own stdin
+    /// file (`/proc`), so the check sees only this run's folder.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_private_folder_is_removed_however_the_run_ends() {
+        let dir = Temp::new();
+        let root = dir.0.clone();
+        let where_ = root.join("where");
+        let folder = || PathBuf::from(std::fs::read_to_string(&where_).unwrap().trim()).parent().unwrap().to_path_buf();
+        let tell = format!("readlink /proc/$$/fd/0 > '{}'", where_.display());
+        for (command, timeout, drop_after) in [
+            (format!("{tell}; exit 0"), Duration::from_secs(60), None),
+            (format!("{tell}; sleep 30"), Duration::from_millis(500), None),
+            (format!("{tell}; sleep 30"), Duration::from_secs(60), Some(Duration::from_millis(500))),
+        ] {
+            let _ = std::fs::remove_file(&where_);
+            let mut h = hook(None, &command);
+            h.hook.timeout = timeout;
+            let h = hooks(HookEvent::Stop, vec![h], &root);
+            let stop = CancellationToken::new();
+            let run = h.run(HookEvent::Stop, None, Map::new(), &stop);
+            match drop_after {
+                Some(after) => assert!(tokio::time::timeout(after, run).await.is_err(), "{command}"),
+                None => drop(run.await),
+            }
+            let folder = folder();
+            assert!(folder.file_name().unwrap().to_string_lossy().starts_with("marv-hook-"), "{}", folder.display());
+            assert!(!folder.exists(), "{command}: {} was left behind", folder.display());
+        }
     }
 
     #[test]

@@ -27,8 +27,8 @@ use grep_regex::RegexMatcherBuilder;
 use grep_searcher::{Searcher, SearcherBuilder, sinks};
 
 use crate::files::{
-    files_under, is_directory, is_regular_file, is_tool_output, looks_binary, project_path, require_regular_file,
-    resolve_in_project, resolve_readable, with_saved_source,
+    files_under, git_env_for, is_directory, is_regular_file, is_tool_output, looks_binary, project_path, require_regular_file,
+    resolve_in_project, resolve_readable, root_of, shown_under, with_saved_source,
 };
 use crate::glob::glob_matcher;
 use crate::repair::repair_path_field;
@@ -110,7 +110,9 @@ impl Tool for Grep {
         let path = input.path.as_deref().unwrap_or(".");
         // The project, or a cut tool output saved whole (#61).
         let target = resolve_readable(ctx, path)?;
-        let base = project_path(&ctx.root, &target);
+        // The project, or an added folder (#307): listed from its own root, its files named by their absolute paths.
+        let root = root_of(ctx, &target).to_path_buf();
+        let base = project_path(&root, &target);
         // A glob without a slash matches the file name anywhere ("*.ts"); with one, the project path.
         let filter = input.glob.as_deref().map(|g| Ok::<_, ToolError>((glob_matcher(g)?, g.contains('/')))).transpose()?;
         let wanted = |file: &str| match &filter {
@@ -120,17 +122,18 @@ impl Tool for Grep {
         };
 
         let files: Vec<String> = if is_directory(&target) {
-            files_under(&ctx.root, &base, &ctx.git_env)
+            files_under(&root, &base, &git_env_for(ctx, &root))
                 .await?
                 .into_iter()
+                .filter(|file| wanted(file))
+                .map(|file| shown_under(ctx, &root, file))
                 // A symlink in the project can point outside it; resolve_in_project refuses those, as read_file does.
                 .filter(|file| resolve_in_project(ctx, file).is_ok_and(|p| is_regular_file(&p)))
                 .collect()
         } else {
             require_regular_file(&target, &base)?;
-            vec![base]
+            if wanted(&base) { vec![shown_under(ctx, &root, base)] } else { Vec::new() }
         };
-        let files: Vec<String> = files.into_iter().filter(|f| wanted(f)).collect();
 
         // A saved output is searched whatever its size: it's there to be searched, and Marv wrote it (bash keeps 2M
         // characters at most).

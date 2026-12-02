@@ -31,14 +31,39 @@ pub const IGNORED_DIRS: &[&str] =
 /// Long enough for a big repository, short enough that a blocked git (a FIFO named `.gitignore`) gives up.
 pub const LIST_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// A path the model gave, resolved inside the project (see `marv_sandbox::resolve_in_project`). With
-/// `ToolContext::files_anywhere` (a disposable container), a path outside the project is taken as given (normalized,
-/// `~/` expanded) instead of refused; one inside still gets every check.
+/// A path the model gave, resolved inside the project (see `marv_sandbox::resolve_in_project`), or inside one of the
+/// session's added folders (#307, `ToolContext::added`: an absolute or `~/` path there, checked after realpath against
+/// that folder exactly as a project path is against the project). With `ToolContext::files_anywhere` (a disposable
+/// container), a path outside every root is taken as given (normalized, `~/` expanded) instead of refused; one inside
+/// still gets every check.
 pub fn resolve_in_project(ctx: &ToolContext, path: &str) -> Result<PathBuf, ToolError> {
     match marv_sandbox::resolve_in_project(&ctx.root, path, &ctx.home) {
-        Err(marv_sandbox::SandboxError::OutsideProject { .. }) if ctx.files_anywhere => Ok(outside_path(ctx, path)),
+        Err(marv_sandbox::SandboxError::OutsideProject { .. }) => {
+            if let Some(root) = added_root(ctx, &outside_path(ctx, path)) {
+                let absolute = outside_path(ctx, path);
+                return Ok(marv_sandbox::resolve_in_project(root, &absolute.to_string_lossy(), &ctx.home)?);
+            }
+            if ctx.files_anywhere {
+                return Ok(outside_path(ctx, path));
+            }
+            Err(outside_every_root(ctx, path))
+        }
         result => Ok(result?),
     }
+}
+
+/// The refusal for a path outside the project, naming the added folders where there are some.
+fn outside_every_root(ctx: &ToolContext, path: &str) -> ToolError {
+    let refused = marv_sandbox::SandboxError::OutsideProject { path: path.to_string(), root: ctx.root.display().to_string() };
+    if ctx.added.is_empty() {
+        return refused.into();
+    }
+    let added: Vec<String> = ctx.added.iter().map(|d| format!("{}", d.display())).collect();
+    ToolError(format!(
+        "\"{path}\" is outside the project ({}) and the folders added to this session ({}). Use a path relative to the project root, or an absolute path inside an added folder.",
+        ctx.root.display(),
+        added.join(", ")
+    ))
 }
 
 /// `path` as an absolute path (`~/` expanded, relative to the project, normalized), for `files_anywhere`.
@@ -48,9 +73,35 @@ fn outside_path(ctx: &ToolContext, path: &str) -> PathBuf {
     marv_sandbox::paths::normalize(&absolute)
 }
 
-/// Whether `absolute` (as [`resolve_in_project`] returned it) lies outside the project: only with `files_anywhere`.
+/// The added folder (#307) `absolute` lies in, lexically: the deepest one, since in a home-folder project an added
+/// folder sits inside the project and its own rules apply there.
+pub fn added_root<'a>(ctx: &'a ToolContext, absolute: &Path) -> Option<&'a Path> {
+    ctx.added.iter().filter(|root| absolute.starts_with(root)).max_by_key(|root| root.as_os_str().len()).map(PathBuf::as_path)
+}
+
+/// The root whose rules apply to `absolute` (as [`resolve_in_project`] returned it): its added folder, else the
+/// project. `.git`, protected paths and the file listing are judged against it.
+pub fn root_of<'a>(ctx: &'a ToolContext, absolute: &Path) -> &'a Path {
+    added_root(ctx, absolute).unwrap_or(&ctx.root)
+}
+
+/// How a file found under `root` (root-relative, from [`files_under`]) is shown: project-relative in the project, by
+/// its absolute path in an added folder (so the model can pass it back).
+pub fn shown_under(ctx: &ToolContext, root: &Path, file: String) -> String {
+    if root == ctx.root { file } else { root.join(file).display().to_string() }
+}
+
+/// The git variables for listing `root`'s files: a worktree subagent's pinned ones belong to the project only.
+pub fn git_env_for(ctx: &ToolContext, root: &Path) -> Vec<(String, String)> {
+    if root == ctx.root { ctx.git_env.clone() } else { Vec::new() }
+}
+
+/// Whether `absolute` (as [`resolve_in_project`] returned it) lies outside the project and every added folder: only
+/// with `files_anywhere`.
 pub fn outside_project(ctx: &ToolContext, absolute: &Path) -> bool {
-    ctx.files_anywhere && marv_sandbox::resolve_in_project(&ctx.root, &absolute.to_string_lossy(), &ctx.home).is_err()
+    ctx.files_anywhere
+        && added_root(ctx, absolute).is_none()
+        && marv_sandbox::resolve_in_project(&ctx.root, &absolute.to_string_lossy(), &ctx.home).is_err()
 }
 
 /// For the reading tools (`read_file`, `grep`): a path inside the project, or a file in this session's saved tool
@@ -88,9 +139,21 @@ pub fn with_saved_source(ctx: &ToolContext, path: &Path, mut out: ToolOutput) ->
     out
 }
 
-/// For `auto_safe`: whether a path leads into `.git` (outside the project counts too).
+/// For `auto_safe`: whether a path leads into `.git` (outside the project and the added folders counts too). In an
+/// added folder, that folder's `.git` (#307).
 pub fn touches_git(ctx: &ToolContext, path: &str) -> bool {
-    marv_sandbox::touches_git(&ctx.root, path, &ctx.home)
+    match resolve_in_project(ctx, path) {
+        Ok(absolute) if added_root(ctx, &absolute).is_some() || outside_project(ctx, &absolute) => {
+            outside_project(ctx, &absolute)
+                || marv_sandbox::paths::inside_git_dir(root_of(ctx, &absolute), &absolute).unwrap_or(true)
+        }
+        _ => marv_sandbox::touches_git(&ctx.root, path, &ctx.home),
+    }
+}
+
+/// [`refuse_git`] against the root `absolute` lies in (the project, or its added folder).
+pub fn refuse_git_in(ctx: &ToolContext, absolute: &Path) -> Result<(), ToolError> {
+    Ok(refuse_git(root_of(ctx, absolute), absolute)?)
 }
 
 /// Hooks and fsmonitor are how a repository makes git run a program; Marv's own git calls turn both off.

@@ -229,6 +229,23 @@ fn plan_of(run: &marv_agent::ToolRun) -> Option<Vec<view::PlanItem>> {
     display.plan.as_deref().map(view_plan)
 }
 
+/// Said when `/rewind` comes during a turn (#308).
+const REWIND_WORKING: &str = "Marv is working: stop the current turn (Esc) before going back to an earlier message.";
+
+/// A rewind point, for the picker (#308).
+fn view_rewind_point(point: marv_session::RewindChoice) -> view::RewindPoint {
+    view::RewindPoint {
+        turn: point.turn,
+        at_ms: point.at_ms,
+        text: point.text,
+        files: match point.files {
+            marv_session::RewindFiles::Restore { turns } => view::RewindFiles::Restore(turns.len()),
+            marv_session::RewindFiles::Unchanged => view::RewindFiles::Unchanged,
+            marv_session::RewindFiles::Missing(why) => view::RewindFiles::Missing(why),
+        },
+    }
+}
+
 fn view_plan(items: &[marv_tools::PlanItem]) -> Vec<view::PlanItem> {
     items
         .iter()
@@ -406,6 +423,11 @@ pub fn map_event(
         // #124: Marv's line about a radio report it sent (checked names and fixed words; printable anyway).
         SessionEvent::RadioNote { text } => vec![system(printable(&format!("✻ {text}")), false)],
         SessionEvent::Notice { text } => vec![system(printable(&format!("✻ {text}")), false)],
+        // #306: dim, under the person's message; paths they typed or the project names (printable).
+        SessionEvent::Attached { items } => {
+            let line = marv_session::mentions::Attachments { items, ..Default::default() }.line();
+            vec![system(printable(&line), false)]
+        }
         SessionEvent::CheckpointFailed { message } => {
             // Said once while the same failure lasts (`checkpoint_turn`), so it says what follows for later turns.
             vec![system(
@@ -1045,6 +1067,10 @@ pub struct Startup {
     pub pre_approved: Vec<String>,
     /// Extra writable sandbox folders (#98), resolved (canonical, refused ones left out).
     pub writable: Vec<PathBuf>,
+    /// The folders added to the session (#307): the project's saved ones and this run's `--add-dir`, checked.
+    pub added: Vec<PathBuf>,
+    /// Saved or `--add-dir` folders that were refused, for the startup notice.
+    pub added_problems: Vec<String>,
     /// Problems with those two (an unknown scope name, a refused writable folder), for the startup notice.
     pub approval_problems: Vec<String>,
     /// gh is there and logged in (checked once at startup): the session offers the github tool (#47).
@@ -1095,6 +1121,7 @@ pub struct Bridge {
     pre_approved: Vec<String>,
     writable: Vec<PathBuf>,
     approval_problems: Vec<String>,
+    added_problems: Vec<String>,
     sessions: Option<Arc<SessionStore>>,
     trajectories_dir: Option<PathBuf>,
     last_checks: Mutex<Option<ProjectCheckResult>>,
@@ -1131,7 +1158,20 @@ pub struct Bridge {
     hooks_refused: Option<String>,
     /// The next-step suggestion being asked for after a turn: a new turn, a command or Esc stops it.
     suggesting: Mutex<Option<CancellationToken>>,
+    /// #306: the project's paths for the prompt's `@` list, listed once and again when they're old.
+    mention_paths: Arc<Mutex<MentionPaths>>,
 }
+
+/// [`Bridge::mention_paths`]: the last list, when it was made, and whether a listing runs.
+#[derive(Default)]
+struct MentionPaths {
+    list: Option<Arc<Vec<String>>>,
+    at: Option<std::time::Instant>,
+    listing: bool,
+}
+
+/// The `@` list's paths are listed again when they're older than this (files come and go during a session).
+const MENTION_PATHS_FRESH: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// [`Bridge::gate`]'s state.
 #[derive(Default)]
@@ -1220,6 +1260,8 @@ impl Bridge {
         init.mcp = s.mcp.clone();
         // Marv's own keys, redacted from every tool result (docs/SECURITY.md; the MCP servers' tokens are added per turn).
         init.secrets = marv_session::config::configured_secrets(s.file.as_ref(), &s.env, Some(&config));
+        // Where web_search goes (#302); its keys are among the secrets above.
+        init.web_search = Arc::new(config.web_search.clone());
         // The CLI started them, so the CLI closes them (on the way out).
         init.owns_mcp = false;
         init.approve = Some(Arc::new(TuiApprover(activity.clone())));
@@ -1241,11 +1283,15 @@ impl Bridge {
         // folders are resolved and checked already (refused ones are in approval_problems, not here).
         init.pre_approved = s.pre_approved.clone();
         init.writable = s.writable.clone();
+        // #307: the added folders, saved for this project as they change (/add-dir, /remove-dir).
+        init.added = s.added.clone();
+        init.added_store = Some(marv_session::added_dirs::AddedDirs::new(&s.config_dir, &s.root));
         // The person at this terminal approves each command on the host (#52); gh where it's logged in (#47).
         init.host_commands = true;
         init.github = s.github;
         // In a Herdr pane, the herdr tool (#74): reads, light actions, and commands and workers asked every time.
-        let outside: Vec<PathBuf> = std::iter::once(s.root.clone()).chain(s.writable.iter().cloned()).collect();
+        let outside: Vec<PathBuf> =
+            std::iter::once(s.root.clone()).chain(s.writable.iter().cloned()).chain(s.added.iter().cloned()).collect();
         init.herdr = marv_session::herdr_door::setup_from_env(&s.env, config.herdr_peers, &outside);
         // Spawned by a Marv whose conversation held untrusted text (MARV_TAINTED=1, #74): start tainted.
         init.tainted_at_start = marv_session::config::tainted_at_start(&s.env);
@@ -1315,6 +1361,7 @@ impl Bridge {
             pre_approved: s.pre_approved,
             writable: s.writable,
             approval_problems: s.approval_problems,
+            added_problems: s.added_problems,
             sessions: s.sessions,
             trajectories_dir,
             last_checks: Mutex::default(),
@@ -1337,6 +1384,7 @@ impl Bridge {
             gate: Mutex::default(),
             hooks_refused,
             suggesting: Mutex::default(),
+            mention_paths: Arc::default(),
         });
         *changed.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(&bridge));
         Ok(bridge)
@@ -1485,6 +1533,26 @@ impl Bridge {
                     ),
                     detail: Some(vec!["Commands can write there without asking; nothing else outside the project.".into()]),
                 },
+            ));
+        }
+        // #307: the added folders, restored or from --add-dir, in one line; and any that were left out.
+        if let Some(line) = marv_session::added_dirs::startup_line(&self.session.added_dirs(), &self.home) {
+            notes.push((
+                NoticeTone::Info,
+                NoticeItem {
+                    text: line,
+                    detail: Some(vec![
+                        "Marv reads and changes files there, asked like the project's; sandboxed commands can write there."
+                            .into(),
+                        "/add-dir lists them and adds one; /remove-dir drops one.".into(),
+                    ]),
+                },
+            ));
+        }
+        if !self.added_problems.is_empty() {
+            notes.push((
+                NoticeTone::Warning,
+                NoticeItem { text: "A folder wasn't added".into(), detail: Some(self.added_problems.clone()) },
             ));
         }
         if let Some(cut) = cut {
@@ -1955,6 +2023,90 @@ impl Bridge {
         }
     }
 
+    /// `/rewind` and Esc Esc (#308): the person's earlier messages, for the picker. Outside a turn only.
+    fn rewind_list(self: &Arc<Self>) {
+        if self.activity.busy.load(Ordering::SeqCst) || self.session.busy() {
+            return self.emit(system(REWIND_WORKING, true));
+        }
+        let me = self.clone();
+        tokio::spawn(async move {
+            match me.session.rewind_points().await {
+                Ok(points) => me.emit(UiEvent::RewindPoints(points.into_iter().map(view_rewind_point).collect())),
+                Err(e) => me.emit(system(format!("Couldn't list your earlier messages: {e}"), true)),
+            }
+        });
+    }
+
+    /// The rewind picker's choice: puts it back, then shows what happened (the message back in the prompt for a
+    /// rewind of the conversation).
+    fn rewind_to(self: &Arc<Self>, turn: u32, kind: view::RewindKind) {
+        if self.activity.busy.load(Ordering::SeqCst) || self.session.busy() {
+            return self.emit(system(REWIND_WORKING, true));
+        }
+        let me = self.clone();
+        self.activity.set_busy(true);
+        tokio::spawn(async move {
+            let kind = match kind {
+                view::RewindKind::Both => marv_session::RewindKind::Both,
+                view::RewindKind::Conversation => marv_session::RewindKind::Conversation,
+                view::RewindKind::Files => marv_session::RewindKind::Files,
+            };
+            me.emit(UiEvent::Busy(Some("Going back…".into())));
+            let rewound = me.session.rewind(turn, kind).await;
+            me.emit(UiEvent::Busy(None));
+            match rewound {
+                Ok(rewound) => me.show_rewound(rewound),
+                Err(e) => me.emit(system(format!("Couldn't go back: {e}"), true)),
+            }
+            me.activity.set_busy(false);
+        });
+    }
+
+    fn show_rewound(&self, rewound: marv_session::Rewound) {
+        let files = rewound.files.join("; ");
+        let Some(prompt) = rewound.prompt else {
+            let text = if files.is_empty() { "No file changed since that message: nothing to put back.".into() } else { files };
+            return self.emit(system(text, false));
+        };
+        let mut notice = "↶ Went back to your message: edit it and press Enter to carry on from there".to_string();
+        if rewound.saved_as.is_some() {
+            notice.push_str(". The conversation you left is kept as a session of its own (/resume)");
+        }
+        if !files.is_empty() {
+            notice.push_str(&format!(". {files}"));
+        }
+        notice.push('.');
+        self.emit(UiEvent::Rewound(view::Rewound {
+            transcript: rewound.transcript.iter().filter_map(transcript_message).collect(),
+            plan: rewound.plan.as_deref().map(view_plan),
+            prompt,
+            notice,
+        }));
+        self.emit(UiEvent::StatusInfo(self.status_info()));
+    }
+
+    /// `/fork [title]` (#308): carries on in a copy of this session; the original stays for /resume.
+    fn fork(self: &Arc<Self>, title: Option<String>) {
+        if self.activity.busy.load(Ordering::SeqCst) || self.session.busy() {
+            return self.emit(system("Marv is working: stop the current turn (Esc) before /fork.", true));
+        }
+        let me = self.clone();
+        tokio::spawn(async move {
+            match me.session.fork(title.as_deref()).await {
+                Ok(forked) => {
+                    let text = format!(
+                        "Forked: you're now in \"{}\". The original stays as it was (/resume).",
+                        printable(&forked.title)
+                    );
+                    me.emit(system(text, false));
+                    me.radio_title();
+                    me.report_session().await;
+                }
+                Err(e) => me.emit(system(format!("Couldn't fork: {e}"), true)),
+            }
+        });
+    }
+
     /// Saves the config, has the session use it from its next turn, and says `notice`.
     fn save_config(&self, next: FileConfig, notice: String) {
         if let Err(e) = self.store.save(&next) {
@@ -2217,6 +2369,8 @@ impl Bridge {
                 )),
             },
             CommandAction::Undo => self.undo(),
+            CommandAction::Rewind => self.rewind_list(),
+            CommandAction::Fork { title } => self.fork(title),
             CommandAction::Steps { every } => {
                 let saved = self.with_file(|f| f.max_steps = Some(MaxStepsSetting::Every(every)));
                 // MARV_MAX_STEPS still wins over the file: say what's saved, and what this session actually uses.
@@ -2281,6 +2435,26 @@ impl Bridge {
             CommandAction::Plan { manage } => self.show_plan(manage).await,
             CommandAction::McpTrust => self.trust_mcp().await,
             CommandAction::TrustProject => self.trust_project().await,
+            CommandAction::AddDir { path: None } => {
+                self.emit(system(commands::added_dirs_text(&self.session.added_dirs(), &self.home), false))
+            }
+            CommandAction::AddDir { path: Some(path) } => match self.session.add_dir(&path).await {
+                Ok(dir) => self.emit(system(
+                    format!(
+                        "Added {}: Marv can read and change files there from your next message (asked like the project's), and sandboxed commands can write there. Saved for this project.",
+                        printable(&shorten_home(&dir, &self.home))
+                    ),
+                    false,
+                )),
+                Err(why) => self.emit(system(why, true)),
+            },
+            CommandAction::RemoveDir { path } => match self.session.remove_dir(&path).await {
+                Ok(dir) => self.emit(system(
+                    format!("Removed {} from this session and this project's saved folders.", printable(&shorten_home(&dir, &self.home))),
+                    false,
+                )),
+                Err(why) => self.emit(system(why, true)),
+            },
             CommandAction::McpAdd { args } => self.add_mcp(&args).await,
             CommandAction::McpSearch { words } => self.find_mcp(&words).await,
             CommandAction::McpRemove { name } => self.remove_mcp(&name).await,
@@ -3095,6 +3269,32 @@ impl SessionPort for Port {
         self.0.stop_suggesting();
     }
 
+    /// #306: the cached list at once; a new one (off the async threads) when there's none or it's old.
+    fn list_mentions(&self) {
+        let b = &self.0;
+        let mut cache = b.mention_paths.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(list) = &cache.list {
+            b.emit(UiEvent::MentionPaths(list.clone()));
+        }
+        let fresh = cache.at.is_some_and(|at| at.elapsed() < MENTION_PATHS_FRESH);
+        if fresh || cache.listing {
+            return;
+        }
+        cache.listing = true;
+        let (bridge, root, cache) = (self.0.clone(), b.root.clone(), b.mention_paths.clone());
+        tokio::spawn(async move {
+            let list = tokio::task::spawn_blocking(move || marv_session::mentions::list_mention_paths(&root)).await;
+            let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+            held.listing = false;
+            if let Ok(list) = list {
+                let list = Arc::new(list);
+                held.list = Some(list.clone());
+                held.at = Some(std::time::Instant::now());
+                bridge.emit(UiEvent::MentionPaths(list));
+            }
+        });
+    }
+
     fn abort(&self) {
         self.0.stop_suggesting();
         self.0.session.interrupt();
@@ -3288,6 +3488,10 @@ impl SessionPort for Port {
         });
     }
 
+    fn rewind(&self, turn: u32, kind: view::RewindKind) {
+        self.0.rewind_to(turn, kind);
+    }
+
     fn resume(&self, id: Option<String>) {
         let bridge = self.0.clone();
         tokio::spawn(async move {
@@ -3347,6 +3551,7 @@ pub fn resolve_writable(config: &[String], home: &Path, root: &Path, config_dir:
 pub async fn run(
     resume: Option<bool>,
     approve: Vec<String>,
+    add_dir: Vec<String>,
     model: Option<String>,
     local_model: Option<String>,
     quit: crate::signals::Quit,
@@ -3396,8 +3601,17 @@ pub async fn run(
     let (pre_approved, mut approval_problems) = merge_pre_approved(config.approve.clone(), &approve);
     let (writable, writable_problems) = resolve_writable(&config.writable, &home, &root, &config_dir);
     approval_problems.extend(writable_problems);
+    // #307: the folders this project's sessions work in besides it (saved in Marv's config folder, never a project
+    // file), then this run's --add-dir, each checked again; the list as it stands is saved back.
+    let added_store = marv_session::added_dirs::AddedDirs::new(&config_dir, &root);
+    let here = marv_sandbox::roots::HereRules::new(&root);
+    let (added, added_problems) = marv_session::added_dirs::restore(&added_store.read(), &add_dir, &root, &here.rules());
+    if added != added_store.read() {
+        let _ = added_store.save(&added).await;
+    }
     // Where a door's program (gh, herdr) is never taken from: the project and the sandbox's writable folders.
-    let door_outside: Vec<PathBuf> = std::iter::once(root.clone()).chain(writable.iter().cloned()).collect();
+    let door_outside: Vec<PathBuf> =
+        std::iter::once(root.clone()).chain(writable.iter().cloned()).chain(added.iter().cloned()).collect();
     // Whether to offer the github tool (#47): asked of gh once, alongside the rest of startup, since the tool list is
     // fixed for the session. At most 2 s (gh auth status asks GitHub; offline it falls back to gh's hosts.yml). gh is
     // never taken from the project or a sandbox-writable folder (only an absolute PATH entry outside them).
@@ -3471,6 +3685,8 @@ pub async fn run(
         sandbox_available: marv_sandbox::backend().available(),
         pre_approved,
         writable,
+        added,
+        added_problems,
         approval_problems,
         github,
         sessions: Some(Arc::new(SessionStore::new(config_dir.join("sessions")))),
@@ -3743,6 +3959,8 @@ mod tests {
             sandbox_available: false,
             pre_approved: Vec::new(),
             writable: Vec::new(),
+            added: Vec::new(),
+            added_problems: Vec::new(),
             approval_problems: Vec::new(),
             github: false,
             sessions: Some(Arc::new(SessionStore::new(dirs.config.join("sessions")))),
@@ -3787,7 +4005,7 @@ mod tests {
     mod undo {
         use super::*;
 
-        fn repo(dirs: &Dirs) {
+        pub(super) fn repo(dirs: &Dirs) {
             for args in [
                 &["init", "-q", "-b", "main"][..],
                 &["add", "-A"],
@@ -3798,23 +4016,23 @@ mod tests {
         }
 
         /// One reply that reads `path`, then writes it: the edit tools change an existing file only once it's read.
-        fn read_and_write(path: &str, content: &str) -> Vec<ProviderEvent> {
+        pub(super) fn read_and_write(path: &str, content: &str) -> Vec<ProviderEvent> {
             let mut reply = write("w", path, content);
             let arguments = serde_json::json!({ "path": path }).to_string();
             reply.insert(0, ProviderEvent::ToolCall(ToolCall { id: "r".into(), name: "read_file".into(), arguments }));
             reply
         }
 
-        fn note(dirs: &Dirs) -> String {
+        pub(super) fn note(dirs: &Dirs) -> String {
             std::fs::read_to_string(dirs.project.join("notes.txt")).unwrap()
         }
 
-        fn is_message(e: &UiEvent, part: &str) -> bool {
+        pub(super) fn is_message(e: &UiEvent, part: &str) -> bool {
             matches!(e, UiEvent::Message(m) if m.text.contains(part))
         }
 
         /// A bridge whose first turn ("change the note") read notes.txt and wrote it, approved.
-        async fn after_a_turn(dirs: &Dirs) -> (Port, UnboundedReceiver<UiEvent>) {
+        pub(super) async fn after_a_turn(dirs: &Dirs) -> (Port, UnboundedReceiver<UiEvent>) {
             repo(dirs);
             let replies = vec![read_and_write("notes.txt", "buy bread\n"), say("Changed the note.")];
             let (tx, mut rx) = unbounded_channel();
@@ -3890,6 +4108,55 @@ mod tests {
             port.answer(*id, view::Decision::Yes);
             until(&mut rx, |e| matches!(e, UiEvent::TurnEnd { .. })).await;
             assert_eq!(note(&dirs), "x\n");
+        }
+    }
+
+    // #308: /rewind lists the person's messages; the picker's choice goes back, the message returns to the prompt.
+    mod rewind {
+        use super::undo::{after_a_turn, is_message, note, read_and_write, repo};
+        use super::*;
+
+        #[tokio::test]
+        async fn rewind_lists_the_messages_and_going_back_restores_files_and_conversation() {
+            let dirs = Dirs::new();
+            let (port, mut rx) = after_a_turn(&dirs).await;
+            // /fork carries on in a copy; its messages can be gone back to as well.
+            port.run_command("/fork try again".into());
+            let seen = until(&mut rx, |e| is_message(e, "ork")).await;
+            let text = texts(&seen).last().cloned().unwrap_or_default();
+            assert!(text.contains("Forked: you're now in \"try again\""), "{text}");
+            port.run_command("/rewind".into());
+            let seen = until(&mut rx, |e| matches!(e, UiEvent::RewindPoints(_))).await;
+            let Some(UiEvent::RewindPoints(points)) = seen.last() else { unreachable!() };
+            assert_eq!(points.len(), 1);
+            assert_eq!(points[0].text, "change the note");
+            assert_eq!(points[0].files, view::RewindFiles::Restore(1));
+            port.rewind(points[0].turn, view::RewindKind::Both);
+            let seen = until(&mut rx, |e| matches!(e, UiEvent::Rewound(_))).await;
+            let Some(UiEvent::Rewound(rewound)) = seen.last() else { unreachable!() };
+            assert_eq!(rewound.prompt, "change the note");
+            assert!(rewound.transcript.is_empty());
+            assert!(rewound.notice.contains("kept as a session of its own"), "{}", rewound.notice);
+            assert_eq!(note(&dirs), "hi\n");
+        }
+
+        #[tokio::test]
+        async fn refused_during_a_turn() {
+            let dirs = Dirs::new();
+            repo(&dirs);
+            let replies = vec![read_and_write("notes.txt", "x\n"), say("Done.")];
+            let (tx, mut rx) = unbounded_channel();
+            let port = Port(Bridge::start(startup(&dirs, Some(asks()), replies, None), tx).unwrap());
+            port.send("go".into());
+            let seen = until(&mut rx, |e| matches!(e, UiEvent::Approval { .. })).await;
+            let Some(UiEvent::Approval { id, .. }) = seen.last() else { unreachable!() };
+            port.run_command("/rewind".into());
+            let seen = until(&mut rx, |e| is_message(e, "before going back")).await;
+            assert!(!seen.iter().any(|e| matches!(e, UiEvent::RewindPoints(_))));
+            port.run_command("/fork".into());
+            until(&mut rx, |e| is_message(e, "before /fork")).await;
+            port.answer(*id, view::Decision::Yes);
+            until(&mut rx, |e| matches!(e, UiEvent::TurnEnd { .. })).await;
         }
     }
 

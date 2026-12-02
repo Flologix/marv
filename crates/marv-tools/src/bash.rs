@@ -1011,6 +1011,15 @@ impl Tool for Bash {
         }
         // What's protected now, to find what the command adds (bwrap can only mount what exists).
         let before = (sandboxed && !home_project).then(|| protected_snapshot(&ctx.root));
+        // The added folders (#307) are writable like the project: what a command creates there is found the same way.
+        let added_before: Vec<(PathBuf, _)> = if sandboxed && !ctx.project_read_only {
+            marv_sandbox::roots::still_there(&ctx.sandbox.added)
+                .into_iter()
+                .map(|d| (d.clone(), protected_snapshot(&d)))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let options = RunOptions {
             command: input.command.clone(),
             root: ctx.root.clone(),
@@ -1045,6 +1054,14 @@ impl Tool for Bash {
             revert_created(&ctx.root, &mut created);
             if let Some(note) = created_note(&created) {
                 result.output.push_str(&format!("\n{note}\n"));
+            }
+        }
+        // In an added folder even a new repository goes: no approval was ever about that folder's .git.
+        for (dir, before) in &added_before {
+            let mut created = scan_created(dir, before);
+            revert_created(dir, &mut created);
+            if let Some(note) = created_note(&created) {
+                result.output.push_str(&format!("\n{note} (These were in the added folder {}.)\n", dir.display()));
             }
         }
         // bubblewrap's read-only mount says "Read-only file system"; Seatbelt has no write rule and says EPERM.

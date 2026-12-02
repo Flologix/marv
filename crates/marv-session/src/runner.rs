@@ -232,7 +232,7 @@ impl ToolRunner for SessionToolRunner {
             let raw = serde_json::from_str(if call.arguments.is_empty() { "{}" } else { &call.arguments });
             // Judged on the arguments `run_tool` will parse: repaired against the schema (#65).
             let raw = raw.ok().map(|raw| marv_tools::schema_repaired(t.as_ref(), raw).0);
-            raw.and_then(|raw| t.parse(raw).ok()).is_some_and(|input| t.needs_approval(input.as_ref()) == Some(true))
+            raw.and_then(|raw| t.parse(raw).ok()).is_some_and(|input| t.needs_approval(input.as_ref(), &self.ctx) == Some(true))
         });
         (self.kind(call) == ToolKind::Read && !asks) || marv_tools::is_parallel_call(call, &tools)
     }
@@ -284,13 +284,16 @@ pub struct AlwaysScopes {
 pub const NOT_INHERITED: [&str; 5] = ["bash:net:", "bash:net+git:", "web:", "mcp:", "mesh:"];
 
 impl AlwaysScopes {
-    /// A home folder's file changes in one folder (`files:home:<folder>`) are answered only by a person's "always" for
-    /// that folder: a pre-approved "files" means a project's files, and in the home folder it covers nothing.
+    /// A home folder's file changes in one folder (`files:home:<folder>`), and an added folder's (`files:dir:<folder>`,
+    /// #307), are answered only by a person's "always" for that folder: a pre-approved "files" means a project's files,
+    /// and in the home folder it covers nothing.
     pub fn contains(&self, key: &str) -> bool {
         if self.exact.lock().unwrap_or_else(|e| e.into_inner()).contains(key) {
             return true;
         }
-        if key.starts_with(marv_tools::registry::HOME_FOLDER_FILES) {
+        // An added folder's file changes (#307) likewise: "always" works per root, so a pre-approved "files" (the
+        // project's) doesn't reach another folder.
+        if key.starts_with(marv_tools::registry::HOME_FOLDER_FILES) || key.starts_with(marv_tools::registry::ADDED_FOLDER_FILES) {
             return false;
         }
         let seeds = self.seeds.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect::<Vec<_>>();
@@ -418,7 +421,8 @@ pub struct SessionAgentHost {
     pub sink: Arc<dyn SubagentSink>,
     /// The switchboard: each subagent gets a plug of its own (`crate::mesh::SubagentPlug`). None: no mesh.
     pub mesh: Option<crate::mesh::MeshAccess>,
-    /// The session offers web_fetch (`SessionOptions::web`): a subagent never gets it where its parent doesn't.
+    /// The session offers web_fetch and web_search (`SessionOptions::web`): a subagent never gets them where its parent
+    /// doesn't.
     pub web: bool,
     /// The user's lifecycle hooks (#304): a subagent's calls go past preToolUse and postToolUse like the main
     /// agent's, and its end past subagentStop. None: none.

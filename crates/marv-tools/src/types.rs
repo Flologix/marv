@@ -512,9 +512,16 @@ pub struct ToolContext {
     /// `marv -p --dangerously-run-unsandboxed` (a disposable container): the file tools may read and write outside the
     /// project too, as its commands can. Inside the project every rule holds as ever. False everywhere else.
     pub files_anywhere: bool,
+    /// The session's added folders (#307, `--add-dir`, `/add-dir`), canonical: second roots the file tools read and
+    /// change like the project, every path in one checked after realpath against that folder
+    /// (`files::resolve_in_project`). The session sets them each turn (the sandbox's `added` too); empty: none.
+    pub added: Vec<PathBuf>,
     /// Marv's own configured secrets (the provider keys, MCP servers' tokens): `run_tool` takes them out of every result
     /// (docs/SECURITY.md). The session fills it; empty: nothing is redacted.
     pub secrets: Arc<marv_core::Secrets>,
+    /// Where `web_search` sends a query (#302): the user's search settings and keys, from their config and
+    /// environment. Default: none configured (DuckDuckGo's page).
+    pub web_search: Arc<crate::web::search::SearchSettings>,
     /// What the user's `preToolUse` hooks said about this call (#304), set by the session's runner per call. It can
     /// lower an ordinary ask to a run, the way the user's own `"approve"` config does, or make a call ask; never more
     /// (see [`HookPermission`]). A hook's "deny" never reaches here: the runner answers the call itself.
@@ -596,7 +603,9 @@ impl ToolContext {
             progress: None,
             deadline: None,
             files_anywhere: false,
+            added: Vec::new(),
             secrets: Arc::default(),
+            web_search: Arc::default(),
             hook_permission: HookPermission::None,
         }
     }
@@ -719,6 +728,11 @@ pub trait Tool: Send + Sync + 'static {
     fn needs_approval(&self, _input: &Self::Input) -> Option<bool> {
         None
     }
+    /// `needs_approval` for a call in `ctx` (web_search runs unasked only in a turn the person started). Default:
+    /// `needs_approval`.
+    fn needs_approval_in(&self, input: &Self::Input, _ctx: &ToolContext) -> Option<bool> {
+        self.needs_approval(input)
+    }
     /// Whether this call can reach the network (worktree approvals still ask; tainted sessions always ask).
     fn uses_network(&self, _input: &Self::Input) -> bool {
         false
@@ -818,7 +832,7 @@ pub trait DynTool: Send + Sync {
     /// Deserialize and check; the error is the text after "Invalid input for <tool>:".
     fn parse(&self, raw: Value) -> Result<ParsedInput, String>;
     fn label(&self, input: In<'_>) -> String;
-    fn needs_approval(&self, input: In<'_>) -> Option<bool>;
+    fn needs_approval(&self, input: In<'_>, ctx: &ToolContext) -> Option<bool>;
     fn uses_network(&self, input: In<'_>, ctx: &ToolContext) -> bool;
     async fn preview(&self, input: In<'_>, ctx: &ToolContext) -> Result<Preview, ToolError>;
     fn scope(&self, input: In<'_>, ctx: &ToolContext) -> Option<Scope>;
@@ -874,8 +888,8 @@ impl<T: Tool> DynTool for T {
     fn label(&self, input: In<'_>) -> String {
         Tool::label(self, typed::<T>(input))
     }
-    fn needs_approval(&self, input: In<'_>) -> Option<bool> {
-        Tool::needs_approval(self, typed::<T>(input))
+    fn needs_approval(&self, input: In<'_>, ctx: &ToolContext) -> Option<bool> {
+        Tool::needs_approval_in(self, typed::<T>(input), ctx)
     }
     fn uses_network(&self, input: In<'_>, ctx: &ToolContext) -> bool {
         Tool::uses_network_in(self, typed::<T>(input), ctx)

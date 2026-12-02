@@ -112,7 +112,7 @@ pub struct SessionOptions {
     /// Whether gh is there and logged in, when the caller already asked (`marv -p` asks before it joins the mesh);
     /// None: asked here, when `github` is set.
     pub github_known: Option<bool>,
-    /// Offer `web_fetch` (`SessionInit::web`). Default true; `marv -p` turns it off when nothing approves the web
+    /// Offer `web_fetch` and `web_search` (`SessionInit::web`). Default true; `marv -p` turns it off when nothing approves the web
     /// scope, since every fetch would be refused there.
     pub web: bool,
     pub yolo: bool,
@@ -143,6 +143,10 @@ pub struct SessionOptions {
     /// Extra writable sandbox folders (#98), e.g. bd's database folder: canonical paths, already checked
     /// (`marv_sandbox::resolve_writable`), bound read-write into every command's sandbox. Default: none.
     pub writable: Vec<PathBuf>,
+    /// Folders added to the session (#307, `marv -p --add-dir`): canonical paths, already checked
+    /// (`marv_sandbox::roots::check_root`); the file tools read and change files there and the sandbox mounts them
+    /// writable. Not saved. Default: none.
+    pub added: Vec<PathBuf>,
     /// Session-start hooks (#108): commands run as each conversation begins, outside the sandbox, their output sent
     /// once at the start of its first message. Pass only commands the user wrote into their own config
     /// (`crate::hooks::session_start_hooks`), never a repository's. Default none.
@@ -223,6 +227,7 @@ impl SessionBuilder {
                 processes: true,
                 pre_approved: Vec::new(),
                 writable: Vec::new(),
+                added: Vec::new(),
                 hooks: Vec::new(),
                 event_hooks: crate::hooks::Hooks::default(),
                 one_shot: false,
@@ -272,6 +277,11 @@ impl SessionBuilder {
     /// Extra writable sandbox folders (#98), already checked (`marv_sandbox::resolve_writable`).
     pub fn writable(mut self, folders: Vec<PathBuf>) -> Self {
         self.options.writable = folders;
+        self
+    }
+    /// Folders added to the session (#307), already checked (`marv_sandbox::roots::check_root`).
+    pub fn added(mut self, folders: Vec<PathBuf>) -> Self {
+        self.options.added = folders;
         self
     }
     pub fn one_shot(mut self, on: bool) -> Self {
@@ -422,6 +432,8 @@ pub async fn create_session(options: SessionOptions) -> Result<MarvSession, Sess
     let file = crate::config::ConfigStore::new(&config_dir).load().ok().flatten();
     init.secrets = crate::config::configured_secrets(file.as_ref(), &env, None);
     init.secrets.extend(given_key);
+    // Where web_search goes (#302), from the same file and environment; its keys are among the secrets above.
+    init.web_search = Arc::new(crate::config::web_search_settings(file.as_ref(), &env));
     init.approve = options.approve;
     init.ask = options.ask;
     init.mode = options.mode;
@@ -455,6 +467,7 @@ pub async fn create_session(options: SessionOptions) -> Result<MarvSession, Sess
     init.processes = options.processes;
     init.pre_approved = options.pre_approved;
     init.writable = options.writable;
+    init.added = options.added;
     init.hooks = options.hooks;
     init.event_hooks = Arc::new(options.event_hooks);
     init.one_shot = options.one_shot;

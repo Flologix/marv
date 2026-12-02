@@ -68,7 +68,8 @@ pub fn declined_because(reason: &str) -> String {
 /// Marv's built-in tools, in Marv's order (the order of the specs the model sees):
 /// read_file, glob, grep, web_fetch, github, skill, edit_file, write_file, bash, process, memory, plan, agent; then
 /// marv-rs's `recall` (after Marv #63), last so the specs before it keep their places, and always there (offering it
-/// only after a compaction would change the tool list mid-session: the prompt cache).
+/// only after a compaction would change the tool list mid-session: the prompt cache). marv-rs's `web_search` (#302)
+/// sits next to web_fetch, where the model reads the web tools together; the session offers both or neither.
 /// `github` is offered only where the session has it ([`tool_specs_for`]). `apply_patch` (#66) isn't registered until
 /// it's built.
 pub fn builtin_tools() -> &'static [ToolRef] {
@@ -79,6 +80,7 @@ pub fn builtin_tools() -> &'static [ToolRef] {
             Arc::new(crate::glob::Glob),
             Arc::new(crate::grep::Grep),
             Arc::new(crate::web_fetch::WebFetch::default()),
+            Arc::new(crate::web_search::WebSearch::default()),
             Arc::new(crate::github::Github::default()),
             Arc::new(crate::skill::SkillTool),
             Arc::new(crate::edit_file::EditFile),
@@ -187,11 +189,17 @@ pub fn schema_repaired(tool: &dyn DynTool, raw: Value) -> (Value, Option<String>
 /// files` answers it per call as it answers every home-folder change.
 pub const HOME_FOLDER_FILES: &str = "files:home:";
 
+/// The scope-key prefix of a file change in one of the session's added folders (#307, `files:dir:/home/me/other`):
+/// "always" works per root, so a person's "always" for the project's files ("files") or another folder's never covers
+/// it, nor does a pre-approved "files" (`AlwaysScopes`); yolo does, as in the project, and `marv -p --approve files`
+/// answers it per call.
+pub const ADDED_FOLDER_FILES: &str = "files:dir:";
+
 /// Whether a call is a file change (a `Write` tool with a "files" scope: edit_file, write_file, apply_patch) in a
 /// project that is the home folder or holds it ([`marv_sandbox::home_project`]). Such a call never runs on yolo.
 pub fn home_file_write(kind: ToolKind, scope_key: &str, ctx: &ToolContext) -> bool {
     kind == ToolKind::Write
-        && (scope_key == "files" || scope_key.starts_with(HOME_FOLDER_FILES))
+        && (scope_key == "files" || scope_key.starts_with(HOME_FOLDER_FILES) || scope_key.starts_with(ADDED_FOLDER_FILES))
         && !ctx.home.as_os_str().is_empty()
         && marv_sandbox::home_project(&ctx.root, &ctx.home)
 }
@@ -896,6 +904,8 @@ mod tests {
                 "glob",
                 "grep",
                 "web_fetch",
+                // marv-rs (#302): next to web_fetch.
+                "web_search",
                 "github",
                 "skill",
                 "edit_file",
@@ -913,10 +923,10 @@ mod tests {
             ]
         );
         assert!(!tool_specs_for(false, true, true).iter().any(|s| s.name == "skill"));
-        assert_eq!(tool_specs_for(true, true, true).len(), 15);
+        assert_eq!(tool_specs_for(true, true, true).len(), 16);
         assert!(!tool_specs_for(true, true, true).iter().any(|s| s.name == "exit_plan"));
         assert!(!tool_specs_for(true, false, true).iter().any(|s| s.name == "plan"));
-        assert_eq!(tool_specs_for(true, false, true).len(), 14);
+        assert_eq!(tool_specs_for(true, false, true).len(), 15);
         // github only where it's offered (#47), the same values every time (cache).
         assert!(!tool_specs_for(true, true, false).iter().any(|s| s.name == "github"));
         assert_eq!(tool_specs_for(true, true, true), tool_specs_for(true, true, true));
@@ -1089,6 +1099,7 @@ mod tests {
             ("glob", json!({"pattern": "*.rs"})),
             ("grep", json!({"pattern": "x"})),
             ("web_fetch", json!({"url": "https://example.com"})),
+            ("web_search", json!({"query": "q"})),
             ("github", json!({"args": ["pr", "list"]})),
             ("skill", json!({"name": "s"})),
             ("edit_file", json!({"path": "a.txt", "old_string": "a", "new_string": ""})),
