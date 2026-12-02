@@ -529,6 +529,14 @@ pub fn project_hooks_refusal(root: &Path, user_config: &Path) -> Option<String> 
                 .to_string(),
         );
     }
+    // #312: the status line is a command too, run outside the sandbox: the same rule as hooks.
+    if raw.get("statusLine").is_some() {
+        notes.push(
+            "This project's .marv/config.json has \"statusLine\": not run. The status line command comes only from \
+             your own ~/.marv/config.json, never from a project's."
+                .to_string(),
+        );
+    }
     // #98: the same for the keys that widen what runs without asking. They're never read from here either (no project
     // setting reaches Marv's config); the note only says so.
     let widening: Vec<String> =
