@@ -83,6 +83,8 @@ pub fn builtin_tools() -> &'static [ToolRef] {
             Arc::new(crate::process::ProcessTool),
             Arc::new(crate::memory::Memory),
             Arc::new(crate::plan::Plan),
+            Arc::new(crate::ask_user::AskUser),
+            Arc::new(crate::exit_plan::ExitPlan),
             Arc::new(crate::agent::Agent),
             Arc::new(crate::recall::Recall),
         ]
@@ -103,11 +105,12 @@ pub fn tool_specs() -> &'static [ToolSpec] {
 /// The specs for a session: the skill tool only when there are skills to load, the plan tool unless the session
 /// turned it off (#15; decided at construction, since it changes the tool list), the github tool only where gh is
 /// there and logged in (#47). The process tool is in it: a session without the process door (Marv #51) drops it. Same
-/// values every time (cache).
+/// values every time (cache). Never `exit_plan` (#303): the session adds it only while in plan mode.
 pub fn tool_specs_for(has_skills: bool, plan: bool, github: bool) -> Vec<ToolSpec> {
     tool_specs()
         .iter()
         .filter(|s| (has_skills || s.name != "skill") && (plan || s.name != "plan") && (github || s.name != "github"))
+        .filter(|s| s.name != crate::exit_plan::EXIT_PLAN)
         .cloned()
         .collect()
 }
@@ -890,15 +893,19 @@ mod tests {
                 "process",
                 "memory",
                 "plan",
+                // marv-rs #305 and #303 (exit_plan: never in a session's specs, only plan mode adds it).
+                "ask_user",
+                "exit_plan",
                 "agent",
                 // marv-rs, after Marv #63: last, always offered.
                 "recall"
             ]
         );
         assert!(!tool_specs_for(false, true, true).iter().any(|s| s.name == "skill"));
-        assert_eq!(tool_specs_for(true, true, true).len(), 14);
+        assert_eq!(tool_specs_for(true, true, true).len(), 15);
+        assert!(!tool_specs_for(true, true, true).iter().any(|s| s.name == "exit_plan"));
         assert!(!tool_specs_for(true, false, true).iter().any(|s| s.name == "plan"));
-        assert_eq!(tool_specs_for(true, false, true).len(), 13);
+        assert_eq!(tool_specs_for(true, false, true).len(), 14);
         // github only where it's offered (#47), the same values every time (cache).
         assert!(!tool_specs_for(true, true, false).iter().any(|s| s.name == "github"));
         assert_eq!(tool_specs_for(true, true, true), tool_specs_for(true, true, true));
@@ -1084,6 +1091,12 @@ mod tests {
             ("memory", json!({"action": "add", "scope": "project", "text": "t"})),
             ("memory", json!({"action": "remove", "scope": "personal", "text": "t"})),
             ("plan", json!({"items": []})),
+            (
+                "ask_user",
+                json!({"questions": [{"question": "q?", "header": "h", "options": [
+                {"label": "a", "description": "a"}, {"label": "b", "description": "b"}]}]}),
+            ),
+            ("exit_plan", json!({"plan": "p"})),
             ("agent", json!({"description": "d", "prompt": "p"})),
             ("recall", json!({"query": "q"})),
             ("recall", json!({"page": 1})),

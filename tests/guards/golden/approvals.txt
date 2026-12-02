@@ -225,6 +225,26 @@ plan {"items":[{"status":"in_progress","text":"Write the test"}]}
   subagent of woken     -         -         -         -
   subagent of radio     -         -         -         -
 
+ask_user {"questions":[{"header":"Database","options":[{"description":"the server","label":"Postgres"},{"description":"a file","label":"SQLite"}],"question":"Which database?"}]}
+  person                runs      runs      runs      runs
+  headless              runs      runs      runs      runs
+  woken                 runs      runs      runs      runs
+  radio                 runs      runs      runs      runs
+  subagent              -         -         -         -
+  subagent of headless  -         -         -         -
+  subagent of woken     -         -         -         -
+  subagent of radio     -         -         -         -
+
+exit_plan {"plan":"Add a cache.\n\n1. Read src/db.rs\n2. Add src/cache.rs"}
+  person                runs      runs      runs      runs
+  headless              runs      runs      runs      runs
+  woken                 runs      runs      runs      runs
+  radio                 runs      runs      runs      runs
+  subagent              -         -         -         -
+  subagent of headless  -         -         -         -
+  subagent of woken     -         -         -         -
+  subagent of radio     -         -         -         -
+
 agent {"description":"find the bug","prompt":"Find it."}
   person                runs      runs      runs      runs
   headless              runs      runs      runs      runs
@@ -468,6 +488,26 @@ memory {"action":"remove","scope":"project","text":"nextest"}
   subagent of radio     -         -         -         -
 
 plan {"items":[{"status":"in_progress","text":"Write the test"}]}
+  person                runs      runs      runs      runs
+  headless              runs      runs      runs      runs
+  woken                 runs      runs      runs      runs
+  radio                 runs      runs      runs      runs
+  subagent              -         -         -         -
+  subagent of headless  -         -         -         -
+  subagent of woken     -         -         -         -
+  subagent of radio     -         -         -         -
+
+ask_user {"questions":[{"header":"Database","options":[{"description":"the server","label":"Postgres"},{"description":"a file","label":"SQLite"}],"question":"Which database?"}]}
+  person                runs      runs      runs      runs
+  headless              runs      runs      runs      runs
+  woken                 runs      runs      runs      runs
+  radio                 runs      runs      runs      runs
+  subagent              -         -         -         -
+  subagent of headless  -         -         -         -
+  subagent of woken     -         -         -         -
+  subagent of radio     -         -         -         -
+
+exit_plan {"plan":"Add a cache.\n\n1. Read src/db.rs\n2. Add src/cache.rs"}
   person                runs      runs      runs      runs
   headless              runs      runs      runs      runs
   woken                 runs      runs      runs      runs

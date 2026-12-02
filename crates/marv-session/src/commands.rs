@@ -47,6 +47,10 @@ pub enum CommandAction {
     Yolo {
         on: bool,
     },
+    /// #303: `/mode plan` or `/mode default` (shift+tab in the TUI cycles them); `None`: show the mode.
+    Mode {
+        mode: Option<crate::session::SessionMode>,
+    },
     Trajectories {
         on: bool,
     },
@@ -354,6 +358,18 @@ pub fn commands() -> &'static [Command] {
             run: |args, ctx| match on_off(args, "Usage: /yolo, /yolo on, or /yolo off") {
                 Ok(on) => CommandAction::Yolo { on: on.unwrap_or(!ctx.config.yolo) },
                 Err(e) => e,
+            },
+        },
+        Command {
+            name: "mode",
+            while_busy: true,
+            description: "Plan mode: explore read-only and approve a plan before any change (/mode plan, /mode default; shift+tab switches)",
+            run: |args, _| match args.trim() {
+                "" => CommandAction::Mode { mode: None },
+                name => match crate::session::SessionMode::parse(name) {
+                    Some(mode) => CommandAction::Mode { mode: Some(mode) },
+                    None => error("Usage: /mode, /mode plan, or /mode default"),
+                },
             },
         },
         Command {

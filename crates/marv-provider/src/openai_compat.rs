@@ -587,6 +587,7 @@ impl ReplyAssembler {
                 prompt_tokens: u.prompt_tokens,
                 completion_tokens: u.completion_tokens,
                 cached_tokens: u.prompt_tokens_details.and_then(|d| d.cached_tokens),
+                cache_write_tokens: None,
                 cost: u.cost,
             });
         }
@@ -1477,7 +1478,13 @@ mod tests {
         assert_eq!(
             events[0],
             ProviderEvent::Usage(
-                Usage { prompt_tokens: 100, completion_tokens: 5, cached_tokens: Some(80), cost: Some(0.002) },
+                Usage {
+                    prompt_tokens: 100,
+                    completion_tokens: 5,
+                    cached_tokens: Some(80),
+                    cost: Some(0.002),
+                    cache_write_tokens: None
+                },
                 ReplyEnd::default()
             )
         );
@@ -1496,7 +1503,7 @@ mod tests {
         assert_eq!(
             events[1],
             ProviderEvent::Usage(
-                Usage { prompt_tokens: 100, completion_tokens: 5, cached_tokens: None, cost: None },
+                Usage { prompt_tokens: 100, completion_tokens: 5, cached_tokens: None, cost: None, cache_write_tokens: None },
                 ReplyEnd { finish_reason: Some("stop".into()), raw_response: None }
             )
         );
@@ -1519,7 +1526,7 @@ mod tests {
             [
                 ProviderEvent::TextDelta("hi".into()),
                 ProviderEvent::Usage(
-                    Usage { prompt_tokens: 100, completion_tokens: 5, cached_tokens: None, cost: None },
+                    Usage { prompt_tokens: 100, completion_tokens: 5, cached_tokens: None, cost: None, cache_write_tokens: None },
                     ReplyEnd { finish_reason: Some("stop".into()), raw_response: None }
                 ),
                 ProviderEvent::Done { reason: Some("stop".into()) }

@@ -1,0 +1,4 @@
+### Added
+
+- **Marv asks instead of guessing.** When a wrong guess would be costly (a request that can mean quite different things, a choice that changes a lot of work, or something only you know), the model can ask one to four multiple-choice questions with its new `ask_user` tool. They show as a picker in place of the prompt: arrows and Enter pick, space ticks several where a question allows it, and the "Other" row (or just typing) takes your own answer. Esc stops the turn instead. Your answers go back to the model as your own words. Subagents and turns another agent's message started can't ask you.
+- **`marv -p --answers <file.json>`.** Answers the model's questions in a non-interactive run, from a JSON object keyed by each question's text (`{"Which database?": "SQLite"}`, a list for several picks). Without it, `marv -p` refuses the questions at once and the model decides itself, so a run never waits for a person.

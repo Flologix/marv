@@ -99,6 +99,44 @@ pub enum TurnStatus {
     Running,
 }
 
+/// The session's mode (#303). `Plan`: the model may read and search but is sent no tool that changes anything (the
+/// write tools, bash, process, memory, the agent tool, MCP tools that aren't read-only, the mesh and the doors); it
+/// hands in a plan with `exit_plan`, which only plan mode offers. Switching changes the tool list, so the next request
+/// misses the prompt cache once (the system prompt stays the same bytes: the mode is told in the user message).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SessionMode {
+    #[default]
+    Default,
+    Plan,
+}
+
+impl SessionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Plan => "plan",
+        }
+    }
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim() {
+            "default" => Some(Self::Default),
+            "plan" => Some(Self::Plan),
+            _ => None,
+        }
+    }
+}
+
+/// The built-in tools plan mode keeps (#303): reading, searching, the plan checklist, questions, and `exit_plan`. A
+/// list of what stays, not of what goes, so a new tool is left out of plan mode until someone decides otherwise. bash
+/// is out entirely: telling a read-only command from one that writes isn't reliable enough to offer it here.
+pub const PLAN_MODE_TOOLS: [&str; 9] =
+    ["read_file", "glob", "grep", "web_fetch", "skill", "plan", "ask_user", "exit_plan", "recall"];
+
+/// Told to the model (at the start of the person's message) when plan mode starts. Marv's own words.
+pub const PLAN_MODE_NOTE: &str = "Marv: plan mode is on. You can read and search (read_file, glob, grep, and web_fetch where offered), but the tools that change files, run commands or save memories are left out until the user approves a plan. Explore what you need, ask with ask_user if a choice is unclear, then call exit_plan with your plan in Markdown: a one-line goal, then the steps as a list.";
+/// Told when plan mode ends any other way than an approved plan (`/mode default`).
+pub const DEFAULT_MODE_NOTE: &str = "Marv: plan mode is off: every tool is back.";
+
 /// How a turn ended: how the agent loop ended, or `Interrupted` when it was stopped before the loop began.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnEndReason {
@@ -392,6 +430,11 @@ pub struct SessionInit {
     /// Asked for every call that needs a yes; without it only what yolo vouches for runs. Wrapped by the session
     /// (`SessionApprover`): "always" scopes, `must_ask`, a stop answers "no".
     pub approve: Option<Arc<dyn Approver>>,
+    /// The mode the session starts in (#303; `marv -p --mode plan`). Default: `Default`.
+    pub mode: SessionMode,
+    /// Who `ask_user` asks (#305): the TUI's picker, `marv -p --answers`. Given to the main agent in a turn the person
+    /// started, never to a subagent or a woken or radio turn. None: the tool says there's no one to ask.
+    pub ask: Option<Arc<dyn marv_tools::Asker>>,
     /// The main agent's step limit (default 25; 0 never asks and never stops it). Subagents keep their own 50.
     pub max_steps: Option<u32>,
     /// Offer the plan tool (#15): a checklist the main agent keeps for a long task. Default true. Fixed for the
@@ -525,6 +568,8 @@ impl SessionInit {
             added_store: None,
             secrets: Vec::new(),
             approve: None,
+            ask: None,
+            mode: SessionMode::Default,
             max_steps: None,
             plan: true,
             diagnostics: Diagnostics::ON,
@@ -586,6 +631,8 @@ pub struct Configure {
     pub max_steps: Option<u32>,
     /// Applies from the next conversation that decides (after `clear()`).
     pub mcp_tools: Option<McpToolsSetting>,
+    /// Plan mode or not (#303), from the next turn.
+    pub mode: Option<SessionMode>,
 }
 
 /// What started a turn that the person didn't: nothing (they did), a message on a wired inbox (#78), or a radio
@@ -809,6 +856,10 @@ struct State {
     /// What `/add-dir` and `/remove-dir` changed since the model was last told: said at the start of the next user
     /// message (as the MCP note is), never by changing the system prompt (the cache).
     added_notes: Vec<String>,
+    /// #303: the session's mode, read by each turn as it starts (an approved plan ends plan mode mid-turn).
+    mode: SessionMode,
+    /// The mode the model was last told about: a turn whose mode differs says so at the start of its message.
+    mode_told: SessionMode,
     /// Radio requests a turn read and hasn't reported on yet (#124, phase 3, §7.3): in the session's state (and its
     /// saved file), not the history, so compaction or a resume doesn't lose them. Kept across `clear()`.
     radio_requests: Vec<marv_mesh::radio::OpenRequest>,
@@ -1150,6 +1201,39 @@ impl PlanHost for SessionPlan {
     }
 }
 
+/// `exit_plan`'s way into the session (#303), in a plan-mode turn.
+struct SessionPlanMode {
+    session: MarvSession,
+    retool: Arc<crate::runner::Retool>,
+}
+
+impl marv_tools::PlanModeHost for SessionPlanMode {
+    fn headless(&self) -> bool {
+        self.session.inner.init.one_shot
+    }
+
+    /// Plan mode ends now: the model was told in the call's result, the plan seeds the checklist (where the session
+    /// has one), and the rest of the turn gets every tool, with yolo if asked for and allowed.
+    fn approve(&self, items: Vec<PlanItem>, yolo: bool) -> bool {
+        let init = &self.session.inner.init;
+        {
+            let mut s = self.session.state();
+            s.mode = SessionMode::Default;
+            s.mode_told = SessionMode::Default;
+            if init.plan && !items.is_empty() {
+                s.plan = Some(items);
+            }
+        }
+        let granted = yolo && init.no_yolo.is_none();
+        let (specs, tools) = self.session.offered_in(SessionMode::Default);
+        self.retool.set(specs, Arc::new(tools), granted);
+        if let Some(notify) = &init.on_change {
+            notify();
+        }
+        granted
+    }
+}
+
 /// Where a turn's subagents report: their events and progress become `SessionEvent`s, their usage the totals.
 struct TurnSink {
     session: MarvSession,
@@ -1318,6 +1402,8 @@ impl MarvSession {
             radio_offered: init.radio == Some(true) && init.mesh.is_some(),
             added: init.added.clone(),
             added_notes: Vec::new(),
+            mode: init.mode,
+            mode_told: SessionMode::Default,
             radio_requests: Vec::new(),
             radio_turn: RadioTurnFacts::default(),
             turn_open: None,
@@ -1896,7 +1982,8 @@ impl MarvSession {
         let mcp_choice = self.decide_mcp(context);
         let turn_specs = init.mcp.as_ref().map(|m| m.specs()).unwrap_or_default();
         self.state().turn_mcp_specs = turn_specs.clone();
-        let (specs, tools) = self.offered();
+        let mode = self.state().mode;
+        let (specs, tools) = self.offered_in(mode);
         let (
             sandbox,
             yolo,
@@ -2019,6 +2106,19 @@ impl MarvSession {
         // An undo since the last turn: the model hears of it here, in the message Marv sends anyway (the cache holds).
         let undo = self.state().pending_note.take();
         let message = match undo {
+            Some(note) => format!("{note}\n\n{message}"),
+            None => message,
+        };
+        // #303: the mode changed since the model last heard: it's told here, in the message Marv sends anyway, never in
+        // the system prompt (which stays the same bytes; the tool list changing already costs one cache miss).
+        let mode_note = {
+            let mut s = self.state();
+            (s.mode_told != mode).then(|| {
+                s.mode_told = mode;
+                if mode == SessionMode::Plan { PLAN_MODE_NOTE } else { DEFAULT_MODE_NOTE }
+            })
+        };
+        let message = match mode_note {
             Some(note) => format!("{note}\n\n{message}"),
             None => message,
         };
@@ -2167,6 +2267,10 @@ impl MarvSession {
             marv_tools::CallMode::Person
         };
         debug_assert_eq!(ctx.mode.auto_approval(), !unattended);
+        // #305: only a turn the person started can put a question to them.
+        if matches!(ctx.mode, marv_tools::CallMode::Person | marv_tools::CallMode::Headless) {
+            ctx.asker = init.ask.clone();
+        }
         ctx.skills = self.inner.skills.clone();
         ctx.memory = init.memory.as_ref().map(|(paths, _)| paths.for_tools());
         // The session's id now (a resume changes it): its cut outputs are saved, and readable, there (#61).
@@ -2213,7 +2317,13 @@ impl MarvSession {
             ctx.processes = self.inner.processes.clone().map(|m| Arc::new(m) as Arc<dyn marv_tools::ProcessHost>);
         }
         ctx.forwards = self.inner.processes.clone().map(|m| Arc::new(m) as Arc<dyn marv_tools::ProcessForwards>);
+        // #303: plan mode's way out, for the main agent; an approved plan swaps the turn's tools through `retool`.
+        let retool = Arc::new(crate::runner::Retool::default());
+        if mode == SessionMode::Plan {
+            ctx.plan_mode = Some(Arc::new(SessionPlanMode { session: self.clone(), retool: retool.clone() }));
+        }
         let mut runner = SessionToolRunner::new(ctx, Arc::new(tools));
+        runner.retool = Some(retool.clone());
         if init.nested_instructions {
             runner.nested = Some(self.inner.nested.clone());
         }
@@ -2323,6 +2433,7 @@ impl MarvSession {
         options.deadline = init.deadline;
         // The person's "send now" messages: the main agent's alone, at its step boundaries.
         options.send_now = self.state().send_now.clone();
+        options.retool = Some(Arc::new(move || retool.take_specs()));
 
         let mut reason = TurnEndReason::Done(StopReason::Error);
         let mut subagents = 0;
@@ -3657,6 +3768,9 @@ impl MarvSession {
         if let Some(v) = changes.mcp_tools {
             s.mcp_tools = v;
         }
+        if let Some(v) = changes.mode {
+            s.mode = v;
+        }
         let Some((option, thinking, factory, provider, info)) = remade else {
             return Ok(());
         };
@@ -4111,6 +4225,53 @@ impl MarvSession {
     /// What the model is offered: the built-in tools and the caller's (and the mesh's), then the MCP servers' (fixed
     /// once they've started), or in a deferred conversation `tool_search` and `mcp_call` in their place (#14).
     fn offered(&self) -> (Vec<ToolSpec>, Vec<ToolRef>) {
+        let mode = self.state().mode;
+        self.offered_in(mode)
+    }
+
+    /// The session's mode (#303).
+    pub fn mode(&self) -> SessionMode {
+        self.state().mode
+    }
+
+    /// [`Self::offered`] in `mode`: plan mode keeps only [`PLAN_MODE_TOOLS`] of the built-ins (and `exit_plan`, which
+    /// nothing else offers), the caller's tools that read, and the MCP tools their servers mark read-only. A deferred
+    /// conversation's `mcp_call` can reach any tool, so plan mode leaves the pair out. The mesh, the radio and the doors
+    /// go too. Same order as the full list (the cache holds within a mode).
+    fn offered_in(&self, mode: SessionMode) -> (Vec<ToolSpec>, Vec<ToolRef>) {
+        let (specs, tools) = self.offered_all();
+        if mode == SessionMode::Default {
+            return (specs, tools);
+        }
+        let builtin: HashSet<&str> = marv_tools::builtin_tools().iter().map(|t| t.name()).collect();
+        let read_only_mcp: HashSet<String> = self
+            .inner
+            .init
+            .mcp
+            .as_ref()
+            .map(|m| m.tools().iter().filter(|t| t.read_only()).map(|t| t.name.clone()).collect())
+            .unwrap_or_default();
+        let custom: HashSet<&str> =
+            self.inner.init.tools.iter().filter(|t| t.kind() == marv_core::ToolKind::Read).map(|t| t.name()).collect();
+        let keep = |name: &str| {
+            if builtin.contains(name) {
+                PLAN_MODE_TOOLS.contains(&name)
+            } else {
+                custom.contains(name) || read_only_mcp.contains(name)
+            }
+        };
+        let mut specs: Vec<ToolSpec> = specs.into_iter().filter(|s| keep(&s.name)).collect();
+        let mut tools: Vec<ToolRef> = tools.into_iter().filter(|t| keep(t.name())).collect();
+        // exit_plan right after ask_user (the built-in order), the one place it's offered.
+        let exit_plan: ToolRef = Arc::new(marv_tools::exit_plan::ExitPlan);
+        let at = specs.iter().position(|s| s.name == "ask_user").map_or(0, |i| i + 1);
+        specs.insert(at, exit_plan.spec());
+        tools.push(exit_plan);
+        (specs, tools)
+    }
+
+    /// Every tool the session offers outside plan mode.
+    fn offered_all(&self) -> (Vec<ToolSpec>, Vec<ToolRef>) {
         let init = &self.inner.init;
         let mut specs = self.inner.specs.clone();
         // The plan, process and github tools only where the session offers them: elsewhere the model can't call
@@ -4585,7 +4746,7 @@ mod tests {
         let s = session(|_| {}).unwrap();
         let factory = s.state().factory.clone();
         s.count(
-            &Usage { prompt_tokens: 900, completion_tokens: 10, cached_tokens: None, cost: Some(0.01) },
+            &Usage { prompt_tokens: 900, completion_tokens: 10, cached_tokens: None, cost: Some(0.01), cache_write_tokens: None },
             factory.as_ref(),
             None,
             None,
@@ -4593,12 +4754,14 @@ mod tests {
         assert_eq!(s.usage().totals.requests, 1);
         // Per model: the turn's own model, then a subagent whose type named another one (counted under that name).
         let own = factory.model().to_string();
-        let usage = Usage { prompt_tokens: 10, completion_tokens: 1, cached_tokens: None, cost: Some(0.5) };
+        let usage =
+            Usage { prompt_tokens: 10, completion_tokens: 1, cached_tokens: None, cost: Some(0.5), cache_write_tokens: None };
         s.count(&usage, factory.as_ref(), None, Some("other/model"));
         let totals = s.usage().totals;
         assert_eq!((totals.requests, totals.models[&own].requests, totals.models["other/model"].requests), (2, 1, 1));
         assert_eq!(totals.models["other/model"].cost, Some(0.5));
-        s.state().last = Some(Usage { prompt_tokens: 900, completion_tokens: 10, cached_tokens: None, cost: None });
+        s.state().last =
+            Some(Usage { prompt_tokens: 900, completion_tokens: 10, cached_tokens: None, cost: None, cache_write_tokens: None });
         assert!(s.nearly_full());
     }
 
@@ -4606,7 +4769,8 @@ mod tests {
     #[test]
     fn compact_tokens_compacts_before_the_window_would() {
         let used = |s: &MarvSession, prompt_tokens| {
-            s.state().last = Some(Usage { prompt_tokens, completion_tokens: 0, cached_tokens: None, cost: None });
+            s.state().last =
+                Some(Usage { prompt_tokens, completion_tokens: 0, cached_tokens: None, cost: None, cache_write_tokens: None });
             s.nearly_full()
         };
         // The window (1000, so 850) comes first with the default 100k.
@@ -4640,7 +4804,8 @@ mod tests {
     #[test]
     fn plan_models_have_a_window_so_compaction_can_fire() {
         let used = |s: &MarvSession, prompt_tokens| {
-            s.state().last = Some(Usage { prompt_tokens, completion_tokens: 0, cached_tokens: None, cost: None });
+            s.state().last =
+                Some(Usage { prompt_tokens, completion_tokens: 0, cached_tokens: None, cost: None, cache_write_tokens: None });
             s.nearly_full()
         };
         let chatgpt = |model: &str| {
@@ -4828,7 +4993,10 @@ mod turn_tests {
         call(id, "read_file", serde_json::json!({ "path": id }))
     }
     fn used(prompt_tokens: u64) -> ProviderEvent {
-        ProviderEvent::Usage(Usage { prompt_tokens, completion_tokens: 0, cached_tokens: None, cost: None }, ReplyEnd::default())
+        ProviderEvent::Usage(
+            Usage { prompt_tokens, completion_tokens: 0, cached_tokens: None, cost: None, cache_write_tokens: None },
+            ReplyEnd::default(),
+        )
     }
     fn text_of(turn: &ChatTurn) -> &str {
         match turn {
@@ -5238,7 +5406,7 @@ mod turn_tests {
     async fn usage_adds_up_and_the_last_requests_size_is_kept() {
         let dirs = Dirs::new();
         let mut events = vec![ProviderEvent::Usage(
-            Usage { prompt_tokens: 100, completion_tokens: 20, cached_tokens: None, cost: None },
+            Usage { prompt_tokens: 100, completion_tokens: 20, cached_tokens: None, cost: None, cache_write_tokens: None },
             ReplyEnd::default(),
         )];
         events.extend(say("Hi."));
@@ -5354,6 +5522,83 @@ mod turn_tests {
         let refused = refused.unwrap();
         assert!(refused.is_error && refused.output.contains("no one to ask"), "{}", refused.output);
         assert!(has_done(&events, StopReason::End));
+    }
+
+    struct Picks(Vec<Vec<String>>);
+    #[async_trait::async_trait]
+    impl marv_tools::Asker for Picks {
+        async fn ask(&self, _request: marv_tools::AskRequest) -> marv_tools::AskAnswer {
+            marv_tools::AskAnswer::Answered(self.0.clone())
+        }
+    }
+
+    fn user_texts(history: &[ChatTurn]) -> Vec<String> {
+        history.iter().filter(|t| role_of(t) == "user").map(|t| text_of(t).to_string()).collect()
+    }
+
+    /// #303: plan mode takes the tools that change something out of the list sent (not just refuses them), adds
+    /// exit_plan, keeps the system prompt as it was, and says so once in the person's message. A call to a tool it
+    /// left out is unknown. `/mode default` puts them back, with a note.
+    #[tokio::test]
+    async fn plan_mode_sends_only_the_reading_tools_and_exit_plan() {
+        let dirs = Dirs::new();
+        let provider = Scripted::new(vec![
+            use_tools(vec![call("c1", "write_file", serde_json::json!({ "path": "a.txt", "content": "hi\n" }))]),
+            say("Planned."),
+            say("Back."),
+        ]);
+        let session = scripted(&dirs, &provider, |init| init.mode = SessionMode::Plan);
+        let events = collect(go(&session, "plan it")).await;
+        let offered = offered_names(&provider, 0);
+        for gone in ["edit_file", "write_file", "bash", "process", "memory", "agent"] {
+            assert!(!offered.contains(&gone.to_string()), "{gone} offered in plan mode: {offered:?}");
+        }
+        for kept in ["read_file", "glob", "grep", "plan", "ask_user", "exit_plan", "recall"] {
+            assert!(offered.contains(&kept.to_string()), "{kept} missing: {offered:?}");
+        }
+        assert!(!dirs.project.join("a.txt").exists(), "nothing was written");
+        let refused = events.iter().find_map(|e| match e {
+            SessionEvent::Loop(LoopEvent::ToolEnd { call, run }) if call.id == "c1" => Some(run.result.output.clone()),
+            _ => None,
+        });
+        assert!(refused.unwrap().contains("Unknown tool \"write_file\""));
+        let requests = provider.requests();
+        assert!(user_texts(&requests[0].0)[0].starts_with(PLAN_MODE_NOTE));
+
+        session.configure(Configure { mode: Some(SessionMode::Default), ..Configure::default() }).unwrap();
+        collect(go(&session, "go on")).await;
+        let requests = provider.requests();
+        let offered = offered_names(&provider, 2);
+        assert!(offered.contains(&"write_file".to_string()) && !offered.contains(&"exit_plan".to_string()), "{offered:?}");
+        assert_eq!(requests[0].1.system, requests[2].1.system, "the system prompt doesn't change with the mode");
+        let last = user_texts(&requests[2].0).pop().unwrap();
+        assert!(last.starts_with(DEFAULT_MODE_NOTE), "{last}");
+    }
+
+    /// #303: an approved plan ends plan mode in the same turn: the next request has every tool, the plan's list seeds
+    /// the checklist, and the session is back in the default mode.
+    #[tokio::test]
+    async fn an_approved_plan_brings_every_tool_back_in_the_same_turn() {
+        let dirs = Dirs::new();
+        let plan = "Add a file.\n\n1. Write a.txt\n2. Check it";
+        let provider = Scripted::new(vec![
+            use_tools(vec![call("c1", "exit_plan", serde_json::json!({ "plan": plan }))]),
+            use_tools(vec![call("c2", "write_file", serde_json::json!({ "path": "a.txt", "content": "hi\n" }))]),
+            say("Done."),
+        ]);
+        let session = scripted(&dirs, &provider, |init| {
+            init.mode = SessionMode::Plan;
+            init.ask = Some(Arc::new(Picks(vec![vec![marv_tools::exit_plan::APPROVE_YOLO.into()]])));
+        });
+        let events = collect(go(&session, "plan it")).await;
+        assert!(has_done(&events, StopReason::End));
+        assert!(offered_names(&provider, 0).contains(&"exit_plan".to_string()));
+        let after = offered_names(&provider, 1);
+        assert!(after.contains(&"write_file".to_string()) && !after.contains(&"exit_plan".to_string()), "{after:?}");
+        assert_eq!(std::fs::read_to_string(dirs.project.join("a.txt")).unwrap(), "hi\n", "yolo ran the write");
+        assert_eq!(session.mode(), SessionMode::Default);
+        let items: Vec<String> = session.plan().unwrap().into_iter().map(|i| i.text).collect();
+        assert_eq!(items, ["Write a.txt", "Check it"]);
     }
 
     #[tokio::test]
@@ -6776,7 +7021,7 @@ mod turn_tests {
         let provider = Scripted::new(vec![
             with(
                 ProviderEvent::Usage(
-                    Usage { prompt_tokens: 100, completion_tokens: 5, cached_tokens: None, cost: None },
+                    Usage { prompt_tokens: 100, completion_tokens: 5, cached_tokens: None, cost: None, cache_write_tokens: None },
                     ReplyEnd { finish_reason: Some("stop".into()), raw_response: None },
                 ),
                 vec![ProviderEvent::TextDelta("Both modes work. Now let me look at issue #7 and comment:".into())],
@@ -7308,7 +7553,13 @@ mod turn_tests {
                     .unwrap();
             }
             let mut events = vec![ProviderEvent::Usage(
-                Usage { prompt_tokens: 1_000_000, completion_tokens: 500_000, cached_tokens: None, cost: None },
+                Usage {
+                    prompt_tokens: 1_000_000,
+                    completion_tokens: 500_000,
+                    cached_tokens: None,
+                    cost: None,
+                    cache_write_tokens: None,
+                },
                 ReplyEnd::default(),
             )];
             events.extend(say("Hi."));

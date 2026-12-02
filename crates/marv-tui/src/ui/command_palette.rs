@@ -47,6 +47,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("↑ / ctrl+x", "With messages queued and an empty prompt: edit the newest / drop it"),
     ("ctrl+c", "Stop / clear the input / press twice to quit"),
     ("ctrl+o", "Show or hide details: what subagents did, and whole diffs"),
+    ("shift+tab", "Plan mode on or off: read-only exploring, then a plan you approve before any change"),
     ("ctrl+p", "Background processes: what each runs, its address and live output; s stops one"),
     ("PgUp/PgDn", "Scroll the conversation (the mouse wheel too)"),
     ("↑/↓", "Previous inputs (in a message of several rows: up and down its rows first)"),

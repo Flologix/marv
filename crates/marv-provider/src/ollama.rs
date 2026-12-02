@@ -356,6 +356,7 @@ impl LineAssembler {
                     prompt_tokens: line.prompt_eval_count.unwrap_or(0),
                     completion_tokens: line.eval_count.unwrap_or(0),
                     cached_tokens: None,
+                    cache_write_tokens: None,
                     cost: None,
                 },
                 // The done line carries usage and done_reason together (#90); the raw lines join them.
@@ -790,7 +791,7 @@ mod tests {
                 ProviderEvent::ThinkingDelta("hm".into()),
                 ProviderEvent::TextDelta("hi".into()),
                 ProviderEvent::Usage(
-                    Usage { prompt_tokens: 10, completion_tokens: 2, cached_tokens: None, cost: None },
+                    Usage { prompt_tokens: 10, completion_tokens: 2, cached_tokens: None, cost: None, cache_write_tokens: None },
                     ReplyEnd { finish_reason: Some("stop".into()), raw_response: None }
                 ),
                 ProviderEvent::ToolCall(ToolCall { id: "call_0".into(), name: "glob".into(), arguments: r#"{"p":1}"#.into() }),

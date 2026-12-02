@@ -12,6 +12,8 @@
 //! - Z.ai's GLM Coding Plan (#159) goes through [`openai_compat`] too, on the plan's coding endpoint
 //!   ([`models::ZAI_CODING_BASE_URL`]) with the plan's own key; so do Kimi Code, DeepSeek and Qwen's Coding Plan, each
 //!   on its own endpoint with its own key.
+//! - #276: Anthropic with the person's own key goes through [`anthropic`] (the Messages API), only ever to
+//!   [`anthropic::API_BASE_URL`] ([`anthropic_options`]).
 //! - `/think` on OpenRouter is its unified `reasoning: { enabled }` switch, decided by
 //!   [`reasoning_for`] from what the model list says ([`models::ReasoningSupport`]).
 //! - Marv's `Config`/`PRESETS`/`resolveConfig` live in `marv-session`; this crate only takes the
@@ -25,6 +27,7 @@ use futures::Stream;
 use marv_core::{ChatTurn, ProviderEvent, ToolChoice, ToolSpec};
 use tokio_util::sync::CancellationToken;
 
+pub mod anthropic;
 pub mod chatgpt;
 pub mod degenerate;
 pub mod endpoint;
@@ -107,6 +110,8 @@ pub enum ProviderKind {
     /// `local_model`), spoken to as an endpoint ([`ProviderConfig::endpoint`]).
     #[serde(rename = "llamacpp")]
     LlamaCpp,
+    /// #276: Anthropic's Messages API with the person's own API key ([`anthropic`]).
+    Anthropic,
 }
 
 impl ProviderKind {
@@ -123,6 +128,7 @@ impl ProviderKind {
             // The endpoint's own name is what's recorded ([`factory::ConfigFactory::id`]); this is the kind.
             Self::Custom => "custom",
             Self::LlamaCpp => "llamacpp",
+            Self::Anthropic => "anthropic",
         }
     }
 
@@ -138,6 +144,7 @@ impl ProviderKind {
             Self::Qwen => "Qwen",
             Self::Custom => "The custom provider",
             Self::LlamaCpp => "llama.cpp",
+            Self::Anthropic => "Anthropic",
         }
     }
 }
@@ -282,6 +289,31 @@ pub fn chatgpt_options(config: &ProviderConfig, hints: ErrorHints) -> Result<res
     })
 }
 
+/// #276: the Anthropic provider's options. The key goes only to Anthropic's API ([`anthropic::API_BASE_URL`]),
+/// whatever `baseUrl` the config names. `model`: what the model list says (its window, output limit and effort levels),
+/// else Marv's table. `reasoningEffort` is fitted to the model's levels and becomes adaptive thinking's effort, or a
+/// budget on older models ([`anthropic::thinking_for`]).
+pub fn anthropic_options(config: &ProviderConfig, model: Option<&ModelInfo>, hints: ErrorHints) -> anthropic::AnthropicOptions {
+    let known = anthropic::model_info(&config.model);
+    let info = model.or(known.as_ref());
+    let effort = effort_for_model(config.reasoning_effort, info.and_then(|m| m.efforts.as_deref()));
+    anthropic::AnthropicOptions {
+        name: format!("anthropic · {}", config.model),
+        label: ProviderKind::Anthropic.label().into(),
+        base_url: anthropic::API_BASE_URL.into(),
+        model: config.model.clone(),
+        api_key: config.api_key.clone(),
+        headers: Vec::new(),
+        thinking: anthropic::thinking_for(&config.model, config.thinking, effort),
+        max_tokens: openai_compat::max_tokens_for_reasoning(info.and_then(|m| m.max_output), effort),
+        context_length: info.and_then(|m| m.context),
+        hints,
+        timing: Default::default(),
+        idle_timeout: Some(openai_compat::STREAM_IDLE_TIMEOUT),
+        body: serde_json::Map::new(),
+    }
+}
+
 /// #275: the provider for a custom endpoint and one of its models.
 fn custom_provider(
     endpoint: &endpoint::Endpoint,
@@ -326,6 +358,23 @@ fn custom_provider(
             prompt_cache_key: Some(format!("marv-{}", chatgpt::random_token())),
             body: endpoint.extra_body.clone(),
         })),
+        // #276: a gateway speaking the Messages API. Nothing about thinking is sent unless its extra body says so;
+        // `max_tokens` is required there.
+        endpoint::Wire::Anthropic => Arc::new(anthropic::AnthropicProvider::new(anthropic::AnthropicOptions {
+            name,
+            label: endpoint.name.clone(),
+            base_url: endpoint.base_url.clone(),
+            model: model.to_string(),
+            api_key: endpoint.api_key.clone(),
+            headers: endpoint.headers.clone(),
+            thinking: anthropic::Thinking::Off,
+            max_tokens: openai_compat::max_tokens_for(info.and_then(|m| m.max_output)),
+            context_length,
+            hints,
+            timing: Default::default(),
+            idle_timeout: Some(openai_compat::STREAM_IDLE_TIMEOUT),
+            body: endpoint.extra_body.clone(),
+        })),
     }
 }
 
@@ -356,6 +405,7 @@ impl Provider for FailingProvider {
 /// - OpenRouter: [`openai_compat::OpenAiCompatProvider`] named `openrouter · <model>`, with the
 ///   `X-Title: Marv` attribution header and, when [`reasoning_for`] says so, `body.reasoning`;
 ///   `max_tokens` from [`openai_compat::max_tokens_for`] (#96) and the idle timeout (#88).
+/// - Anthropic (#276): [`anthropic::AnthropicProvider`] on Anthropic's own API ([`anthropic_options`]).
 /// - Ollama: [`ollama::OllamaProvider`] with `context_length` and `thinking` from the config.
 pub fn create_provider(config: &ProviderConfig, model: Option<&ModelInfo>, hints: Option<ErrorHints>) -> Arc<dyn Provider> {
     let hints = hints.unwrap_or_default();
@@ -430,6 +480,8 @@ pub fn create_provider(config: &ProviderConfig, model: Option<&ModelInfo>, hints
                 context_length: info.and_then(|m| m.context),
             }))
         }
+        // #276: the person's Anthropic key, straight to the Messages API.
+        ProviderKind::Anthropic => Arc::new(anthropic::AnthropicProvider::new(anthropic_options(config, model, hints))),
         // #159: the person's ChatGPT plan, through the Responses API with the sign-in's token. The route refuses
         // `max_output_tokens` and sampling fields, so none are sent; the reasoning effort is, with a summary.
         ProviderKind::ChatGpt => match chatgpt_options(config, hints) {

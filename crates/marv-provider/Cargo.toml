@@ -11,7 +11,8 @@ marv-core.workspace = true
 # #159: the ChatGPT sign-in's token file: private writes and a lock across Marv processes.
 marv-fs.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# #276: a tool call's raw argument text goes out as is in an Anthropic `tool_use` block.
+serde_json = { workspace = true, features = ["raw_value"] }
 tokio.workspace = true
 futures.workspace = true
 async-trait.workspace = true

@@ -2,7 +2,7 @@
 //! proxy), spoken to through one of the adapters Marv already has.
 //!
 //! - [`Wire`] says which API shape it speaks: Chat Completions ([`crate::openai_compat`]) or the Responses API
-//!   ([`crate::responses`]).
+//!   ([`crate::responses`]), or (#276) Anthropic's Messages API ([`crate::anthropic`]).
 //! - The key, headers and extra body fields go only to the endpoint's own `baseUrl`, on every request; the model list
 //!   is read from there too (`GET /models`) unless the config lists the models.
 //! - `marv-session` reads the config and resolves the key (`env:`, `command:` or the key itself); this crate gets the
@@ -27,6 +27,8 @@ pub enum Wire {
     OpenAiChat,
     /// `POST /responses` (OpenAI's Responses API).
     OpenAiResponses,
+    /// #276: `POST /messages` (Anthropic's Messages API; the key goes in `x-api-key`).
+    Anthropic,
 }
 
 impl Wire {
@@ -35,6 +37,7 @@ impl Wire {
         match text {
             "openai-chat" => Some(Self::OpenAiChat),
             "openai-responses" => Some(Self::OpenAiResponses),
+            "anthropic" => Some(Self::Anthropic),
             _ => None,
         }
     }
@@ -43,6 +46,7 @@ impl Wire {
         match self {
             Self::OpenAiChat => "openai-chat",
             Self::OpenAiResponses => "openai-responses",
+            Self::Anthropic => "anthropic",
         }
     }
 }
@@ -145,6 +149,9 @@ pub async fn list_models(client: &reqwest::Client, endpoint: &Endpoint) -> Resul
     if !endpoint.models.is_empty() {
         return Ok(endpoint.models.iter().map(|id| ModelInfo { id: id.clone(), ..Default::default() }).collect());
     }
+    if endpoint.wire == Wire::Anthropic {
+        return crate::anthropic::list_models(client, &endpoint.base_url, endpoint.api_key.as_deref(), &endpoint.headers).await;
+    }
     let url = format!("{}/models", endpoint.base_url);
     let mut request = client.get(&url);
     for (name, value) in &endpoint.headers {
@@ -167,9 +174,9 @@ mod tests {
 
     #[test]
     fn wires_read_as_written() {
-        for wire in [Wire::OpenAiChat, Wire::OpenAiResponses] {
+        for wire in [Wire::OpenAiChat, Wire::OpenAiResponses, Wire::Anthropic] {
             assert_eq!(Wire::parse(wire.as_str()), Some(wire));
         }
-        assert_eq!(Wire::parse("anthropic"), None);
+        assert_eq!(Wire::parse("claude"), None);
     }
 }

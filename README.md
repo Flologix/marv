@@ -4,7 +4,7 @@
 
 A terminal coding agent. Marv reads your code, edits files and runs commands (sandboxed, and asking for your approval wherever the sandbox can't contain what it does), inside a full-screen terminal UI with a little martian for company.
 
-Marv is written in Rust and ships as one static binary. Nothing else runs it: no Bun, no Node, no interpreter that could read a project's `.env` or `bunfig.toml` when it starts (npm is only one way to install it). It talks to models through [OpenRouter](https://openrouter.ai) (hundreds of cloud models with one API key), [Ollama](https://ollama.com) (models running on your own machine), or a plan you already pay for: ChatGPT Plus or Pro, Kimi Code or the Qwen Coding Plan, or a DeepSeek key ([below](#a-plan-you-already-pay-for)).
+Marv is written in Rust and ships as one static binary. Nothing else runs it: no Bun, no Node, no interpreter that could read a project's `.env` or `bunfig.toml` when it starts (npm is only one way to install it). It talks to models through [OpenRouter](https://openrouter.ai) (hundreds of cloud models with one API key), [Ollama](https://ollama.com) (models running on your own machine), or a plan you already pay for: ChatGPT Plus or Pro, Kimi Code or the Qwen Coding Plan, or an Anthropic or DeepSeek key ([below](#a-plan-you-already-pay-for)).
 
 ![Marv's welcome screen in the terminal: the pixel-art martian, the version, the project folder, and the status bar with yolo mode, the provider and the model](docs/images/screenshot.png)
 
@@ -28,6 +28,8 @@ Marv is written in Rust and ships as one static binary. Nothing else runs it: no
 - **Trajectories and feedback.** Every turn is logged step by step (requests, replies, tool calls, subagents, timings, tokens) to `~/.marv/trajectories/`, with your ratings: `/good`, `/bad`, `/label`, and what your next message implies ("thanks, perfect" or "that's wrong").
 - **Type errors caught early.** After Marv changes files in a TypeScript, Rust or Python project, it runs the project's own checker in the sandbox and tells the model about errors that weren't in the previous check, even in files it didn't touch, so it fixes broken callers before saying it's done. TypeScript: a `tsconfig.json` in the folder Marv starts in plus the project's own `typescript` or tsgo in that folder's `node_modules` (a global tsc isn't used). Rust: a `Cargo.toml` and a `Cargo.lock` there (the project is read-only to the check, so cargo can't write a lockfile; a crate inside a workspace is checked only when Marv starts in the workspace root, and `/diagnostics` says when Rust is skipped), checked with `cargo check --workspace --all-targets --offline` (errors only, tests included) using the cargo your shell would find; its build goes to Marv's check cache (`~/.cache/marv/checks`, `~/Library/Caches/marv/checks` on macOS; at most 20 GB, least recently used first), never the project's `target/`. The cache is filled once, in the background, at a session's first edit, so the first editing turn in a cold Rust project may get no checks; a session that never edits never builds the project. A check isn't capped in memory: a cold `cargo check` of a big workspace can take a few GB while it runs. Worktrees of one repository share the cache and take turns, so with several sessions editing one repository at once some steps skip the check. A proc macro or build script that prints to stdout makes cargo's output unreadable, and Rust checks stop for that session. Python: a `pyrightconfig.json`, `pyproject.toml`, `setup.py`, `setup.cfg` or `requirements.txt` there, checked with basedpyright or pyright `--outputjson` (errors only, the whole project): the project's own `.venv/bin/basedpyright` or `node_modules/.bin/pyright` first, else the `basedpyright` or `pyright` your shell would find; without one there are no Python checks (`pip install basedpyright` brings its own node). A uv venv's Python lives in `~/.local/share/uv/python`, which the sandbox hides, so in such a project Marv says once that it can't check. A step's notes list at most 40 errors across languages. `/diagnostics off` turns it off, `/diagnostics rust off` just Rust (or `python`), `/diagnostics clear` deletes this project's cache.
 - **Your project's rules, as checks.** Rules from your instructions ("imports use `.ts` extensions", "never call X outside Y") can live in `.marv/checks/` as code: after a step that changed files, Marv runs the checks those files concern, in the sandbox, and tells the model only the violations its change added, with the reason. See [Checks](#checks).
+- **Questions instead of guesses.** When a wrong guess would be costly (the request can mean quite different things, or only you know the answer), the model asks with its `ask_user` tool: one to four multiple-choice questions, shown as a picker in place of the prompt. Pick with the arrows and Enter (space ticks several where it allows that), or just type your own answer. Esc stops the turn instead. `marv -p` never waits: it refuses the questions unless you give it `--answers <file.json>`.
+- **Plan mode.** `/mode plan` (or shift+tab) lets Marv read and search but not change anything: the tools that edit files, run commands or save memories aren't even offered to the model. It explores, then shows you a plan. Approve it and Marv carries it out right away (with the usual asks, or with yolo for that turn), its steps becoming the plan checklist; or keep planning and say what to change. `marv -p --mode plan` prints the plan in its JSON result and runs nothing.
 - **A plan for long tasks.** For a task of four or more steps (or a request with several asks in one paragraph), the model writes a checklist with its `plan` tool and ticks it off as it works, updating it alongside its other tool calls rather than in requests of its own. Marv pins it above the prompt (`Plan 2/5`, the current item highlighted) until every item is done, saves it with the session, and hands it back to the model after the conversation is compacted.
 - **Undo a turn.** Before a turn's first change Marv snapshots the project's files, and `/undo` shows what that turn changed (each file's diff) and, on a yes, puts those files back: edits, new files and deleted ones, whether a tool or a `bash` command made them. Your branch, index and stash are never touched. See [Undo](#undo).
 - **No dead stops.** After 25 steps without finishing, Marv asks whether to keep going instead of giving up. Raise the interval with `/steps 40` (or `maxSteps` in the config), or turn the asking off with `/steps off` (subagents still stop at their own 50).
@@ -42,7 +44,7 @@ Marv is written in Rust and ships as one static binary. Nothing else runs it: no
 - `git`, for `/undo` and for subagents' worktrees.
 - One of:
   - an [OpenRouter API key](https://openrouter.ai/settings/keys),
-  - a ChatGPT Plus or Pro plan (Continue with ChatGPT in setup), a Kimi Code or Qwen Coding Plan key, or a DeepSeek API key ([details](#a-plan-you-already-pay-for)), or
+  - a ChatGPT Plus or Pro plan (Continue with ChatGPT in setup), a Kimi Code or Qwen Coding Plan key, or an Anthropic or DeepSeek API key ([details](#a-plan-you-already-pay-for)), or
   - [Ollama](https://ollama.com) running locally, with a model that supports tool calling (e.g. `ollama pull qwen3.5:9b`).
 
 ## Install
@@ -107,6 +109,7 @@ Marv can also run on a subscription, or another vendor's own key, instead of Ope
 - **Z.ai GLM Coding Plan.** GLM-5.3 and GLM-5.3-Flash on the plan's own endpoint (`https://api.z.ai/api/coding/paas/v4`), with your plan's key from [z.ai/manage-apikey/apikey-list](https://z.ai/manage-apikey/apikey-list) (saved as `zaiApiKey`, or `ZAI_API_KEY`). **Not offered in setup yet:** Z.ai's [subscription terms](https://docs.z.ai/legal-agreement/subscription-terms) (§4.2) allow the plan only in [the tools Z.ai lists](https://docs.z.ai/devpack/tool/others), and Marv isn't one of them, so using it from Marv risks your plan. Marv will offer it once Z.ai lists it. A config that already names `"provider": "zai"` keeps working.
 - **Kimi Code.** `kimi-for-coding` (K2.8), `k3` and `k3-256k` on your Kimi membership, through `https://api.kimi.com/coding/v1`, with a key from the Kimi Code console (saved as `kimiApiKey`, or `KIMI_API_KEY`). Overseas accounts can set `"baseUrl": "https://api.kimi.ai/coding/v1"`.
 - **Qwen Coding Plan.** Qwen3.7-Plus, Qwen3.6-Plus and Qwen3.5-Plus on Alibaba Cloud Model Studio's Coding Plan (`https://coding-intl.dashscope.aliyuncs.com/v1`), with the plan's own key (`sk-sp-…`, saved as `qwenApiKey`, or `QWEN_API_KEY`). Mainland China's plan: `"baseUrl": "https://coding.dashscope.aliyuncs.com/v1"`. **Interactive use only:** Alibaba Cloud's [terms](https://www.alibabacloud.com/help/en/model-studio/coding-plan-faq) don't allow the plan's key in automated or non-interactive runs, and can suspend the plan. So `marv -p` refuses it. Don't let mesh messages wake a session on it either (`mesh.wake`): a woken turn runs with nobody typing.
+- **Anthropic.** Claude models with your own Anthropic API key, straight to Anthropic's Messages API (`https://api.anthropic.com`), without OpenRouter's fee or extra hop. Get a key at [console.anthropic.com/settings/keys](https://console.anthropic.com/settings/keys) (saved as `anthropicApiKey`, or `ANTHROPIC_API_KEY`); the key goes only to Anthropic, whatever `baseUrl` says. The model list is your key's own. Prompt caching is on (cache reads and writes show in `/cost`), and `reasoningEffort` sets Claude's thinking effort. Anthropic's responses carry no charge, so the cost is estimated from Anthropic's published prices (`~$`).
 - **DeepSeek.** `deepseek-flash` and `deepseek-v4-pro` on DeepSeek's own API (`https://api.deepseek.com`), pay as you go, with a key from [platform.deepseek.com/api_keys](https://platform.deepseek.com/api_keys) (saved as `deepseekApiKey`, or `DEEPSEEK_API_KEY`). Marv doesn't show DeepSeek's prices: they change with the time of day.
 
 ### Marv plan
@@ -151,7 +154,7 @@ A company gateway, [LiteLLM](https://docs.litellm.ai/docs/simple_proxy), vLLM, l
 ```
 
 - `baseUrl`: the API's address, up to and including `/v1`.
-- `wire`: the API it speaks. `openai-chat` (Chat Completions, the default) or `openai-responses` (OpenAI's Responses API).
+- `wire`: the API it speaks. `openai-chat` (Chat Completions, the default), `openai-responses` (OpenAI's Responses API) or `anthropic` (Anthropic's Messages API: `POST {baseUrl}/messages`, the key in `x-api-key`).
 - `key`: `env:NAME` reads it from that environment variable; `command:...` runs a command on your machine once per Marv process and uses the first line it prints (a password manager, `gcloud auth print-access-token`); anything else is the key itself. Leave it out for a server that takes none. It's sent as `Authorization: Bearer …`, only to `baseUrl`. Sandboxed commands never see it, and commands that run outside the sandbox don't get variables whose names look like keys (`…_KEY`, `…_TOKEN`), so give your variable such a name.
 - `headers`, `extraBody`: added to every request.
 - `models`: what `/model` lists. Without it, Marv reads the endpoint's `GET /models`, and you can always type a model id into `/model`.
@@ -194,6 +197,7 @@ Sandboxed reads, edits and test runs go ahead on their own; a commit, the networ
 | `/cost` | Tokens used and cost so far, per model when more than one served the session |
 | `/sandbox` | Show or set the command sandbox (`/sandbox on`, `/sandbox off`) |
 | `/yolo` | Run edits and sandboxed commands without asking (`/yolo on`, `/yolo off`) |
+| `/mode` | Plan mode: explore read-only, then approve a plan before any change (`/mode plan`, `/mode default`; shift+tab switches) |
 | `/permissions` | What Marv may do without asking: this session's "always" answers, pre-approved scopes, yolo, the sandbox and doors, and what's saved in your config |
 | `/add-dir` | Work in another folder too (`/add-dir ../other-repo`): Marv reads and changes files there, asked like the project's, and sandboxed commands can write there; saved for this project. `/add-dir` alone lists them, `/remove-dir <path>` drops one, and `marv --add-dir <path>` adds one at the start. Secret folders, the home folder and `/` are refused |
 | `/processes` | List the background processes Marv started (dev servers, watchers); `/processes stop <name>` stops one |
@@ -227,6 +231,7 @@ Type `/` to open the command menu: ↑/↓ to choose, Enter to run, Tab or → t
 | ctrl+c | Stop / clear the input / press twice to quit |
 | ctrl+k | Command palette: search commands, skills, settings (with their values) and keys; Enter flips a toggle |
 | ctrl+o | Show or hide details: what subagents did, and whole diffs |
+| shift+tab | Plan mode on or off (as `/mode plan`, `/mode default`) |
 | ctrl+p, or click "N running" | Background processes (dev servers, watchers): each one's command, address, uptime and live output; ↑/↓ picks, `s` twice stops one, Esc closes |
 | Click a subagent | Open its own transcript, live |
 | PgUp / PgDn, mouse wheel | Scroll the conversation |
@@ -503,6 +508,7 @@ The radio is a live channel between your Marvs on this machine. It's **off unles
 | `KIMI_API_KEY` | Overrides the saved Kimi Code key (`kimiApiKey`) |
 | `DEEPSEEK_API_KEY` | Overrides the saved DeepSeek key (`deepseekApiKey`) |
 | `QWEN_API_KEY` | Overrides the saved Qwen Coding Plan key (`qwenApiKey`) |
+| `ANTHROPIC_API_KEY` | Overrides the saved Anthropic key (`anthropicApiKey`) |
 | `MARV_MODEL` | Overrides the saved model |
 | `MARV_MAX_STEPS` | Overrides the saved step limit (`0` or `off` never asks; `/steps`) |
 | `OLLAMA_HOST` | Where Ollama runs (default `localhost:11434`) |
@@ -572,6 +578,8 @@ Two kinds of call ask a person every time, even in yolo, so `--approve` alone do
 | `--approve-tainted` | Also approve egress in those scopes after the session read untrusted content |
 | `--approve-protected` | Also approve writes to protected paths (with `--approve files`) |
 | `--add-dir <path>` | Work in this folder too (repeatable): its files change as the project's do, and sandboxed commands can write there. Not saved |
+| `--answers <file.json>` | Answers to the model's questions (`ask_user`), keyed by question text: `{"Which database?": "SQLite"}`; without it they're refused and the model decides itself |
+| `--mode plan` | Plan only: Marv explores read-only and hands in a plan (in the JSON result's `plan`) without changing anything |
 | `--max-steps <N>` | Steps before the turn stops (`0` never stops) |
 | `-m`, `--model <name>` | Use a different model |
 | `-c` / `--continue` | Continue the latest saved session |
