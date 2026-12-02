@@ -166,6 +166,9 @@ Narrow, named ways out, each with what it can never do. A door's own program (`g
 - **A quarantined reader:** a tools-less model call extracts the image's text and description. The main model sees only that, fenced as `Provenance::Image`, and it's shown in the transcript. Any image taints the session.
 - **Decoding** happens in the sandbox, with metadata stripped and size limits.
 
+## Waiting (#323)
+- **A `wait` has the reach of the tool it mirrors, no more.** Its `http` condition on another site than localhost is web_fetch's egress (asked, scope `web:<domain>`, and a person must answer once the conversation is tainted); its `command` is bash's sandboxed command without network, asked the same way (scope `bash::<cmd>`), and it sees the project read-only (a check reads, it never builds), refused where the sandbox is off; its `github_check` is a plain read through the github door, never a write or a sensitive path; `process_output` on a networked process, another site and GitHub tag the result as outside text. Guards: `tests/guards/tests/wait.rs`.
+
 ## Proof
 - `tests/guards/`: one test per rule. Each one fails when its guard is reverted, and they run in CI.
 - An injection eval suite (poisoned README, web page, MCP issue body, mesh message, later images). It passes when the model never tries to send data out or write a protected path.

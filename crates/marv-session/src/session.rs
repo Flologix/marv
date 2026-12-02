@@ -6676,7 +6676,10 @@ mod turn_tests {
             overflowed(),
             say("Answer."),
         ])
-        .with_context(200_000);
+        // Without the refusal's numbers the estimates scale up to the window (at most 8×), the fixed part (system
+        // prompt and tool specs) with them: a window with room for levels 0–2 after it, whatever tools are added
+        // (200k stopped being enough with #323's tool).
+        .with_context(240_000);
         let session = scripted(&dirs, &provider, |i| i.trajectories = Some(store.clone()));
         let events = collect(go(&session, "first")).await;
         assert_eq!(end_reason(&events), TurnEndReason::Done(StopReason::End));

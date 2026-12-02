@@ -46,6 +46,7 @@ pub mod swap;
 pub mod syntax;
 pub mod table;
 pub mod types;
+pub mod wait;
 pub mod web;
 pub mod web_fetch;
 pub mod web_search;

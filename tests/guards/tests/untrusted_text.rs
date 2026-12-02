@@ -61,7 +61,7 @@ async fn every_tool_declares_a_source_class() {
     for tool in builtin_tools() {
         let expected = match tool.name() {
             "web_fetch" | "web_search" | "github" => SourceClass::Outside,
-            "read_file" | "glob" | "grep" | "edit_file" | "write_file" | "bash" | "process" | "skill" | "agent" => {
+            "read_file" | "glob" | "grep" | "edit_file" | "write_file" | "bash" | "process" | "wait" | "skill" | "agent" => {
                 SourceClass::Workspace
             }
             "memory" | "plan" | "recall" | "ask_user" | "exit_plan" => SourceClass::Authority,
