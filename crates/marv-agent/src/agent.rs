@@ -769,6 +769,9 @@ pub type OnOverflow = Arc<dyn Fn(String, u32) -> BoxFuture<'static, OverflowOutc
 pub const MAX_OVERFLOW_RECOVERIES: u32 = 4;
 /// A note for the model after a step (the typecheck), or `None`. Never fails.
 pub type AfterStep = Arc<dyn Fn(Vec<ToolRun>) -> BoxFuture<'static, Option<String>> + Send + Sync>;
+/// marv-rs #303: asked before each request; `Some(tools)` replaces the tool list from that request on (plan mode was
+/// approved mid-turn, and every tool is back). One cache miss, once: the list then stays.
+pub type Retool = Arc<dyn Fn() -> Option<Vec<ToolSpec>> + Send + Sync>;
 /// A call to record and run instead, or `None` to keep it.
 pub type RewriteCall = Arc<dyn Fn(&ToolCall) -> Option<ToolCall> + Send + Sync>;
 
@@ -807,6 +810,8 @@ pub struct AgentOptions {
     /// marv-rs: when the run must be done (`marv -p --time-limit`): the time-left footer, the wrap-up note, and the
     /// stop at the deadline (the module doc's "Run deadline"). None: no limit.
     pub deadline: Option<std::time::Instant>,
+    /// marv-rs #303: a new tool list mid-run ([`Retool`]). None: the list is fixed for the run.
+    pub retool: Option<Retool>,
 }
 
 impl AgentOptions {
@@ -837,6 +842,7 @@ impl AgentOptions {
             debug_raw: false,
             send_now: None,
             deadline: None,
+            retool: None,
         }
     }
 }
@@ -1351,6 +1357,9 @@ impl LoopState {
             Phase::Top => self.top().await,
             Phase::Request { tool_choice, wrap_up } => {
                 // The lock is never held across an await: the adapter serializes the snapshot at once.
+                if let Some(tools) = self.options.retool.as_ref().and_then(|retool| retool()) {
+                    self.options.tools = tools;
+                }
                 let snapshot = self.options.history.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 self.sent_len = snapshot.len();
                 let request = self.options.cancel.child_token();
@@ -2539,6 +2548,28 @@ mod tests {
             assert_eq!(after.1.system, before.1.system, "same system prompt");
             assert_eq!(after.1.tools, before.1.tools, "the same tool definitions");
         }
+    }
+
+    /// #303: a new tool list mid-run goes out from the next request on, and only once it's set.
+    #[tokio::test]
+    async fn retool_changes_the_tools_from_the_next_request() {
+        let provider = Arc::new(ScriptedProvider::new(vec![use_tools(&[call("c1", "a.ts")]), say("Done.")]));
+        let h = history(vec![user("go")]);
+        let fewer: Vec<ToolSpec> = specs().into_iter().take(1).collect();
+        let pending = Arc::new(Mutex::new(None::<Vec<ToolSpec>>));
+        let mut options = options(provider.clone(), &h, plain());
+        options.tools = fewer.clone();
+        let taken = pending.clone();
+        options.retool = Some(Arc::new(move || taken.lock().unwrap().take()));
+        let mut events = std::pin::pin!(run_agent(options));
+        while let Some(event) = events.next().await {
+            if matches!(event, LoopEvent::ToolEnd { .. }) {
+                *pending.lock().unwrap() = Some(specs());
+            }
+        }
+        let requests = provider.requests();
+        assert_eq!(requests[0].1.tools, fewer);
+        assert_eq!(requests[1].1.tools, specs());
     }
 
     fn endless(n: usize) -> Vec<Vec<ProviderEvent>> {
