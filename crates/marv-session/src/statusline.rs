@@ -130,6 +130,10 @@ pub struct StatusPayload {
     pub cost: Option<f64>,
     pub context: StatusContext,
     pub yolo: bool,
+    /// The session's mode (#303): `default` or `plan`.
+    pub mode: String,
+    /// The output style's name (#310): `default` unless one was chosen.
+    pub style: String,
     /// A turn is running.
     pub busy: bool,
     /// Background processes running.
@@ -385,6 +389,8 @@ mod tests {
             cost: Some(0.25),
             context: StatusContext::new(Some(8_000), Some(32_000)),
             yolo: true,
+            mode: "plan".into(),
+            style: "explain".into(),
             busy: false,
             processes: 2,
         };
@@ -392,8 +398,8 @@ mod tests {
             serde_json::to_value(&payload).unwrap(),
             json!({
                 "marvVersion": "0.16.5", "sessionId": "abc", "cwd": "/p", "provider": "openrouter", "model": "x/y",
-                "cost": 0.25, "context": {"used": 8000, "limit": 32000, "percent": 25}, "yolo": true, "busy": false,
-                "processes": 2
+                "cost": 0.25, "context": {"used": 8000, "limit": 32000, "percent": 25}, "yolo": true, "mode": "plan",
+                "style": "explain", "busy": false, "processes": 2
             })
         );
         assert_eq!(StatusContext::new(Some(5), None).percent, None);

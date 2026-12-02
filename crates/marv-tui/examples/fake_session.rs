@@ -143,6 +143,7 @@ fn write_request(path: &str, agent: Option<String>) -> ApprovalRequest {
         .map(|i| DiffLine { kind: DiffKind::Add, text: format!("line {i} of {path}"), old_line: None, new_line: Some(i) })
         .collect();
     ApprovalRequest {
+        questions: None,
         reason: true,
         tool: "write_file".into(),
         label: path.into(),
@@ -455,7 +456,15 @@ fn setup_context(start: SetupStart) -> SetupContext {
 }
 
 fn status(model: &str) -> StatusInfo {
-    StatusInfo { model: model.into(), cwd: "~/Projects/demo".into(), yolo: true, context_length: Some(32_768), processes: 0 }
+    StatusInfo {
+        model: model.into(),
+        cwd: "~/Projects/demo".into(),
+        yolo: true,
+        context_length: Some(32_768),
+        processes: 0,
+        style: None,
+        plan: false,
+    }
 }
 
 #[tokio::main]

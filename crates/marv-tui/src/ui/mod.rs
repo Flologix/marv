@@ -16,6 +16,7 @@ pub mod notice_view;
 pub mod plan_view;
 pub mod process_panel;
 pub mod prompt_input;
+pub mod question_picker;
 pub mod radio_view;
 pub mod scroll_view;
 pub mod select;
