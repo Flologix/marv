@@ -69,6 +69,12 @@ pub enum CommandAction {
     },
     /// Show the last turn's changes and, on a yes, put its files back (#16).
     Undo,
+    /// #308: pick one of your earlier messages and go back to it (the conversation, the files, or both).
+    Rewind,
+    /// #308: carry on in a copy of this session (the original stays, for /resume).
+    Fork {
+        title: Option<String>,
+    },
     /// The step limit: set it (0 never asks). Showing it is a `Print`.
     Steps {
         every: u32,
@@ -560,6 +566,24 @@ pub fn commands() -> &'static [Command] {
             },
         },
         Command {
+            name: "rewind",
+            while_busy: false,
+            description: "Go back to an earlier message: the conversation, the files, or both (Esc Esc)",
+            run: |args, _| {
+                if args.trim().is_empty() {
+                    CommandAction::Rewind
+                } else {
+                    error("Usage: /rewind (then pick the message to go back to)")
+                }
+            },
+        },
+        Command {
+            name: "fork",
+            while_busy: false,
+            description: "Carry on in a copy of this session; the original stays for /resume (/fork <title>)",
+            run: |args, _| CommandAction::Fork { title: (!args.trim().is_empty()).then(|| args.trim().to_string()) },
+        },
+        Command {
             name: "checkpoints",
             while_busy: false,
             description: "Snapshots before each turn's changes, for /undo (/checkpoints on, /checkpoints off)",
@@ -735,6 +759,7 @@ pub fn help_text() -> String {
             "Shortcuts:",
             "  ↑/↓       input history",
             "  esc       stop a reply or tool",
+            "  esc esc   go back to an earlier message (/rewind), with an empty prompt",
             "  ctrl+k    command palette: commands, skills, settings and keys",
             "  ctrl+o    show subagents' steps and whole diffs",
             "  ctrl+p    background processes: commands, addresses, live output (or click \"N running\")",
@@ -1609,7 +1634,9 @@ mod tests {
     #[test]
     fn only_commands_that_show_something_or_set_from_the_next_turn_run_during_a_reply() {
         let busy: Vec<&str> = commands().iter().filter(|c| c.while_busy).map(|c| c.name).collect();
-        for name in ["undo", "clear", "resume", "compact", "setup", "model", "mcp", "exit", "good", "trajectories"] {
+        for name in
+            ["undo", "rewind", "fork", "clear", "resume", "compact", "setup", "model", "mcp", "exit", "good", "trajectories"]
+        {
             assert!(!busy.contains(&name), "/{name} needs an idle session");
         }
         for name in ["help", "cost", "config", "yolo", "think", "steps"] {
@@ -1758,6 +1785,10 @@ mod tests {
         with(|ctx| {
             assert_eq!(run_command("/undo", ctx), CommandAction::Undo);
             assert!(matches!(run_command("/undo 3", ctx), CommandAction::Print { is_error: true, .. }));
+            assert_eq!(run_command("/rewind", ctx), CommandAction::Rewind);
+            assert!(matches!(run_command("/rewind 3", ctx), CommandAction::Print { is_error: true, .. }));
+            assert_eq!(run_command("/fork", ctx), CommandAction::Fork { title: None });
+            assert_eq!(run_command("/fork  try b ", ctx), CommandAction::Fork { title: Some("try b".into()) });
             assert_eq!(run_command("/checkpoints off", ctx), CommandAction::Checkpoints { on: false });
             assert_eq!(run_command("/checkpoints on", ctx), CommandAction::Checkpoints { on: true });
             let CommandAction::Print { text, is_error: false, .. } = run_command("/checkpoints", ctx) else { panic!() };

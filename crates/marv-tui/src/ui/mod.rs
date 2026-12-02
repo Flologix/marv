@@ -18,6 +18,7 @@ pub mod process_panel;
 pub mod prompt_input;
 pub mod question_picker;
 pub mod radio_view;
+pub mod rewind_picker;
 pub mod scroll_view;
 pub mod select;
 pub mod session_picker;

@@ -78,6 +78,9 @@ use crate::trajectory::{AgentRecorder, CheckStatus, Trajectory, TrajectoryRecord
 use crate::types::{Message, Role};
 use crate::usage::{Prices, Totals, add_model_usage};
 
+pub mod rewind;
+use rewind::RewindPoint;
+
 /// Saved this long after a turn ends (and again on flush), so a burst of turns is one write.
 pub const SAVE_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
 pub const BUSY: &str = "Marv is working on a turn: wait for it to end, or interrupt() it, first.";
@@ -103,7 +106,8 @@ pub enum TurnStatus {
 /// write tools, bash, process, memory, the agent tool, MCP tools that aren't read-only, the mesh and the doors); it
 /// hands in a plan with `exit_plan`, which only plan mode offers. Switching changes the tool list, so the next request
 /// misses the prompt cache once (the system prompt stays the same bytes: the mode is told in the user message).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SessionMode {
     #[default]
     Default,
@@ -820,6 +824,11 @@ struct State {
     checkpoint_failure: Option<String>,
     /// What the model hasn't been told about an undo yet: it starts the next user message.
     pending_note: Option<String>,
+    /// Turns whose checkpoint failed this session (#308): `/rewind` can't put their files back.
+    failed_turns: std::collections::BTreeSet<u32>,
+    /// #308: the person's messages in this conversation, oldest first: what `/rewind` can go back to. Saved; emptied
+    /// with the conversation (`clear`) and by a compaction (the turns they point into are summarized away).
+    rewind_points: Vec<RewindPoint>,
     /// The checkpoint chain this conversation's turns go on: its id, unless a resume couldn't read that chain. Saved.
     chain_id: String,
     /// Old chains are pruned once per session, at its first turn.
@@ -892,6 +901,8 @@ impl State {
         self.reported.clear();
         self.pending_note = None;
         self.checkpoint_failure = None;
+        self.failed_turns.clear();
+        self.rewind_points.clear();
     }
 
     /// The paths a turn's tool reported changing (`ToolOutput::changed`), main agent or subagent.
@@ -1395,6 +1406,8 @@ impl MarvSession {
             save_seq: 0,
             written: Arc::default(),
             cut_off_notice: None,
+            failed_turns: Default::default(),
+            rewind_points: Vec::new(),
         };
         // The config's pre-approved scopes (#98) seed the "always" layer: they mean "always, for this session",
         // through the same path a person's "always" takes, so must_ask and taint still win. An unknown name is a
@@ -1907,6 +1920,8 @@ impl MarvSession {
         // that one's, priced with what the model list said about the turn's model.
         // The servers have settled: the first turn with MCP tools decides whether this conversation defers them (#14).
         let context = self.context_length();
+        // #308: as it was before this message, for a rewind to it (the first turn with MCP tools decides the mode here).
+        let listing_before = self.state().listing.clone();
         let mcp_choice = self.decide_mcp(context);
         let turn_specs = init.mcp.as_ref().map(|m| m.specs()).unwrap_or_default();
         self.state().turn_mcp_specs = turn_specs.clone();
@@ -2029,10 +2044,11 @@ impl MarvSession {
         };
         // An undo since the last turn: the model hears of it here, in the message Marv sends anyway (the cache holds).
         let undo = self.state().pending_note.take();
-        let message = match undo {
+        let message = match &undo {
             Some(note) => format!("{note}\n\n{message}"),
             None => message,
         };
+        let mode_told_before = self.state().mode_told;
         // #303: the mode changed since the model last heard: it's told here, in the message Marv sends anyway, never in
         // the system prompt (which stays the same bytes; the tool list changing already costs one cache miss).
         let mode_note = {
@@ -2082,6 +2098,29 @@ impl MarvSession {
             emit(SessionEvent::Tainted { source: *source });
         }
         tainted = sources.len();
+        // #308: where this message starts, and what the conversation's state was before it, for `/rewind`. A message
+        // joined to a user turn already there (below) takes that turn with it when rewound.
+        let point = (!woken.is_woken()).then(|| {
+            let at = {
+                let h = lock(&history);
+                h.len() - usize::from(matches!(h.last(), Some(ChatTurn::User { .. })))
+            };
+            let s = self.state();
+            RewindPoint {
+                turn: 0,
+                chain: s.chain_id.clone(),
+                at_ms: crate::time::now_ms(),
+                text: text.to_string(),
+                for_model: for_model.to_string(),
+                history: at,
+                transcript: s.messages.len(),
+                plan: s.plan.clone(),
+                pending_note: undo.clone(),
+                hooks_sent: hook_runs.is_some(),
+                mode_told: mode_told_before,
+                mcp: listing_before.clone(),
+            }
+        });
         // After an overflow's drop note (its level 3) the history can end with a user turn: never two in a row.
         marv_agent::compact::push_user(&mut lock(&history), &message);
         self.state().person_message = Some(message.clone());
@@ -2097,6 +2136,9 @@ impl MarvSession {
             let mut s = self.state();
             s.turn_number += 1;
             let number = s.turn_number;
+            if let Some(point) = point {
+                s.rewind_points.push(RewindPoint { turn: number, ..point });
+            }
             s.radio_turn = RadioTurnFacts { number, handles: handles_requests, ..RadioTurnFacts::default() };
             s.reported.insert(number, Vec::new());
             let prune = s.checkpoints && !s.pruned;
@@ -2505,6 +2547,7 @@ impl MarvSession {
     /// had (the same message, counts aside: a home folder's "too large" every turn) isn't said again until a
     /// checkpoint works or another failure comes.
     fn checkpoint_turn(&self, number: u32, label: &str, turn: &str, emit: &Emit, record: &Record) -> CheckpointTurn {
+        let failed_turn = self.clone();
         let (session, record, turn) = (self.clone(), record.clone(), turn.to_string());
         let on_snapshot = move |kind: CheckpointKind, r: &SnapshotResult| {
             record(checkpoint_record(&turn, kind, r));
@@ -2514,6 +2557,7 @@ impl MarvSession {
         };
         let (session, failed_emit, said) = (self.clone(), emit.clone(), AtomicBool::new(false));
         let on_failed = move |message: String| {
+            failed_turn.state().failed_turns.insert(number);
             let before = session.state().checkpoint_failure.replace(message.clone());
             if before.is_some_and(|before| same_failure(&before, &message)) {
                 said.store(true, Ordering::SeqCst);
@@ -3040,6 +3084,8 @@ impl MarvSession {
                 listing.announced.clear();
             }
             s.last = None;
+            // #308: the turns the rewind points led to are summarized now: there's nothing left to go back to.
+            s.rewind_points.clear();
             if let Some(summary) = summary {
                 s.saved.summary = Some(summary);
                 s.saved.summary_v2 = s.compaction == marv_agent::compact::Version::V2;
@@ -3478,6 +3524,7 @@ impl MarvSession {
                 cut_off: notice,
             };
             let (saved_checkpoints, pending_note, id) = (saved.saved_checkpoints(), saved.pending_note(), saved.id.clone());
+            let rewind_points = saved.rewind.clone().unwrap_or_default();
             let pending_note = match (pending_note, cut_off.as_deref().map(cut_off_note)) {
                 (Some(earlier), Some(note)) => Some(format!("{earlier}\n\n{note}")),
                 (earlier, note) => note.or(earlier),
@@ -3494,6 +3541,8 @@ impl MarvSession {
             // An undo's note the model hadn't been sent yet: it still leads the next message (the conversation is
             // untouched).
             s.pending_note = pending_note;
+            // #308: what /rewind can go back to (checked against the conversation when it's used).
+            s.rewind_points = rewind_points;
             (resumed, id)
         };
         // Its saved outputs are this conversation's again: kept while it lives, 7 days from now after (#61).
@@ -3502,8 +3551,11 @@ impl MarvSession {
         // numbers can't meet its turns. Its id is saved with the session, so the next resume finds those turns.
         let chain = self.inner.checkpoints.chain().await;
         let mut s = self.state();
+        // #308: past the last rewind point's turn too (a turn that changed nothing has no checkpoint): its number names
+        // that point, so a new turn mustn't take it again.
+        let pointed = s.rewind_points.iter().map(|p| p.turn).max().unwrap_or(0);
         match chain {
-            Ok(chain) => s.turn_number = chain.iter().map(|c| c.turn).max().unwrap_or(0),
+            Ok(chain) => s.turn_number = chain.iter().map(|c| c.turn).max().unwrap_or(0).max(pointed),
             Err(error) => {
                 s.chain_id = format!("{id}.{}", crate::time::now_ms());
                 self.inner.checkpoints.set_session(&s.chain_id);
@@ -3568,6 +3620,12 @@ impl MarvSession {
             }
         }
         let _free = Free(self);
+        self.apply_undo_logged(plan, true).await
+    }
+
+    /// Puts a plan's files back and logs it; `tell`: the model hears of it at the start of the next message (a rewind
+    /// of the conversation too doesn't: the turns that made the changes are gone from it). The caller holds the session.
+    async fn apply_undo_logged(&self, plan: &UndoPlan, tell: bool) -> Result<UndoResult, SessionError> {
         let result = apply_undo(&self.inner.checkpoints, plan, None).await.map_err(SessionError::Undo)?;
         if let Some(log) = self.trajectory() {
             let turn = self.state().last_turn.as_ref().map(|(turn, _)| turn.clone()).unwrap_or_default();
@@ -3584,7 +3642,7 @@ impl MarvSession {
             let skipped = result.refused.iter().map(|r| r.path.clone()).collect();
             log.write(&TrajectoryRecord::Undo { turn: plan.turn, paths, skipped });
         }
-        if let Some(note) = undo_note(plan, &result) {
+        if let Some(note) = undo_note(plan, &result).filter(|_| tell) {
             let mut s = self.state();
             s.pending_note = Some(match s.pending_note.take() {
                 Some(earlier) => format!("{earlier}\n\n{note}"),
@@ -3820,6 +3878,7 @@ impl MarvSession {
         saved.pending_note = s.pending_note.clone().map(serde_json::Value::String);
         saved.taint = Some(self.inner.taint.sources());
         saved.radio_requests = (!s.radio_requests.is_empty()).then(|| s.radio_requests.clone());
+        saved.rewind = (!s.rewind_points.is_empty()).then(|| s.rewind_points.clone());
         let conversation = std::mem::take(&mut saved.conversation);
         s.saved = saved.clone();
         saved.conversation = conversation;

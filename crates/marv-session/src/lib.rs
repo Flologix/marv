@@ -8,7 +8,7 @@
 //!
 //! What clients use:
 //! - [`MarvSession`] (`new`, `send` → [`Turn`] (a `Stream` of [`SessionEvent`]), `interrupt`, `compact`, `clear`,
-//!   `resume`, `configure`, `rate`, `save`, `flush`, `close`, getters), [`SessionInit`];
+//!   `resume`, `rewind_points`/`rewind`/`fork` (#308), `configure`, `rate`, `save`, `flush`, `close`, getters), [`SessionInit`];
 //! - [`SessionBuilder`] / [`create_session`] (the SDK's way);
 //! - [`config`] (presets, `resolve_config`, `ConfigStore`), [`commands`] (`run_command` → `CommandAction`),
 //!   [`types::Message`] (the transcript), [`usage`] (`/cost`, the status bar), [`tool_draft`] (the waiting line).
@@ -63,6 +63,7 @@ pub mod worktree;
 pub use checkpoints::undo::{UndoFile, UndoPlan, UndoRefusal, UndoResult, undo_request, undo_summary};
 pub use runner::{AlwaysScopes, ApprovalRecord, SessionAgentHost, SessionApprover, SessionToolRunner, ToolDisplay};
 pub use sdk::{SessionBuilder, SessionOptions, create_session};
+pub use session::rewind::{Forked, RewindChoice, RewindFiles, RewindKind, RewindPoint, Rewound};
 pub use session::{
     CheckpointProblem, CompactFailure, CompactResult, CompactTrigger, Configure, Feedback, MarvSession, ProviderChoice,
     RateOutcome, ResumeTarget, Resumed, SendOptions, SessionError, SessionEvent, SessionInit, SystemPrompt, Turn, TurnEndReason,
