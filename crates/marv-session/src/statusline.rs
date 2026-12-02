@@ -496,7 +496,8 @@ mod tests {
         let count = root.join("count");
         let line = StatusLine {
             refresh: Some(Duration::from_millis(MIN_REFRESH_MS)),
-            ..StatusLine::new(format!("echo x >> '{}'; wc -l < '{}'", count.display(), count.display()))
+            // tr: macOS's wc pads the number with spaces.
+            ..StatusLine::new(format!("echo x >> '{}'; wc -l < '{}' | tr -d ' '", count.display(), count.display()))
         };
         let (seen, on_update) = collect();
         let _runner = StatusLineRunner::start(line, root, StatusPayload::default, on_update).unwrap();
