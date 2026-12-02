@@ -5,14 +5,17 @@
 //! - **Parsing** ([`parse_mentions`]): an `@` at a word's start (the text's start, after whitespace or an opening
 //!   bracket/quote), then a quoted path or a run of non-spaces with trailing punctuation dropped (`see @a.rs.`). An `@`
 //!   inside a word is not a mention, so `a@b.com` stays an address.
-//! - **The same rules as `read_file`** ([`resolve_mention`]): inside the project (or a folder added with `--add-dir`,
-//!   [`MentionRoots::extra`], #307), checked after realpath so a symlink can't lead out; a secret's name (`.env*`,
+//! - **The same rules as `read_file`** ([`resolve_mention`]): inside the project, or a folder added with `--add-dir` or
+//!   `/add-dir` ([`MentionRoots::extra`], #307: by an absolute or `~/` path, as read_file takes them; the deepest root
+//!   that holds the path decides, and its own `.git` and secrets are refused), checked after realpath so a symlink can't lead out; a secret's name (`.env*`,
 //!   `*.pem`, `id_*`, `marv_sandbox::protected::is_secret_name`, which `read_file` would ask for) and `.git` are
 //!   refused rather than read without asking. A path that doesn't exist isn't a mention at all (`@alice` stays words).
 //! - **What's attached** ([`attach`]): a text file numbered as `read_file` shows it (`read_file::render`), at most
 //!   [`MAX_FILE_LINES`] lines and [`MAX_FILE_BYTES`] per file and [`MAX_TOTAL_BYTES`] in all, cut with read_file's own
-//!   "Use offset=N to read more"; a folder as a one-level listing (at most [`MAX_LISTING`] entries); a binary file or an
-//!   image (#175 isn't in yet) as a one-line note.
+//!   "Use offset=N to read more"; a folder as a one-level listing (at most [`MAX_LISTING`] entries); a binary file as a
+//!   one-line note. An image (#175: PNG, JPEG, WebP, GIF) is read by `crate::images::read_file` and goes with the
+//!   message as an image ([`Attachments::images`]): the turn routes it like a pasted one, and it taints the same way.
+//!   Another image format gets a note.
 //! - **Provenance:** the person chose the path, not what the file says. Each file's text is fenced as project data
 //!   (`crate::provenance::fence`, as the checks' notes and a saved MCP output read back are), after the person's own
 //!   words and Marv's one-line intro, so a planted instruction in a file never speaks as the person. Project text
@@ -20,9 +23,10 @@
 //! - The message as typed (with its `@path`s) is what the transcript keeps; the transcript and the client get one
 //!   line ([`Attachments::line`]): `attached: src/a.rs (120 lines), src/ (14 entries)`.
 //! - The picker's list ([`list_mention_paths`]): the project's files and folders, `.gitignore` respected, at most
-//!   [`MAX_LISTED`] entries, secrets left out.
+//!   [`MAX_LISTED`] entries, secrets left out; then each added folder's ([`list_added_paths`]), under its `~/…` or
+//!   absolute path so they're told apart from the project's and resolve as typed.
 //! - Not yet: MCP resources (`@server:resource`; marv-mcp doesn't read resources, so `@server:x` is just a path that
-//!   isn't there), images (#175), and "send now" messages (sent into a running turn as typed).
+//!   isn't there), and "send now" messages (sent into a running turn as typed).
 
 use std::path::{Path, PathBuf};
 
@@ -44,11 +48,11 @@ pub const MAX_LISTED: usize = 20_000;
 /// Mentions in one message past this many are left as plain text.
 pub const MAX_MENTIONS: usize = 20;
 
-/// Shown to the model as images are not attached yet (#175).
+/// Image files: the ones `crate::images` reads are attached as images (#175), the others get a note.
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "heic", "avif"];
 
-/// Where a mention may lead: the project, and the folders added with `--add-dir` (#307: empty until it lands; its
-/// folders go in `extra`, read under the same checks).
+/// Where a mention may lead: the project, and the folders added with `--add-dir` or `/add-dir` (#307, `extra`: the
+/// session's canonical paths), read under the same checks.
 #[derive(Debug, Clone)]
 pub struct MentionRoots {
     pub project: PathBuf,
@@ -157,8 +161,16 @@ pub struct Resolved {
 
 /// Resolves `path` under `read_file`'s rules. `Ok(None)` when it doesn't exist (not a mention, just an `@word`).
 pub fn resolve_mention(roots: &MentionRoots, path: &str) -> Result<Option<Resolved>, Refusal> {
+    // As read_file (`files::added_root`): a relative path is the project's; an absolute or `~/` one may be in an added
+    // folder, and the deepest root holding it decides (in a home-folder project an added folder lies inside it).
+    let expanded = marv_sandbox::paths::expand_home(path, &roots.home);
+    let mut candidates: Vec<&PathBuf> = std::iter::once(&roots.project)
+        .chain(roots.extra.iter().filter(|_| expanded.is_absolute()))
+        .filter(|root| !expanded.is_absolute() || marv_sandbox::paths::normalize(&expanded).starts_with(root))
+        .collect();
+    candidates.sort_by_key(|root| std::cmp::Reverse(root.as_os_str().len()));
     let mut found = None;
-    for root in std::iter::once(&roots.project).chain(&roots.extra) {
+    for root in candidates {
         match marv_sandbox::resolve_in_project(root, path, &roots.home) {
             Ok(absolute) => {
                 found = Some((root, absolute));
@@ -190,8 +202,8 @@ pub fn resolve_mention(roots: &MentionRoots, path: &str) -> Result<Option<Resolv
     }
     let mut shown = marv_sandbox::paths::project_path(root, &absolute);
     if root != &roots.project {
-        // An added folder's file is shown by its absolute path, which read_file takes too.
-        shown = absolute.display().to_string();
+        // An added folder's file is shown by its `~/…` or absolute path, which read_file takes too.
+        shown = crate::paths::shorten_home(&absolute, &roots.home);
     }
     if meta.is_dir() && shown != "." {
         shown.push('/');
@@ -213,6 +225,8 @@ pub struct Attachments {
     pub block: String,
     pub items: Vec<Attached>,
     pub seen: Vec<(PathBuf, Vec<u8>)>,
+    /// #175: the images mentioned, read and checked; they go with the message as images.
+    pub images: Vec<marv_core::ImagePart>,
 }
 
 impl Attachments {
@@ -247,8 +261,13 @@ pub fn attach(text: &str, roots: &MentionRoots) -> Option<Attachments> {
         }
         done.push(resolved.real.clone());
         let shown = resolved.shown.clone();
-        let (part, summary) =
-            if resolved.real.is_dir() { listing(&resolved) } else { file_part(&resolved, &mut budget, &mut out.seen) };
+        let (part, summary) = if resolved.real.is_dir() {
+            listing(&resolved)
+        } else if crate::images::has_image_extension(&resolved.shown) {
+            image_part(&resolved, &mut out.images)
+        } else {
+            file_part(&resolved, &mut budget, &mut out.seen)
+        };
         parts.push(part);
         out.items.push(Attached { path: shown, summary });
     }
@@ -263,11 +282,27 @@ fn is_image(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| IMAGE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
+/// #175: an image's line in the block (the image itself goes with the message), and its summary.
+fn image_part(resolved: &Resolved, images: &mut Vec<marv_core::ImagePart>) -> (String, String) {
+    let shown = &resolved.shown;
+    match crate::images::read_file(&resolved.real) {
+        Ok(image) => {
+            let size = marv_core::human_size(image.bytes);
+            images.push(image);
+            (format!("@{shown}: an image, attached to this message."), format!("image, {size}"))
+        }
+        Err(e) => (format!("@{shown}: not attached ({}).", e.trim_end_matches('.')), "image, not attached".into()),
+    }
+}
+
 /// A file's part of the block, and its summary.
 fn file_part(resolved: &Resolved, budget: &mut usize, seen: &mut Vec<(PathBuf, Vec<u8>)>) -> (String, String) {
     let shown = &resolved.shown;
     if is_image(&resolved.real) {
-        return (format!("@{shown}: an image; images aren't supported yet, so it isn't attached."), "image, not attached".into());
+        return (
+            format!("@{shown}: an image in a format Marv doesn't read (only PNG, JPEG, WebP and GIF), so it isn't attached."),
+            "image, not attached".into(),
+        );
     }
     let size = std::fs::metadata(&resolved.real).map(|m| m.len()).unwrap_or(0);
     let bytes = match read_start(&resolved.real, size) {
@@ -360,6 +395,23 @@ fn listing(resolved: &Resolved) -> (String, String) {
 /// refused anyway). Sorted; at most [`MAX_LISTED`], the first the walk finds (a huge folder, the home folder as a
 /// project, stops there instead of walking everything).
 pub fn list_mention_paths(root: &Path) -> Vec<String> {
+    walk_paths(root)
+}
+
+/// The picker's entries for the session's added folders (#307): each folder itself, then its files and folders under
+/// its `~/…` (or absolute) path, walked like the project's and capped per folder.
+pub fn list_added_paths(added: &[PathBuf], home: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for dir in added {
+        let prefix = crate::paths::shorten_home(dir, home);
+        out.push(format!("{prefix}/"));
+        out.extend(walk_paths(dir).into_iter().map(|rel| format!("{prefix}/{rel}")));
+    }
+    out
+}
+
+/// One root's files and folders, project-relative, sorted, at most [`MAX_LISTED`].
+fn walk_paths(root: &Path) -> Vec<String> {
     let walker = ignore::WalkBuilder::new(root)
         .hidden(false)
         .require_git(false)
@@ -451,11 +503,26 @@ mod tests {
         std::fs::write(dir.0.join("src/a.rs"), "x\n").unwrap();
         std::fs::write(dir.0.join("blob.bin"), b"\x00\x01\x02").unwrap();
         std::fs::write(dir.0.join("logo.png"), b"\x89PNG\x00").unwrap();
-        let out = attach("@src @blob.bin @logo.png @nobody", &roots(&dir.0)).unwrap();
+        std::fs::write(dir.0.join("shot.png"), crate::images::tests::png_with_text(4, 4)).unwrap();
+        std::fs::write(dir.0.join("scan.heic"), b"x").unwrap();
+        let out = attach("@src @blob.bin @logo.png @shot.png @scan.heic @nobody", &roots(&dir.0)).unwrap();
         let summaries: Vec<(&str, &str)> = out.items.iter().map(|a| (a.path.as_str(), a.summary.as_str())).collect();
-        assert_eq!(summaries, [("src/", "2 entries"), ("blob.bin", "binary, not attached"), ("logo.png", "image, not attached")]);
+        assert_eq!(
+            summaries,
+            [
+                ("src/", "2 entries"),
+                ("blob.bin", "binary, not attached"),
+                ("logo.png", "image, not attached"),
+                ("shot.png", "image, 132 B"),
+                ("scan.heic", "image, not attached")
+            ]
+        );
         assert!(out.block.contains("a.rs\ninner/"), "{}", out.block);
-        assert!(out.block.contains("images aren't supported yet"));
+        // #175: a readable image goes with the message (checked and re-encoded); a broken one or another format says why.
+        assert_eq!(out.images.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["shot.png"]);
+        assert!(out.block.contains("@shot.png: an image, attached to this message."), "{}", out.block);
+        assert!(out.block.contains("@logo.png: not attached (logo.png isn't a PNG, JPEG, WebP or GIF image)."), "{}", out.block);
+        assert!(out.block.contains("only PNG, JPEG, WebP and GIF"), "{}", out.block);
     }
 
     #[test]
@@ -501,6 +568,35 @@ mod tests {
         assert_eq!(resolve_mention(&roots(&dir.0), &path), Err(Refusal::Outside));
         let with = MentionRoots { extra: vec![extra.0.clone()], ..roots(&dir.0) };
         assert_eq!(resolve_mention(&with, &path).unwrap().unwrap().shown, path);
+        // A relative path stays the project's; the added folder's .git and secrets are refused like the project's.
+        assert_eq!(resolve_mention(&with, "notes.md"), Ok(None));
+        std::fs::create_dir_all(extra.0.join(".git")).unwrap();
+        std::fs::write(extra.0.join(".git/config"), "x").unwrap();
+        std::fs::write(extra.0.join(".env"), "x").unwrap();
+        for secret in [".git/config", ".env"] {
+            let path = extra.0.join(secret).display().to_string();
+            assert_eq!(resolve_mention(&with, &path), Err(Refusal::Secret), "{secret}");
+        }
+        // By `~/…` when the folder is under the home, as the picker lists it.
+        let home = MentionRoots { home: extra.0.parent().unwrap().to_path_buf(), ..with.clone() };
+        let name = extra.0.file_name().unwrap().to_string_lossy().into_owned();
+        let out = attach(&format!("@~/{name}/notes.md"), &home).unwrap();
+        assert_eq!(out.items[0].path, format!("~/{name}/notes.md"));
+        assert!(out.block.contains("    1→hello"));
+    }
+
+    #[test]
+    fn lists_an_added_folder_under_its_own_path() {
+        let extra = temp("mention-list-extra");
+        std::fs::create_dir_all(extra.0.join("docs")).unwrap();
+        std::fs::write(extra.0.join("docs/a.md"), "").unwrap();
+        std::fs::write(extra.0.join(".env"), "").unwrap();
+        let home = extra.0.parent().unwrap();
+        let name = extra.0.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(
+            list_added_paths(std::slice::from_ref(&extra.0), home),
+            [format!("~/{name}/"), format!("~/{name}/docs/"), format!("~/{name}/docs/a.md")]
+        );
     }
 
     #[test]

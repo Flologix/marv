@@ -156,6 +156,7 @@ pub fn sandboxed_options(run: &CheckRun) -> RunOptions {
         forwards: Vec::new(),
         // A check's exit code is bash's own: `grep -r TODO src | wc -l` mustn't turn into a failure (#81).
         pipe_check: false,
+        private_env: marv_sandbox::PrivateEnv::default(),
     }
 }
 

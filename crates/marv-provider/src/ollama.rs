@@ -28,6 +28,7 @@
 //! - Tool calls come whole (arguments as an object): stored as JSON text like every other
 //!   provider. Ollama numbers each step's calls from `call_0`: the agent loop de-duplicates ids.
 //! - Without its `done` line the reply is partial (a proxy closed the stream): retry.
+//! - #175: a user turn's images go in the message's `images` (bare base64, Ollama's format); absent without any.
 //! - A base URL with a trailing `/v1` (older configs) is accepted.
 //! - #57: Ollama has no reasoning round-trip to keep; #59: no `tool_choice` (the note alone).
 //! - #64 (marv-rs, not in Marv yet): a drop after text arrived, before any tool call, continues
@@ -170,6 +171,9 @@ pub enum WireMessage {
     },
     User {
         content: String,
+        /// #175: the attached images, base64 without a data-URL prefix.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        images: Vec<String>,
     },
     Assistant {
         content: String,
@@ -202,7 +206,12 @@ pub fn to_messages(history: &[ChatTurn], system: Option<&str>) -> Vec<WireMessag
         .map(|s| WireMessage::System { content: s.to_string() })
         .into_iter()
         .chain(history.iter().map(|turn| match turn {
-            ChatTurn::User { text } => WireMessage::User { content: text.clone() },
+            ChatTurn::User { text, images } => {
+                // An image whose file is gone is said so in the text: Ollama's `images` holds only pictures.
+                let missing: Vec<String> = images.iter().filter(|i| !i.present()).map(|i| i.missing_note()).collect();
+                let content = if missing.is_empty() { text.clone() } else { format!("{}\n\n{text}", missing.join("\n")) };
+                WireMessage::User { content, images: images.iter().filter(|i| i.present()).map(|i| i.data.to_string()).collect() }
+            }
             ChatTurn::Assistant { text, tool_calls, .. } => WireMessage::Assistant {
                 content: text.clone(),
                 tool_calls: (!tool_calls.is_empty()).then(|| {

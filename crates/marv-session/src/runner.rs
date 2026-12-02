@@ -120,16 +120,79 @@ pub struct SessionToolRunner {
     pub nested: Option<Arc<crate::instructions::NestedInstructions>>,
     /// The main agent's tool set after plan mode is approved mid-turn (#303). None: `tools` for the whole turn.
     pub retool: Option<Arc<Retool>>,
+    /// The user's preToolUse and postToolUse hooks (#304), the main agent's and its subagents'. None: none run.
+    pub hooks: Option<crate::event_hooks::EventHooks>,
 }
 
 impl SessionToolRunner {
     pub fn new(ctx: ToolContext, tools: Arc<Vec<ToolRef>>) -> Self {
-        Self { ctx, tools, rewritten: Mutex::default(), nested: None, retool: None }
+        Self { ctx, tools, rewritten: Mutex::default(), nested: None, retool: None, hooks: None }
     }
 
     /// What it runs now: the turn's tools, or the set plan mode's approval put in their place (#303).
     fn tools(&self) -> Arc<Vec<ToolRef>> {
         self.retool.as_ref().and_then(|r| r.tools()).unwrap_or_else(|| self.tools.clone())
+    }
+
+    /// The user's preToolUse hooks on `call` (#304): `Err` with the model's result when one blocked it, else what they
+    /// said about asking. The arguments go to the hooks parsed, never written back into the call (prompt cache).
+    async fn pre_tool_use(
+        &self,
+        call: &ToolCall,
+        cancel: &CancellationToken,
+    ) -> Result<marv_tools::HookPermission, Box<ToolRun>> {
+        use crate::event_hooks::{blocked_call, fields, tool_input};
+        use crate::hooks::HookEvent;
+        let Some(hooks) = self.hooks.as_ref().filter(|h| h.has(HookEvent::PreToolUse, Some(&call.name))) else {
+            return Ok(marv_tools::HookPermission::None);
+        };
+        let input = fields([("tool_name", call.name.clone().into()), ("tool_input", tool_input(&call.arguments))]);
+        let outcome = hooks.run(HookEvent::PreToolUse, Some(&call.name), input, cancel).await;
+        hooks.tell(&outcome.notes);
+        // `ask_user` and `exit_plan` put their question to the person themselves: an approval in front of it (ask), or
+        // one answered for it (allow), would mean nothing. A hook can still block them.
+        let asks_itself = ["ask_user", marv_tools::exit_plan::EXIT_PLAN].contains(&call.name.as_str());
+        let Some(block) = &outcome.block else {
+            return Ok(if asks_itself { marv_tools::HookPermission::None } else { outcome.permission });
+        };
+        // The reason is the hook's output: fenced unless the hook is trusted, and the session is tainted by it.
+        if outcome.taints() {
+            self.ctx.taint.mark(Provenance::Hook);
+        }
+        let mut result = ToolOutput::error(blocked_call(block));
+        result.summary = "blocked by a hook".into();
+        let mut run = tool_run_from(ToolOutcome { result, label: call.name.clone() }, None);
+        self.ctx.secrets.redact_in(&mut run.result.output);
+        Err(Box::new(run))
+    }
+
+    /// The user's postToolUse hooks after `call` ran (#304): what they said, for the model, after the result.
+    async fn post_tool_use(&self, call: &ToolCall, run: &mut ToolRun, cancel: &CancellationToken) {
+        use crate::event_hooks::{after_call, fields, tool_input};
+        use crate::hooks::HookEvent;
+        let Some(hooks) = self.hooks.as_ref().filter(|h| h.has(HookEvent::PostToolUse, Some(&call.name))) else { return };
+        // Only a call that ran: not one declined, stopped or invalid.
+        if run.declined || run.invalid.is_some() || run.approval == ApprovalRecord::Interrupted {
+            return;
+        }
+        let response = serde_json::json!({"output": run.result.output, "is_error": run.result.is_error});
+        let input = fields([
+            ("tool_name", call.name.clone().into()),
+            ("tool_input", tool_input(&call.arguments)),
+            ("tool_response", response),
+        ]);
+        let outcome = hooks.run(HookEvent::PostToolUse, Some(&call.name), input, cancel).await;
+        hooks.tell(&outcome.notes);
+        let said: Vec<_> = outcome.context.iter().filter(|s| !s.text.trim().is_empty()).collect();
+        if said.is_empty() {
+            return;
+        }
+        if outcome.taints() {
+            self.ctx.taint.mark(Provenance::Hook);
+        }
+        let mut note = after_call(&said);
+        self.ctx.secrets.redact_in(&mut note);
+        run.result.output = format!("{}\n\n{note}", run.result.output);
     }
 
     /// The nested instruction files' note for a read_file, edit_file or write_file that worked (#62). The path is
@@ -176,7 +239,12 @@ impl ToolRunner for SessionToolRunner {
 
     async fn run(&self, call: ToolCall, cancel: CancellationToken) -> Result<ToolRun, MarvError> {
         let mut ctx = self.ctx.clone();
-        ctx.cancel = cancel;
+        // Whatever an earlier context said (a subagent's is copied from its `agent` call's): only this call's hooks.
+        ctx.hook_permission = match self.pre_tool_use(&call, &cancel).await {
+            Ok(permission) => permission,
+            Err(blocked) => return Ok(*blocked),
+        };
+        ctx.cancel = cancel.clone();
         // #303: the plan was approved with yolo: the rest of the turn runs as in yolo (a turn the person started).
         if self.retool.as_ref().is_some_and(|r| r.yolo()) {
             ctx.yolo = ctx.mode.auto_approval();
@@ -193,7 +261,9 @@ impl ToolRunner for SessionToolRunner {
                 None => nested,
             });
         }
-        Ok(tool_run_from(outcome, note.as_deref()))
+        let mut run = tool_run_from(outcome, note.as_deref());
+        self.post_tool_use(&call, &mut run, &cancel).await;
+        Ok(run)
     }
 }
 
@@ -358,6 +428,9 @@ pub struct SessionAgentHost {
     pub web: bool,
     /// #319: the session's subagents (ids, background runs, kept conversations), shared by every turn.
     pub subagents: crate::background::Subagents,
+    /// The user's lifecycle hooks (#304): a subagent's calls go past preToolUse and postToolUse like the main
+    /// agent's, and its end past subagentStop. None: none.
+    pub hooks: Option<crate::event_hooks::EventHooks>,
 }
 
 impl SessionAgentHost {

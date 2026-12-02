@@ -306,7 +306,7 @@ impl marv_provider::Provider for Routed {
         None
     }
     fn stream(&self, history: &[marv_core::ChatTurn], options: marv_provider::StreamOptions) -> marv_provider::EventStream {
-        let is_sub = matches!(history.first(), Some(marv_core::ChatTurn::User { text }) if text.contains(self.marker));
+        let is_sub = matches!(history.first(), Some(marv_core::ChatTurn::User { text, .. }) if text.contains(self.marker));
         let to: &Scripted = if is_sub { &self.sub } else { &self.parent };
         marv_provider::Provider::stream(to, history, options)
     }

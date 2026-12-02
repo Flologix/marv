@@ -179,7 +179,7 @@ fn files_of(
 /// The point's user turn in `history`: where it was recorded, or (a resume's repair moved it) the user turn ending
 /// with its message nearest to there.
 fn locate(history: &[ChatTurn], point: &RewindPoint) -> Option<usize> {
-    let ends = |i: usize| matches!(history.get(i), Some(ChatTurn::User { text }) if text.ends_with(&point.for_model));
+    let ends = |i: usize| matches!(history.get(i), Some(ChatTurn::User { text, .. }) if text.ends_with(&point.for_model));
     if ends(point.history) {
         return Some(point.history);
     }
@@ -410,6 +410,8 @@ impl MarvSession {
         };
         store.save(&copy).await?;
         store.copy_pages(&self.inner.init.root, &now.id, &id);
+        // #175: the copy keeps every image its turns name, whatever the rewind then cuts from this one.
+        store.copy_images(&self.inner.init.root, &now.id, &id);
         Ok(Some(id))
     }
 
@@ -458,6 +460,8 @@ impl MarvSession {
         // is saved and can't receive them. Stopped, their reports dropped (the copy starts with none).
         self.inner.subagents.new_conversation();
         store.copy_pages(root, &from, &fresh.id);
+        // #175: the copy's turns name the original's images: its own copies, so either can be deleted alone.
+        store.copy_images(root, &from, &fresh.id);
         // The copy's saved outputs go in its own folder from now on (#61); the original's stay where it can find them.
         self.hold_tool_output();
         self.save().await?;
@@ -524,7 +528,7 @@ mod tests {
 
     #[test]
     fn a_point_is_found_where_it_was_or_nearest_to_there() {
-        let user = |t: &str| ChatTurn::User { text: t.into() };
+        let user = |t: &str| ChatTurn::user(t);
         let reply = ChatTurn::Assistant { text: "ok".into(), tool_calls: vec![], reasoning: None };
         let history = vec![user("a"), reply.clone(), user("note\n\nfix it"), reply.clone(), user("fix it"), reply];
         assert_eq!(locate(&history, &point(1, "c")), Some(2));

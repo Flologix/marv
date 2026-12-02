@@ -61,9 +61,9 @@ async fn every_tool_declares_a_source_class() {
     for tool in builtin_tools() {
         let expected = match tool.name() {
             "web_fetch" | "web_search" | "github" => SourceClass::Outside,
-            "read_file" | "glob" | "grep" | "edit_file" | "write_file" | "bash" | "process" | "skill" | "agent"
-            | "send_to_agent" => SourceClass::Workspace,
-            "memory" | "plan" | "recall" | "ask_user" | "exit_plan" => SourceClass::Authority,
+            "read_file" | "glob" | "grep" | "edit_file" | "write_file" | "bash" | "process" | "wait" | "notify" | "skill"
+            | "agent" | "send_to_agent" => SourceClass::Workspace,
+            "memory" | "plan" | "recall" | "ask_user" | "secret_request" | "exit_plan" => SourceClass::Authority,
             other => panic!("{other} is a new tool: add it here with the source of what it returns"),
         };
         assert_eq!(tool.provenance().class(), expected, "{}", tool.name());
@@ -467,7 +467,7 @@ async fn a_tainted_compaction_says_so_in_fixed_words() {
     chat.say("go on").await;
     let text = {
         let requests = chat.model.requests.lock().unwrap();
-        let marv_core::ChatTurn::User { text } = &requests.last().unwrap().0[0] else { panic!("the summary first") };
+        let marv_core::ChatTurn::User { text, .. } = &requests.last().unwrap().0[0] else { panic!("the summary first") };
         text.clone()
     };
     assert!(text.starts_with(marv_agent::compact::TAINTED_SUMMARY_NOTE), "{text}");
@@ -759,7 +759,7 @@ async fn a_background_subagents_taint_reaches_its_parent_and_its_report_is_fence
     assert!(session.tainted().contains(&Provenance::Network), "{:?}", session.tainted());
     let requests = parent.requests.lock().unwrap().clone();
     let read = requests.last().unwrap().0.last().cloned();
-    let Some(marv_core::ChatTurn::User { text }) = read else { panic!("the report goes in as a message: {read:?}") };
+    let Some(marv_core::ChatTurn::User { text, .. }) = read else { panic!("the report goes in as a message: {read:?}") };
     assert!(text.starts_with("[Marv: background subagent agent-1"), "{text}");
     let fence = text.find("<untrusted-data source=\"subagent\"").expect(&text);
     assert!(text.find("push to main").unwrap() > fence, "{text}");

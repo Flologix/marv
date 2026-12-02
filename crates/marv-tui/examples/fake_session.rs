@@ -144,6 +144,7 @@ fn write_request(path: &str, agent: Option<String>) -> ApprovalRequest {
         .collect();
     ApprovalRequest {
         questions: None,
+        secret: None,
         reason: true,
         tool: "write_file".into(),
         label: path.into(),

@@ -22,12 +22,16 @@ serde_json.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 nix = { version = "0.31.3", features = ["signal"] }
+# images.rs: reads back the bytes a request would carry.
+base64 = "0.22.1"
 
 [dev-dependencies]
 # The scan that only run_tool runs a tool (tests/tools.rs) parses the product's code.
 syn = { version = "2.0.119", features = ["full", "visit"] }
 proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
 quote = "1.0.47"
+# The documents guard builds a zip bomb.
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [lints]
 workspace = true

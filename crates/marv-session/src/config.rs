@@ -195,6 +195,9 @@ pub struct FileConfig {
     pub checkpoints: Option<bool>,
     /// Session-start hooks (#108). Read only from this file, the user's own: no project file ever fills it.
     pub hooks: Option<crate::hooks::Hooks>,
+    /// `statusLine` (#312): the command whose output fills the TUI's status bar. Like `hooks`, read only from this
+    /// file, the user's own.
+    pub status_line: Option<crate::statusline::StatusLine>,
     /// After a turn, suggest the next message in the empty prompt (default on; Tab takes it).
     pub suggestions: Option<bool>,
     /// `updateCheck`: the TUI checks once a day for a newer Marv and says so (default on; marv-cli's `update`).
@@ -225,11 +228,24 @@ pub struct FileConfig {
     pub tavily_api_key: Option<String>,
     /// `webSearch` (#302): which backend web_search uses and where a SearXNG instance is.
     pub web_search: Option<WebSearchSetting>,
+    /// `notify` (#324): where Marv's notifications go (desktop, bell, webhook, ntfy) and when. Read only from this
+    /// file, the user's own: a project's never sets a sink (`hooks::project_hooks_refusal` notes and ignores it).
+    pub notify: Option<crate::notify::NotifySettings>,
     /// `style` (#310): the output style sessions start with (`crate::styles`); unset: `default`.
     pub style: Option<String>,
+    /// `imageModel` (#175): the model, on the same provider, that describes attached images when the session's model
+    /// can't read them (or always, with `images: "describe"`).
+    pub image_model: Option<String>,
+    /// `images` (#175): `"auto"` (default: the session's model sees an image itself when it can) or `"describe"`
+    /// (always the quarantined reader).
+    pub images: Option<crate::images::ImagesSetting>,
     /// `answerCheckpoint` (#289): tool calls with no text to the user, in a turn that changed no files, before Marv
     /// tells the model to answer if it can (once a turn); `0`: never. Unset: the TUI's 12, `marv -p`'s off.
     pub answer_checkpoint: Option<u32>,
+    /// `secrets` (#328): secrets `secret_request` reads without asking, by name: `command:…` (run on the host, like a
+    /// custom provider's key), `env:NAME`, or the value. Read only from this file, the user's own: no project file ever
+    /// fills it.
+    pub secrets: Option<BTreeMap<String, String>>,
 }
 
 /// `"webSearch": {"provider": "brave", "searxngUrl": "http://localhost:8888"}` (#302). Both optional: without a
@@ -694,6 +710,30 @@ impl FileConfig {
                 }
             },
         };
+        let secrets = match map.get("secrets") {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(entries)) => {
+                let mut out = BTreeMap::new();
+                for (name, value) in entries {
+                    match value.as_str().map(str::trim) {
+                        _ if !marv_tools::secrets::valid_name(name) => problems.push(format!(
+                            "secrets.{name}: a secret's name is upper-case letters, digits and _, starting with a letter (e.g. FLY_TOKEN)"
+                        )),
+                        Some(v) if !v.is_empty() && v != "command:" && v != "env:" => {
+                            out.insert(name.clone(), v.to_string());
+                        }
+                        _ => problems.push(format!(
+                            "secrets.{name}: expected \"command:<a command that prints it>\", \"env:<VARIABLE>\" or the value"
+                        )),
+                    }
+                }
+                Some(out)
+            }
+            Some(_) => {
+                problems.push("secrets: expected an object, like {\"FLY_TOKEN\": \"command:pass show fly/token\"}".into());
+                None
+            }
+        };
         let mcp_tools = match map.get("mcpTools") {
             None | Some(Value::Null) => None,
             Some(v) => match serde_json::from_value::<McpToolsSetting>(v.clone()) {
@@ -795,9 +835,27 @@ impl FileConfig {
             .map_err(|e| problems.extend(e))
             .ok()
             .flatten();
+        let notify = crate::notify::NotifySettings::from_value(map.get("notify").unwrap_or(&Value::Null))
+            .map_err(|e| problems.extend(e))
+            .ok()
+            .flatten();
+        let images = match map.get("images") {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_str().and_then(crate::images::ImagesSetting::parse) {
+                Some(setting) => Some(setting),
+                None => {
+                    problems.push("images: expected \"auto\" or \"describe\"".into());
+                    None
+                }
+            },
+        };
         let hooks = match map.get("hooks") {
             None | Some(Value::Null) => None,
             Some(v) => crate::hooks::Hooks::from_value(v).map_err(|e| problems.push(e)).ok(),
+        };
+        let status_line = match map.get("statusLine") {
+            None | Some(Value::Null) => None,
+            Some(v) => crate::statusline::StatusLine::from_value(v).map_err(|e| problems.push(e)).ok(),
         };
         let config = Self {
             provider,
@@ -826,6 +884,7 @@ impl FileConfig {
             checks: boolean("checks", &mut problems),
             checkpoints: boolean("checkpoints", &mut problems),
             hooks,
+            status_line,
             suggestions: boolean("suggestions", &mut problems),
             update_check: boolean("updateCheck", &mut problems),
             mcp_tools,
@@ -839,8 +898,12 @@ impl FileConfig {
             brave_api_key: string("braveApiKey", &mut problems),
             tavily_api_key: string("tavilyApiKey", &mut problems),
             web_search,
+            notify,
             style: string("style", &mut problems),
+            image_model: string("imageModel", &mut problems),
+            images,
             answer_checkpoint,
+            secrets,
         };
         if problems.is_empty() { Ok(config) } else { Err(problems.join("\n")) }
     }
@@ -882,6 +945,7 @@ impl FileConfig {
         put("checks", self.checks.map(Value::from));
         put("checkpoints", self.checkpoints.map(Value::from));
         put("hooks", self.hooks.as_ref().map(crate::hooks::Hooks::to_value));
+        put("statusLine", self.status_line.as_ref().map(crate::statusline::StatusLine::to_value));
         put("suggestions", self.suggestions.map(Value::from));
         put("updateCheck", self.update_check.map(Value::from));
         put("mcpTools", self.mcp_tools.and_then(|m| serde_json::to_value(m).ok()));
@@ -912,12 +976,19 @@ impl FileConfig {
         put("mesh", (!mesh.is_empty()).then_some(Value::Object(mesh)));
         put("herdr", self.herdr_peers.map(|n| serde_json::json!({"peers": n})));
         put("style", self.style.clone().map(Value::from));
+        put("imageModel", self.image_model.clone().map(Value::from));
+        put("images", self.images.map(|i| Value::from(i.as_str())));
         put("answerCheckpoint", self.answer_checkpoint.map(Value::from));
+        put(
+            "secrets",
+            self.secrets.as_ref().map(|s| Value::Object(s.iter().map(|(k, v)| (k.clone(), Value::from(v.clone()))).collect())),
+        );
         put("providers", self.providers.as_ref().map(crate::providers::to_value));
         put("llamaCpp", self.llama_cpp.as_ref().map(crate::local_model::LlamaCppSetting::to_value));
         put("braveApiKey", self.brave_api_key.clone().map(Value::from));
         put("tavilyApiKey", self.tavily_api_key.clone().map(Value::from));
         put("webSearch", self.web_search.as_ref().map(WebSearchSetting::to_value));
+        put("notify", self.notify.as_ref().map(crate::notify::NotifySettings::to_value));
         Value::Object(map)
     }
 }
@@ -977,6 +1048,10 @@ pub struct Config {
     pub herdr_peers: u32,
     /// `style` (#310): the output style sessions start with; `None`: `default`.
     pub style: Option<String>,
+    /// `imageModel` (#175); `None`: no reader model.
+    pub image_model: Option<String>,
+    /// `images` (#175): who sees an attached image.
+    pub images: crate::images::ImagesSetting,
     /// `answerCheckpoint` (#289) when the file sets it; 0: off. Unset, each front end picks its own: the TUI
     /// `marv_agent::agent::DEFAULT_ANSWER_CHECKPOINT` (a person is waiting for the answer), `marv -p` off (unattended
     /// runs such as Terminal-Bench are often all bash, where an "answer now" nudge would mislead).
@@ -990,6 +1065,8 @@ pub struct Config {
     pub endpoint: Option<Arc<marv_provider::endpoint::Endpoint>>,
     /// #302: where web_search sends a query ([`web_search_settings`]).
     pub web_search: marv_tools::web::search::SearchSettings,
+    /// #324: the user's notification sinks, from their own file only; `None`: no notifications (and no `notify` tool).
+    pub notify: Option<crate::notify::NotifySettings>,
 }
 
 impl Config {
@@ -1161,6 +1238,8 @@ pub fn resolve_config(file: Option<&FileConfig>, env: &Env) -> Config {
         radio_titles: file.and_then(|f| f.mesh_radio).is_none_or(|r| r.titles),
         herdr_peers: file.and_then(|f| f.herdr_peers).unwrap_or(DEFAULT_HERDR_PEERS),
         style: file.and_then(|f| f.style.clone()).filter(|s| !s.trim().is_empty()),
+        image_model: file.and_then(|f| f.image_model.clone()).filter(|m| !m.trim().is_empty()),
+        images: file.and_then(|f| f.images).unwrap_or_default(),
         answer_checkpoint: file.and_then(|f| f.answer_checkpoint),
         auth_file: env
             .get("MARV_CONFIG_DIR")
@@ -1169,6 +1248,7 @@ pub fn resolve_config(file: Option<&FileConfig>, env: &Env) -> Config {
             .map(|dir| dir.join(marv_provider::chatgpt::AUTH_FILE)),
         endpoint,
         web_search: web_search_settings(file, env),
+        notify: file.and_then(|f| f.notify.clone()).filter(crate::notify::NotifySettings::has_sinks),
     }
 }
 
@@ -1226,6 +1306,19 @@ pub fn configured_secrets(file: Option<&FileConfig>, env: &Env, config: Option<&
         }
     }
     out
+}
+
+/// The session's store of the person's secrets (#328, `marv_tools::secrets`): the `"secrets"` of `file` (the user's
+/// own config, never a project's: there's no project layer), the `MARV_SECRET_<NAME>` variables of `env` (Marv's
+/// own environment), and how a config entry or a command the person typed is read: as a custom provider's key is
+/// (`env:` from `env`; `command:` on the host with the host door's environment, uncached, 30 s at most).
+pub fn user_secrets(file: Option<&FileConfig>, env: &Env) -> Arc<marv_tools::secrets::SecretStore> {
+    let configured = file.and_then(|f| f.secrets.clone()).unwrap_or_default();
+    let lookup = env.clone();
+    let resolve: Arc<marv_tools::secrets::ResolveSecret> = Arc::new(move |spec: &str| {
+        crate::providers::resolve_key("the secret", spec, &lookup, &crate::providers::run_key_command)
+    });
+    Arc::new(marv_tools::secrets::SecretStore::new(configured, env, Some(resolve)))
 }
 
 /// The key a provider option carries (an SDK caller's, or `marv -p`'s resolved one), for the same redaction.
@@ -2100,5 +2193,39 @@ mod tests {
         assert_eq!(f.to_value()["hooks"], raw["hooks"]);
         let bad = FileConfig::from_value(&json!({"hooks": {"sessionStart": [""]}})).unwrap_err();
         assert!(bad.contains("hooks.sessionStart[0]"), "{bad}");
+    }
+
+    // #328: the user's secrets survive a save; a bad name or an empty helper names itself; the store reads `env:` from
+    // Marv's environment and keeps only its `MARV_SECRET_*` variables.
+    #[tokio::test]
+    async fn secrets_survive_a_save_and_resolve_from_the_users_file_and_environment() {
+        let raw = json!({"secrets": {"FLY_TOKEN": "command:pass show fly/token", "NPM": "env:NPM_TOKEN"}});
+        let f = FileConfig::from_value(&raw).unwrap();
+        assert_eq!(f.to_value()["secrets"], raw["secrets"]);
+        let bad = FileConfig::from_value(&json!({"secrets": {"fly": "x-0123456789", "OK": "command:"}})).unwrap_err();
+        assert!(bad.contains("secrets.fly") && bad.contains("secrets.OK"), "{bad}");
+        assert!(FileConfig::from_value(&json!({"secrets": ["FLY"]})).unwrap_err().contains("secrets: expected an object"));
+        let env = Env::from([
+            ("NPM_TOKEN".to_string(), "npm-guard-0123456789".to_string()),
+            ("MARV_SECRET_GH".to_string(), "gh-guard-0123456789".to_string()),
+        ]);
+        let store = user_secrets(Some(&f), &env);
+        assert_eq!(store.configured("NPM"), Some("env:NPM_TOKEN"));
+        assert_eq!(store.resolve("env:NPM_TOKEN").await.as_deref(), Ok("npm-guard-0123456789"));
+        assert_eq!(store.resolve("command:printf 'abc-0123456789\\nmore'").await.as_deref(), Ok("abc-0123456789"));
+        assert!(store.resolve("command:exit 3").await.is_err());
+        assert_eq!(store.from_env("GH"), Some("gh-guard-0123456789"));
+        assert_eq!(store.from_env("NPM_TOKEN"), None);
+    }
+
+    // #312: the status line survives a save the same way; a bad one names itself.
+    #[test]
+    fn the_status_line_survives_a_save_and_a_bad_one_is_rejected() {
+        let raw = json!({"provider": "ollama", "statusLine": {"command": "~/.marv/statusline.sh", "refreshMs": 1000}});
+        let f = FileConfig::from_value(&raw).unwrap();
+        assert_eq!(f.status_line.as_ref().unwrap().command, "~/.marv/statusline.sh");
+        assert_eq!(f.to_value()["statusLine"], raw["statusLine"]);
+        let bad = FileConfig::from_value(&json!({"statusLine": {"command": "x", "refreshMs": 1}})).unwrap_err();
+        assert!(bad.contains("statusLine.refreshMs"), "{bad}");
     }
 }

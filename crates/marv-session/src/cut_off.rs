@@ -152,10 +152,45 @@ pub(crate) struct SavingApprover {
 #[async_trait]
 impl Approver for SavingApprover {
     async fn approve(&self, request: ApprovalRequest) -> Decision {
+        // #304, #324: the user's notification hooks and sinks hear that a person is asked (not `marv -p`'s approver:
+        // no one waits). A remembered "always" never gets here (the session's approver answers it first).
+        if !self.session.one_shot() {
+            let message = format!("Marv needs your approval: {} {}", request.tool, request.label);
+            let event = if request.tool == "continue" && request.scope.key == "continue" {
+                crate::notify::Event::StepLimit
+            } else {
+                crate::notify::Event::ApprovalWaiting { tool: request.tool.clone() }
+            };
+            self.session.waiting(&message, "permission_prompt", Some(event));
+        }
         let asked = Asked(&self.session, self.session.asking(&request));
         let decision = self.inner.approve(request).await;
         drop(asked);
         decision
+    }
+}
+
+/// The client's asker (#305), telling the user's notification hooks (#304) and sinks (#324) that a question waits for
+/// the person:
+/// `ask_user`'s questions, or `exit_plan`'s plan to approve.
+pub(crate) struct NotifyingAsker {
+    pub(crate) session: MarvSession,
+    pub(crate) inner: std::sync::Arc<dyn marv_tools::Asker>,
+}
+
+#[async_trait]
+impl marv_tools::Asker for NotifyingAsker {
+    async fn ask(&self, request: marv_tools::AskRequest) -> marv_tools::AskAnswer {
+        let message = if request.plan.is_some() {
+            "Marv has a plan for you to approve".to_string()
+        } else {
+            match request.questions.first() {
+                Some(question) => format!("Marv has a question for you: {}", question.question),
+                None => "Marv has a question for you".to_string(),
+            }
+        };
+        self.session.waiting(&message, "question", Some(crate::notify::Event::QuestionWaiting));
+        self.inner.ask(request).await
     }
 }
 
@@ -187,7 +222,7 @@ mod tests {
 
     fn history() -> Vec<ChatTurn> {
         vec![
-            ChatTurn::User { text: "go".into() },
+            ChatTurn::user("go"),
             ChatTurn::Assistant {
                 text: String::new(),
                 tool_calls: vec![call("c1", "read_file"), call("c2", "mesh_send")],
@@ -239,10 +274,8 @@ mod tests {
     #[test]
     fn an_agent_call_whose_subagent_waits_may_have_run_in_part() {
         let calls = vec![call("a1", "agent"), call("a2", "agent")];
-        let h = vec![
-            ChatTurn::User { text: "go".into() },
-            ChatTurn::Assistant { text: String::new(), tool_calls: calls.clone(), reasoning: None },
-        ];
+        let h =
+            vec![ChatTurn::user("go"), ChatTurn::Assistant { text: String::new(), tool_calls: calls.clone(), reasoning: None }];
         let mut open = OpenTurn::default();
         open.ask(&request("write_file", Some("implementer · Task 1")));
         let waiting = open.waiting(&h);
@@ -257,10 +290,8 @@ mod tests {
     #[test]
     fn two_waiting_calls_of_one_tool_may_each_have_run() {
         let calls = vec![call("w1", "write_file"), call("w2", "write_file"), call("r1", "read_file")];
-        let h = vec![
-            ChatTurn::User { text: "go".into() },
-            ChatTurn::Assistant { text: String::new(), tool_calls: calls.clone(), reasoning: None },
-        ];
+        let h =
+            vec![ChatTurn::user("go"), ChatTurn::Assistant { text: String::new(), tool_calls: calls.clone(), reasoning: None }];
         let mut open = OpenTurn::default();
         open.ask(&request("write_file", None));
         let waiting = open.waiting(&h);

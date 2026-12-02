@@ -122,6 +122,9 @@ pub struct SessionOptions {
     /// The output style to start with (#310, `marv -p --style`, `"style"` in the config); `None`: `default`. Found among
     /// the built-in styles and, with the sources, the person's and a trusted project's.
     pub style: Option<String>,
+    /// `imageModel` and `images` (#175): see [`SessionInit::image_model`].
+    pub image_model: Option<String>,
+    pub images: crate::images::ImagesSetting,
     pub persist: Store<SessionStore>,
     pub trajectories: Store<TrajectoryStore>,
     pub transcript: Option<TranscriptFn>,
@@ -151,6 +154,9 @@ pub struct SessionOptions {
     /// once at the start of its first message. Pass only commands the user wrote into their own config
     /// (`crate::hooks::session_start_hooks`), never a repository's. Default none.
     pub hooks: Vec<crate::hooks::HookCommand>,
+    /// Lifecycle hooks (#304: preToolUse, postToolUse, userPromptSubmit, stop, …), run outside the sandbox like
+    /// `hooks`, so likewise only from the user's own config (`crate::hooks::event_hooks`). Default none.
+    pub event_hooks: crate::hooks::Hooks,
     /// A one-shot run, like `marv -p`: the process tool tells the model its processes end when the run does (#86).
     /// Default false.
     pub one_shot: bool,
@@ -167,6 +173,9 @@ pub struct SessionOptions {
     /// stored; `Some(false)`: never. Not trusted, the instruction files are quoted to the model as the project's data,
     /// and its skills and agent types aren't loaded.
     pub trust_project: Option<bool>,
+    /// Notifications (#324, `SessionInit::notify`): a notifier made from the user's own `"notify"` settings
+    /// (`crate::notify::Notifier::new`). Default none: an SDK session notifies nobody unless given one.
+    pub notify: Option<Arc<crate::notify::Notifier>>,
 }
 
 /// How an SDK session's notice says a project's instructions get trusted.
@@ -213,6 +222,8 @@ impl SessionBuilder {
                 thinking: false,
                 reasoning_effort: None,
                 style: None,
+                image_model: None,
+                images: crate::images::ImagesSetting::Auto,
                 persist: Store::Off,
                 trajectories: Store::Off,
                 transcript: None,
@@ -226,10 +237,12 @@ impl SessionBuilder {
                 writable: Vec::new(),
                 added: Vec::new(),
                 hooks: Vec::new(),
+                event_hooks: crate::hooks::Hooks::default(),
                 one_shot: false,
                 herdr: None,
                 tainted_at_start: false,
                 trust_project: None,
+                notify: None,
             },
         }
     }
@@ -416,6 +429,8 @@ pub async fn create_session(options: SessionOptions) -> Result<MarvSession, Sess
     init.agents = loaded.agents;
     init.styles = loaded.styles;
     init.style = options.style;
+    init.image_model = options.image_model;
+    init.images = options.images;
     init.memory = loaded.memory;
     init.mcp = mcp;
     init.owns_mcp = true;
@@ -428,10 +443,14 @@ pub async fn create_session(options: SessionOptions) -> Result<MarvSession, Sess
     let file = crate::config::ConfigStore::new(&config_dir).load().ok().flatten();
     init.secrets = crate::config::configured_secrets(file.as_ref(), &env, None);
     init.secrets.extend(given_key);
+    // The person's secrets (#328): the user config's "secrets" and Marv's MARV_SECRET_* variables; `marv -p` gets no
+    // others (its asker can't give one).
+    init.user_secrets = crate::config::user_secrets(file.as_ref(), &env);
     // Where web_search goes (#302), from the same file and environment; its keys are among the secrets above.
     init.web_search = Arc::new(crate::config::web_search_settings(file.as_ref(), &env));
     init.approve = options.approve;
     init.ask = options.ask;
+    init.notify = options.notify;
     init.mode = options.mode;
     init.mesh = options.mesh;
     init.wire_approver = options.wire_approver;
@@ -465,6 +484,7 @@ pub async fn create_session(options: SessionOptions) -> Result<MarvSession, Sess
     init.writable = options.writable;
     init.added = options.added;
     init.hooks = options.hooks;
+    init.event_hooks = Arc::new(options.event_hooks);
     init.one_shot = options.one_shot;
     init.herdr = options.herdr;
     init.tainted_at_start = options.tainted_at_start;

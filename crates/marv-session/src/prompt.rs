@@ -441,24 +441,59 @@ pub fn removed_note(dir: &str) -> String {
     )
 }
 
-/// The main agent's system prompt.
-pub fn system_prompt(input: &PromptInput) -> String {
-    // #310: `default` is no style at all, so its prompt is the same bytes as before styles existed.
-    let style = input.style.as_ref().filter(|s| !s.is_default());
-    let coding = style.is_none_or(|s| s.keep_coding_instructions);
-    let (identity, explore, tools_text) = if coding {
+/// The style in effect (#310): `default` is no style at all, so its prompt is the same bytes as before styles existed.
+fn active_style(input: &PromptInput) -> Option<&crate::styles::OutputStyle> {
+    input.style.as_ref().filter(|s| !s.is_default())
+}
+
+/// Whether the coding instructions stay in (no style, or one that keeps them).
+fn coding(input: &PromptInput) -> bool {
+    active_style(input).is_none_or(|s| s.keep_coding_instructions)
+}
+
+/// The prompt's opening: who Marv is, the working directory, the access facts and the tools.
+fn base_section(input: &PromptInput) -> String {
+    let (identity, explore, tools_text) = if coding(input) {
         ("You are Marv, a coding agent running in the user's terminal.", "explore the project with", BASE_TOOLS_TEXT)
     } else {
         (STYLED_IDENTITY, "work with", STYLED_TOOLS_TEXT)
     };
-    let base = format!(
+    format!(
         "{identity}\n\nWorking directory: {}\nToday's date: {}{}\n\nYou can {explore} these tools: {}. {tools_text}{}{BASE_REST_TEXT}",
         input.cwd,
         input.date,
         access_facts(input),
         input.tools.join(", "),
         if input.tools.iter().any(|t| t == "plan") { PLAN_SENTENCE } else { "" },
-    );
+    )
+}
+
+/// The pieces of [`system_prompt`] that `/context` (#311) names on their own, made by the same helpers so they match
+/// its bytes. What the prompt holds besides these (the fixed sections, agents, MCP, web) is "other".
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PromptParts {
+    pub base: String,
+    pub instructions: String,
+    /// `# Added folders` (#307), with their instruction files.
+    pub added: String,
+    pub memory: String,
+    pub skills: String,
+}
+
+pub fn prompt_parts(input: &PromptInput) -> PromptParts {
+    PromptParts {
+        base: base_section(input),
+        instructions: project_section(input.instructions.as_deref()),
+        added: added_section(&input.added, input.added_instructions.as_deref()),
+        memory: input.memory.as_ref().map(|m| format!("\n\n{}", memory_section(m))).unwrap_or_default(),
+        skills: skills_section(&input.skills),
+    }
+}
+
+/// The main agent's system prompt.
+pub fn system_prompt(input: &PromptInput) -> String {
+    let base = base_section(input);
+    let (style, coding) = (active_style(input), coding(input));
     let agents = if input.agents.is_empty() {
         String::new()
     } else {

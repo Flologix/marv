@@ -131,7 +131,7 @@ impl Subagents {
     pub fn start(&self, input: &AgentInput, label: &str, background: bool, parent: &CancellationToken) -> Launch {
         let cancel = parent.child_token();
         let send_now = SendNow::new();
-        let history: History = Arc::new(Mutex::new(vec![ChatTurn::User { text: input.prompt.clone() }]));
+        let history: History = Arc::new(Mutex::new(vec![ChatTurn::user(input.prompt.clone())]));
         let launch = {
             let mut kept = self.kept();
             kept.next += 1;
@@ -357,7 +357,7 @@ mod tests {
         let Ok(FollowUp::Resume(again)) = s.follow_up(&l.id, "and c?", false, &stop) else { panic!("resumes") };
         assert!(Arc::ptr_eq(&again.history, &l.history));
         // Never two user turns in a row (here its run never replied).
-        assert_eq!(*again.history.lock().unwrap(), vec![ChatTurn::User { text: "find it\n\nand c?".into() }]);
+        assert_eq!(*again.history.lock().unwrap(), vec![ChatTurn::user("find it\n\nand c?")]);
         assert!(s.stop(&l.id) && again.cancel.is_cancelled());
     }
 

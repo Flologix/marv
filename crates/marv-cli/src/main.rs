@@ -138,6 +138,7 @@ async fn run_mode(cli: Cli, mode: Mode, quit: signals::Quit) -> i32 {
                 time_limit: cli.time_limit,
                 add_dir: cli.add_dir,
                 style: cli.style,
+                images: cli.image,
                 answer_checkpoint: cli.answer_checkpoint,
                 answers: cli.answers,
                 plan: cli.mode.as_deref() == Some("plan"),
@@ -149,6 +150,18 @@ async fn run_mode(cli: Cli, mode: Mode, quit: signals::Quit) -> i32 {
         Mode::Login { email } => plan::run_login(email).await,
         Mode::Logout => plan::run_logout().await,
         Mode::Plan { manage } => plan::run_plan(manage).await,
+        Mode::SkillsAdd { name, force } => {
+            match marv_session::bundled_skills::add(name.as_deref(), &marv_session::paths::home_dir(), force) {
+                Ok(text) => {
+                    println!("{text}");
+                    0
+                }
+                Err(text) => {
+                    eprintln!("marv: {text}");
+                    1
+                }
+            }
+        }
         Mode::MeshWire { spec } => mesh_cmd::wire(&spec).await,
         Mode::MeshPlug { session, name } => mesh_cmd::plug(&session, name.as_deref()).await,
         // A person is at the TUI to approve each command; this flag would answer for them.

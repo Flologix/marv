@@ -206,7 +206,7 @@ impl SandboxBackend for Seatbelt {
             }
         };
         let env = plan.env(&tmp.to_string_lossy(), self).into_iter().map(|(k, v)| (k.into(), v.into())).collect();
-        Ok(SandboxCommand { argv, env, leftovers: vec![tmp] })
+        Ok(SandboxCommand { argv, env, leftovers: vec![tmp], stdin: None })
     }
 
     /// Seatbelt can't mount: a path is where it is on the host.

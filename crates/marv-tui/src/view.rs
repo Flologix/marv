@@ -202,6 +202,35 @@ pub struct ApprovalRequest {
     /// #305: not a yes or no but questions for the person (`ask_user`, and `exit_plan`'s choice): the panel shows a
     /// picker, answered with [`Decision::Answered`] (or `No` when dismissed).
     pub questions: Option<QuestionSet>,
+    /// #328: not a yes or no but a secret the model asked for (`secret_request`): the panel shows a masked input,
+    /// answered with [`Decision::Secret`] (or `No` when dismissed).
+    pub secret: Option<SecretPrompt>,
+}
+
+/// A secret the model asked for (#328). `purpose` is the model's words: drawn through `printable()`, labelled as its.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretPrompt {
+    pub name: String,
+    pub purpose: String,
+}
+
+/// Text that must never be shown or logged (a secret's value). `Debug` shows only that it's there.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HiddenText(pub String);
+
+impl std::fmt::Debug for HiddenText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HiddenText(…)")
+    }
+}
+
+/// What the person gave for a [`SecretPrompt`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretGiven {
+    /// Typed or pasted into the masked input.
+    Value(HiddenText),
+    /// A command they typed that prints it (`pass show fly/token`): Marv runs it once on their machine.
+    Command(String),
 }
 
 /// One choice of a [`Question`] (#305).
@@ -247,6 +276,8 @@ pub enum Decision {
     Declined(String),
     /// #305: the answers to a [`QuestionSet`], one list per question (the labels picked, or the text typed in "Other").
     Answered(Vec<Vec<String>>),
+    /// #328: the secret asked for by a [`SecretPrompt`].
+    Secret(SecretGiven),
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -641,6 +672,8 @@ pub enum CompactOutcome {
 /// events arrive wrapped in [`UiEvent::Subagent`]. The rest are answers to [`SessionPort`] calls.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiEvent {
+    /// #175: an image read for the prompt ([`SessionPort::attach_image`]): it becomes a chip there.
+    ImageAttached(marv_core::ImagePart),
     // --- a turn (Marv SessionEvent / LoopEvent) ---
     /// Always first.
     TurnStart {
@@ -765,6 +798,9 @@ pub enum UiEvent {
     Message(Message),
     /// The model, folder, yolo or context window changed.
     StatusInfo(StatusInfo),
+    /// #312: the user's status line command printed this (already printable, one line): it replaces the bar's right
+    /// side. `None`: back to the built-in one.
+    StatusLine(Option<String>),
     /// What `ctrl+c`-to-exit / the welcome banner need, sent once at startup.
     Welcome(WelcomeInfo),
 
@@ -797,6 +833,14 @@ pub enum UiEvent {
     Processes(ProcessesView),
     /// `/exit`, or the engine is going away.
     Exit,
+    /// #324: a notification for the terminal (the bell sink): BEL and an OSC 9 notification, or OSC 777 where
+    /// `osc777`. The text is Marv's notifier's, made safe already (one line, no control characters); the App makes it
+    /// printable again anyway before it reaches the terminal.
+    Bell {
+        title: String,
+        body: String,
+        osc777: bool,
+    },
 }
 
 /// The mesh radio as the TUI shows it (marv-rs #124). Names are checked mesh names; titles and projects are another
@@ -872,6 +916,15 @@ impl RadioState {
     }
 }
 
+/// #175: where an image for the prompt comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageSource {
+    /// ctrl+v: the system clipboard (a terminal's own paste is text only).
+    Clipboard,
+    /// A path the person pasted, dragged in or gave to `/image` (relative to the project).
+    Path(String),
+}
+
 // ---------------------------------------------------------------------------------------------
 // Requests: UI → engine
 // ---------------------------------------------------------------------------------------------
@@ -895,6 +948,20 @@ pub trait SessionPort: Send + Sync {
     /// Starts a turn with the user's message. A message while busy is the engine's to refuse
     /// (it answers with a system [`UiEvent::Message`]); the UI also doesn't send one.
     fn send(&self, text: String);
+
+    /// #175: [`send`](Self::send) with the images on the prompt's chips. An engine that takes no images says so
+    /// rather than dropping them.
+    fn send_images(&self, text: String, images: Vec<marv_core::ImagePart>) {
+        if images.is_empty() {
+            self.send(text);
+        }
+    }
+
+    /// #175: read an image for the prompt (ctrl+v: the clipboard's; a pasted or dragged-in path; `/image <path>`).
+    /// [`UiEvent::ImageAttached`] brings it back, or a system message says why not.
+    fn attach_image(&self, source: ImageSource) {
+        let _ = source;
+    }
 
     /// Alt+Enter while a turn runs ("send now"): `text` goes to the running turn at its next step boundary (after the
     /// current reply and tool calls, before the next request), as the person's message. [`UiEvent::SentNow`] says
@@ -1002,6 +1069,13 @@ pub trait SessionPort: Send + Sync {
     /// ctrl+k palette, the radio's roster, or a half-typed slash command. Called when it changes. While it's held,
     /// what's typed isn't a new prompt, so Herdr isn't told the agent is idle (a pane send types a prompt only).
     fn keyboard_held(&self, _held: bool) {}
+
+    /// #324: the terminal gained or lost focus (focus reporting): notifications set to `unfocused` go out only while
+    /// it hasn't.
+    fn focus(&self, _focused: bool) {}
+
+    /// #324: the person pressed a key (notifications set to `idle:<n>` wait for that long without one).
+    fn touched(&self) {}
 }
 
 #[cfg(test)]

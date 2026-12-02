@@ -23,6 +23,10 @@
 //! - marv-rs: an unknown name that is a tool's name with leaked markup or prose before it (`…<|tool_call>call:read_file`)
 //!   runs that tool, with a note (`repair::repair_tool_name`); anything else is still unknown.
 //!
+//! - #304: the user's `preToolUse` hooks answer through [`ToolContext::hook_permission`]: "ask" gates the call and
+//!   asks it `once` (no yolo, no `approveSandboxed`, no remembered "always"); "allow" runs an ordinary ask without
+//!   asking, as a pre-approved scope would, never one that is asked every time or must be asked.
+//!
 //! marv-rs additions (docs/SECURITY.md): a tainted session's egress (`ToolKind::Egress` or `uses_network`) and its
 //! writes that later conversations load (`Tool::persists`: memory, asked `once` too), and any write to a protected
 //! path are gated, skip yolo, and reach the approver with `must_ask` set; a result whose
@@ -39,7 +43,7 @@ use serde_json::Value;
 use crate::floor::{Floor, approval_floor, asked_every_time};
 use crate::repair::{repair_json_args, with_note};
 use crate::schema_repair::{RepairMode, repair_args, repair_note};
-use crate::types::{Approval, ApprovalRequest, Decision, DynTool, ToolContext, ToolOutput};
+use crate::types::{Approval, ApprovalRequest, Decision, DynTool, HookPermission, ToolContext, ToolOutput};
 
 /// A tool as the registry holds it.
 pub type ToolRef = Arc<dyn DynTool>;
@@ -66,6 +70,9 @@ pub fn declined_because(reason: &str) -> String {
 /// marv-rs's `recall` (after Marv #63), last so the specs before it keep their places, and always there (offering it
 /// only after a compaction would change the tool list mid-session: the prompt cache). marv-rs's `web_search` (#302)
 /// sits next to web_fetch, where the model reads the web tools together; the session offers both or neither.
+/// marv-rs's `wait` (#323) follows process, which starts what it mostly waits for; `notify` (#324) follows ask_user,
+/// the other tool that reaches the person, and is offered only where the user configured a sink (the session drops
+/// it otherwise, as it drops process).
 /// marv-rs #319's `send_to_agent` comes after `recall`, last, for the same reason as `recall`.
 /// `github` is offered only where the session has it ([`tool_specs_for`]). `apply_patch` (#66) isn't registered until
 /// it's built.
@@ -84,9 +91,13 @@ pub fn builtin_tools() -> &'static [ToolRef] {
             Arc::new(crate::write_file::WriteFile),
             Arc::new(crate::bash::Bash),
             Arc::new(crate::process::ProcessTool),
+            Arc::new(crate::wait::Wait::default()),
             Arc::new(crate::memory::Memory),
             Arc::new(crate::plan::Plan),
             Arc::new(crate::ask_user::AskUser),
+            // #328: beside ask_user, the other way the model reaches the person.
+            Arc::new(crate::secret_request::SecretRequest),
+            Arc::new(crate::notify::Notify),
             Arc::new(crate::exit_plan::ExitPlan),
             Arc::new(crate::agent::Agent),
             Arc::new(crate::recall::Recall),
@@ -318,8 +329,14 @@ pub async fn run_tool(call: &ToolCall, ctx: &ToolContext, available: &[ToolRef])
         // A write that later conversations load as the person's own (memory), once outside text is in this one: a person
         // answers it every time.
         let tainted_sink = ctx.taint.is_tainted() && tool.persists(input, ctx);
-        let must_ask = protected.is_some() || tainted_sink || (ctx.taint.must_ask(tool.kind(), network) && !prefix_approved);
-        let gated = must_ask || (!prefix_approved && approval_floor(tool.as_ref(), input, ctx) != Floor::NeverAsks);
+        // #328: a command given the person's secrets can send them anywhere: once the conversation is tainted it's
+        // egress like the network, and it never runs unasked (below; its floor asks every time).
+        let uses_secrets = !tool.secrets_used(input, ctx).is_empty();
+        let must_ask =
+            protected.is_some() || tainted_sink || (ctx.taint.must_ask(tool.kind(), network || uses_secrets) && !prefix_approved);
+        // #304: a `preToolUse` hook's "ask" gates a call that would run without asking, too.
+        let hook_asks = ctx.hook_permission == HookPermission::Ask;
+        let gated = must_ask || hook_asks || (!prefix_approved && approval_floor(tool.as_ref(), input, ctx) != Floor::NeverAsks);
         let interrupted = |approval: Approval| {
             let mut result = ToolOutput::ok(INTERRUPTED, "interrupted");
             result.declined = true;
@@ -375,16 +392,18 @@ pub async fn run_tool(call: &ToolCall, ctx: &ToolContext, available: &[ToolRef])
                 let home_write = home_file_write(tool.kind(), &scope.key, ctx);
                 // A turn without automatic approval (#124, a turn the radio started) asks every call `once`: no
                 // remembered "always" and no worktree subagent's automatic yes answers it.
-                let once = asked_every_time(tool.as_ref(), input, ctx)
+                let floor_once = asked_every_time(tool.as_ref(), input, ctx)
                     || home_file_write_once(tool.kind(), &scope.key, ctx)
                     || tainted_sink;
+                // #304: a hook's "ask" is asked this time; no remembered "always" answers it.
+                let once = floor_once || hook_asks;
                 // Yolo: a call the tool vouches for runs without asking, confined (bash then can't touch .git).
                 // `approveSandboxed` (the default): bash in the sandbox without network runs the same way, in a turn the
                 // person started or a wake; yolo or not.
                 let yolo_runs = ctx.yolo && ctx.mode.auto_approval() && tool.auto_safe(input, ctx);
                 let sandboxed_runs =
                     ctx.approve_sandboxed && ctx.mode.runs_sandboxed_unasked() && tool.auto_sandboxed(input, ctx);
-                if (yolo_runs || sandboxed_runs) && !must_ask && !home_write {
+                if (yolo_runs || sandboxed_runs) && !must_ask && !home_write && !uses_secrets && !hook_asks {
                     if !checkpointed().await {
                         return interrupted(Approval::Interrupted);
                     }
@@ -392,6 +411,15 @@ pub async fn run_tool(call: &ToolCall, ctx: &ToolContext, available: &[ToolRef])
                     let project_read_only = !yolo_runs && ctx.mode.sandboxed_unasked_project_read_only();
                     let confined = ToolContext { confined: true, project_read_only, ..per_call };
                     return finish(tool.run(input, &confined).await, Some(Approval::Auto));
+                }
+                // #304: a `preToolUse` hook's "allow" answers what a pre-approved scope would: an ordinary ask. Never
+                // one asked every time, one that must be asked (tainted egress, a protected path) or a home-folder file
+                // change: those floors are a person's, whatever the hook says (guard: tests/guards/tests/hooks.rs).
+                if ctx.hook_permission == HookPermission::Allow && !floor_once && !must_ask && !home_write {
+                    if !checkpointed().await {
+                        return interrupted(Approval::Interrupted);
+                    }
+                    return finish(tool.run(input, &per_call).await, Some(Approval::Auto));
                 }
                 let Some(approver) = &ctx.approver else { return no_one_to_ask() };
                 let request = ApprovalRequest {
@@ -459,21 +487,23 @@ pub async fn run_tool(call: &ToolCall, ctx: &ToolContext, available: &[ToolRef])
         }
     }
     .await;
-    redacted(outcome, &ctx.secrets)
+    redacted(outcome, &ctx.secrets, &ctx.user_secrets)
 }
 
-/// Marv's own configured secrets ([`ToolContext::secrets`]) taken out of a finished call's result and label, before it
-/// reaches the loop: the history, the stream, the transcript and the trajectory all take it from here
-/// (docs/SECURITY.md, "Marv's own secrets never come back in a tool result").
-fn redacted(mut outcome: ToolOutcome, secrets: &marv_core::Secrets) -> ToolOutcome {
-    if secrets.is_empty() {
-        return outcome;
-    }
-    secrets.redact_in(&mut outcome.result.output);
-    secrets.redact_in(&mut outcome.label);
-    secrets.redact_in(&mut outcome.result.summary);
+/// Marv's own configured secrets ([`ToolContext::secrets`]) and the person's (#328, [`ToolContext::user_secrets`])
+/// taken out of a finished call's result and label, before it reaches the loop: the history, the stream, the
+/// transcript and the trajectory all take it from here (docs/SECURITY.md, "Marv's own secrets never come back in a
+/// tool result", "The person's secrets never enter the conversation").
+fn redacted(mut outcome: ToolOutcome, secrets: &marv_core::Secrets, user_secrets: &crate::secrets::SecretStore) -> ToolOutcome {
+    let redact = |text: &mut String| {
+        secrets.redact_in(text);
+        user_secrets.redact_in(text);
+    };
+    redact(&mut outcome.result.output);
+    redact(&mut outcome.label);
+    redact(&mut outcome.result.summary);
     if let Some(invalid) = outcome.result.invalid.as_mut() {
-        secrets.redact_in(invalid);
+        redact(invalid);
     }
     outcome
 }
@@ -897,10 +927,16 @@ mod tests {
                 "write_file",
                 "bash",
                 "process",
+                // marv-rs (#323): after process.
+                "wait",
                 "memory",
                 "plan",
                 // marv-rs #305 and #303 (exit_plan: never in a session's specs, only plan mode adds it).
                 "ask_user",
+                // marv-rs #328: beside ask_user.
+                "secret_request",
+                // marv-rs (#324): after ask_user.
+                "notify",
                 "exit_plan",
                 "agent",
                 // marv-rs, after Marv #63: last, always offered.
@@ -910,10 +946,10 @@ mod tests {
             ]
         );
         assert!(!tool_specs_for(false, true, true).iter().any(|s| s.name == "skill"));
-        assert_eq!(tool_specs_for(true, true, true).len(), 17);
+        assert_eq!(tool_specs_for(true, true, true).len(), 20);
         assert!(!tool_specs_for(true, true, true).iter().any(|s| s.name == "exit_plan"));
         assert!(!tool_specs_for(true, false, true).iter().any(|s| s.name == "plan"));
-        assert_eq!(tool_specs_for(true, false, true).len(), 16);
+        assert_eq!(tool_specs_for(true, false, true).len(), 19);
         // github only where it's offered (#47), the same values every time (cache).
         assert!(!tool_specs_for(true, true, false).iter().any(|s| s.name == "github"));
         assert_eq!(tool_specs_for(true, true, true), tool_specs_for(true, true, true));
@@ -1097,6 +1133,7 @@ mod tests {
             ("process", json!({"action": "stop", "name": "dev"})),
             ("process", json!({"action": "list"})),
             ("process", json!({"action": "serve", "path": "dist"})),
+            ("wait", json!({"conditions": [{"type": "port", "port": 3000}]})),
             ("memory", json!({"action": "add", "scope": "project", "text": "t"})),
             ("memory", json!({"action": "remove", "scope": "personal", "text": "t"})),
             ("plan", json!({"items": []})),
@@ -1105,6 +1142,8 @@ mod tests {
                 json!({"questions": [{"question": "q?", "header": "h", "options": [
                 {"label": "a", "description": "a"}, {"label": "b", "description": "b"}]}]}),
             ),
+            ("secret_request", json!({"name": "FLY_TOKEN", "purpose": "p"})),
+            ("notify", json!({"title": "t"})),
             ("exit_plan", json!({"plan": "p"})),
             ("agent", json!({"description": "d", "prompt": "p"})),
             ("recall", json!({"query": "q"})),

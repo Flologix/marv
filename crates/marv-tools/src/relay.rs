@@ -43,6 +43,41 @@ pub const MAX_LINE: usize = 16;
 /// Ports below this are never forwarded.
 pub const MIN_PORT: u16 = 1024;
 
+/// One row of `/proc/<pid>/net/tcp{,6}` (marv-session's process manager reads a sandbox's; `wait`'s `port` reads
+/// the host's): the local port, whether it's listening, and the socket's inode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetRow {
+    pub port: u16,
+    pub listening: bool,
+    pub inode: String,
+}
+
+pub fn parse_net_tcp(text: &str) -> Vec<NetRow> {
+    let mut rows = Vec::new();
+    for line in text.split('\n').skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        // sl local_address rem_address st tx:rx tr:when retrnsmt uid timeout inode
+        if fields.len() < 10 {
+            continue;
+        }
+        let Some(port) = fields[1].split(':').nth(1).and_then(|p| u16::from_str_radix(p, 16).ok()) else { continue };
+        rows.push(NetRow { port, listening: fields[3] == "0A", inode: fields[9].to_string() });
+    }
+    rows
+}
+
+/// The listening ports in a net/tcp text (only sockets in `inodes` when given), forwardable ones, sorted, each once.
+pub fn listening_ports(text: &str, inodes: Option<&std::collections::HashSet<String>>) -> Vec<u16> {
+    let mut ports: Vec<u16> = parse_net_tcp(text)
+        .into_iter()
+        .filter(|r| r.listening && r.port >= MIN_PORT && inodes.is_none_or(|set| set.contains(&r.inode)))
+        .map(|r| r.port)
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
 /// One port reached through a Unix socket: a connection to the socket sends `<port>\n` first, then the bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayForward {

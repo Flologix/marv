@@ -34,6 +34,11 @@ pub enum CommandAction {
     },
     Clear,
     Setup,
+    /// `/skills add [<set>]`: install a skill set built into Marv (`bundled_skills`) into `~/.marv/skills`.
+    AddSkills {
+        set: Option<String>,
+        force: bool,
+    },
     /// With an id: switch straight to it. Without: open the model picker.
     Model {
         id: Option<String>,
@@ -95,6 +100,10 @@ pub enum CommandAction {
     /// `/trust`: use the project's instruction files, skills and agent types as the person's own
     /// (`crate::project_trust`), from the next start.
     TrustProject,
+    /// `/image <path>` (#175): read the image and put it on the prompt, to go with the next message.
+    AttachImage {
+        path: String,
+    },
     McpAdd {
         args: String,
     },
@@ -125,6 +134,8 @@ pub enum CommandAction {
         text: String,
     },
     Memory,
+    /// `/context` (#311): the client shows [`crate::context::context_report`] of the session's breakdown.
+    Context,
     Compact {
         focus: Option<String>,
     },
@@ -336,6 +347,12 @@ pub fn commands() -> &'static [Command] {
             },
         },
         Command {
+            name: "context",
+            while_busy: true,
+            description: "Show what fills the context window",
+            run: |_, _| CommandAction::Context,
+        },
+        Command {
             name: "plan",
             // It asks the plan server, with a busy line, so it waits for an idle session like /mcp search.
             while_busy: false,
@@ -362,8 +379,18 @@ pub fn commands() -> &'static [Command] {
         Command {
             name: "skills",
             while_busy: true,
-            description: "List the skills Marv can use",
-            run: |_, ctx| markdown(skills_text(ctx.skills, ctx.skill_problems)),
+            description: "List the skills Marv can use (/skills add docs adds Marv's skills for Word, Excel, PowerPoint and PDF files)",
+            run: |args, ctx| {
+                let words: Vec<&str> = args.split_whitespace().collect();
+                let force = words.contains(&"--force");
+                let words: Vec<&str> = words.into_iter().filter(|w| *w != "--force").collect();
+                match words.as_slice() {
+                    [] if !force => markdown(skills_text(ctx.skills, ctx.skill_problems)),
+                    ["add"] => CommandAction::AddSkills { set: None, force },
+                    ["add", set] => CommandAction::AddSkills { set: Some(set.to_string()), force },
+                    _ => error("Usage: /skills, or /skills add <set> [--force] (/skills add lists the sets)"),
+                }
+            },
         },
         Command {
             name: "sandbox",
@@ -687,6 +714,15 @@ pub fn commands() -> &'static [Command] {
             while_busy: false,
             description: "Use this project's instructions, skills and agent types as yours (from the next start)",
             run: |_, _| CommandAction::TrustProject,
+        },
+        Command {
+            name: "image",
+            while_busy: true,
+            description: "Attach an image to your next message (/image <path>; ctrl+v pastes one from the clipboard)",
+            run: |args, _| match args.trim() {
+                "" => error("Usage: /image <path to a PNG, JPEG, WebP or GIF file>"),
+                path => CommandAction::AttachImage { path: path.to_string() },
+            },
         },
         Command { name: "clear", while_busy: false, description: "Clear the conversation", run: |_, _| CommandAction::Clear },
         Command { name: "exit", while_busy: false, description: "Quit Marv", run: |_, _| CommandAction::Exit },
@@ -1502,6 +1538,22 @@ mod tests {
             let CommandAction::Print { text, is_error: true, .. } = run_command("/style poems", ctx) else { panic!() };
             assert!(text.contains("no output style named \"poems\""), "{text}");
             assert!(commands().iter().find(|c| c.name == "style").unwrap().while_busy);
+        });
+    }
+
+    /// #309: `/skills add` installs a built-in skill set (the TUI does the writing).
+    #[test]
+    fn skills_add_names_a_set() {
+        with(|ctx| {
+            assert!(matches!(run_command("/skills", ctx), CommandAction::Print { is_error: false, markdown: true, .. }));
+            assert_eq!(run_command("/skills add", ctx), CommandAction::AddSkills { set: None, force: false });
+            assert_eq!(
+                run_command("/skills add docs --force", ctx),
+                CommandAction::AddSkills { set: Some("docs".into()), force: true }
+            );
+            for bad in ["/skills remove docs", "/skills add a b", "/skills --force"] {
+                assert!(matches!(run_command(bad, ctx), CommandAction::Print { is_error: true, .. }), "{bad}");
+            }
         });
     }
 

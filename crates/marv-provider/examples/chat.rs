@@ -65,7 +65,7 @@ async fn main() {
         }
     });
 
-    let mut stream = provider.stream(&[ChatTurn::User { text: prompt }], StreamOptions { cancel, ..Default::default() });
+    let mut stream = provider.stream(&[ChatTurn::user(prompt)], StreamOptions { cancel, ..Default::default() });
     let mut out = std::io::stdout();
     let mut failed = false;
     while let Some(event) = stream.next().await {

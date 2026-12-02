@@ -124,6 +124,12 @@ pub struct Cli {
     #[arg(long = "style", value_name = "NAME")]
     pub style: Option<String>,
 
+    /// In -p: attach an image (PNG, JPEG, WebP or GIF, at most 20 MB) to the prompt; repeat for more. A model that
+    /// reads images sees it; otherwise your config's "imageModel" describes it. Either way the run is treated as
+    /// holding outside content: anything that could send data out asks (or is refused, unattended).
+    #[arg(long = "image", value_name = "FILE")]
+    pub image: Vec<std::path::PathBuf>,
+
     /// In -p: after N tool calls with no word to the user, in a turn that changed no files, tell the model once to
     /// answer if it can (0: never). Default: your config's answerCheckpoint, else off in -p.
     #[arg(long = "answer-checkpoint", value_name = "N")]
@@ -188,6 +194,9 @@ pub enum Command {
     },
     /// Sign out of the Marv plan on this machine.
     Logout,
+    /// Skills built into Marv: `marv skills add docs` adds skills for Word, Excel, PowerPoint and PDF files.
+    #[command(subcommand)]
+    Skills(SkillsCommand),
     /// Show your Marv plan: its status, and the model allowance used and left.
     Plan {
         /// Open the billing page to change or cancel the plan, or see invoices.
@@ -212,6 +221,18 @@ pub enum Command {
         parent: u32,
         #[arg(last = true, required = true)]
         command: Vec<std::ffi::OsString>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SkillsCommand {
+    /// Add a skill set to ~/.marv/skills (no name: list the sets).
+    Add {
+        /// The set's name, e.g. `docs`.
+        name: Option<String>,
+        /// Replace files you changed since adding them.
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -262,6 +283,11 @@ pub enum Mode {
     Plan {
         manage: bool,
     },
+    /// `marv skills add [<name>] [--force]`.
+    SkillsAdd {
+        name: Option<String>,
+        force: bool,
+    },
     MeshWire {
         spec: String,
     },
@@ -298,6 +324,7 @@ impl Cli {
             Some(Command::Login { email }) => Mode::Login { email: email.clone() },
             Some(Command::Logout) => Mode::Logout,
             Some(Command::Plan { manage }) => Mode::Plan { manage: *manage },
+            Some(Command::Skills(SkillsCommand::Add { name, force })) => Mode::SkillsAdd { name: name.clone(), force: *force },
             Some(Command::Mesh(MeshCommand::Wire { spec })) => Mode::MeshWire { spec: spec.join(" ") },
             Some(Command::Mesh(MeshCommand::Plug { session, name })) => {
                 Mode::MeshPlug { session: session.clone(), name: name.clone() }
@@ -361,6 +388,11 @@ mod tests {
         assert_eq!(parse(&["logout"]).mode(), Mode::Logout);
         assert_eq!(parse(&["plan"]).mode(), Mode::Plan { manage: false });
         assert_eq!(parse(&["plan", "--manage"]).mode(), Mode::Plan { manage: true });
+        assert_eq!(parse(&["skills", "add"]).mode(), Mode::SkillsAdd { name: None, force: false });
+        assert_eq!(
+            parse(&["skills", "add", "docs", "--force"]).mode(),
+            Mode::SkillsAdd { name: Some("docs".into()), force: true }
+        );
         assert_eq!(parse(&["__html-convert"]).mode(), Mode::HtmlConvert);
         assert_eq!(parse(&["__run-checks", "{}"]).mode(), Mode::RunChecks { spec: "{}".into() });
         assert_eq!(parse(&["__relay", "{}"]).mode(), Mode::Relay { spec: "{}".into() });
@@ -404,6 +436,8 @@ mod tests {
         assert!(opted.approve_tainted && opted.approve_protected);
         assert!(!opted.trust_project && parse(&["-p", "x", "--trust-project"]).trust_project);
         assert_eq!(parse(&["-p", "x", "--style", "general"]).style.as_deref(), Some("general"));
+        let images = parse(&["-p", "x", "--image", "a.png", "--image", "b.jpg"]).image;
+        assert_eq!(images, [std::path::PathBuf::from("a.png"), std::path::PathBuf::from("b.jpg")]);
         assert_eq!(parse(&["-p", "x"]).answer_checkpoint, None);
         assert_eq!(parse(&["-p", "x", "--answer-checkpoint", "12"]).answer_checkpoint, Some(12));
         assert_eq!((cli.max_steps, cli.model.as_deref(), cli.continue_), (Some(0), Some("m"), true));

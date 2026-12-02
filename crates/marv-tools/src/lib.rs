@@ -17,6 +17,7 @@ pub mod apply_patch;
 pub mod ask_user;
 pub mod bash;
 pub mod diff;
+pub mod documents;
 pub mod edit_file;
 pub mod edit_match;
 pub mod exit_plan;
@@ -30,6 +31,7 @@ pub mod glob;
 pub mod grep;
 pub mod guard;
 pub mod memory;
+pub mod notify;
 pub mod output;
 pub mod plan;
 pub mod process;
@@ -39,6 +41,8 @@ pub mod registry;
 pub mod relay;
 pub mod repair;
 pub mod schema_repair;
+pub mod secret_request;
+pub mod secrets;
 pub mod send_to_agent;
 pub mod serve;
 pub mod shown;
@@ -47,6 +51,7 @@ pub mod swap;
 pub mod syntax;
 pub mod table;
 pub mod types;
+pub mod wait;
 pub mod web;
 pub mod web_fetch;
 pub mod web_search;
@@ -64,9 +69,10 @@ pub use registry::{
 pub use schema_repair::RepairMode;
 pub use types::{
     AgentHost, AgentProgress, Approval, ApprovalRequest, Approver, AskAnswer, AskRequest, Asker, BeforeChange, Checkpoint,
-    Decision, DiffKind, DiffLine, DiffShown, DynTool, MemoryPaths, NetworkFailures, PlanHost, PlanItem, PlanStatus, Preview,
-    PreviewFile, ProcessForward, ProcessForwards, ProcessHost, ProcessInfo, ProcessState, Question, QuestionOption, Repaired,
-    Scope, Skill, StartResult, Tool, ToolContext, ToolError, ToolOutput, ToolProgress,
+    Decision, DiffKind, DiffLine, DiffShown, DynTool, HookPermission, MemoryPaths, NetworkFailures, NotifyHost, NotifyLevel,
+    PlanHost, PlanItem, PlanStatus, Preview, PreviewFile, ProcessForward, ProcessForwards, ProcessHost, ProcessInfo,
+    ProcessState, Question, QuestionOption, Repaired, Scope, SecretAnswer, SecretAsk, SecretValue, Skill, StartResult, Tool,
+    ToolContext, ToolError, ToolOutput, ToolProgress,
 };
 
 #[cfg(test)]

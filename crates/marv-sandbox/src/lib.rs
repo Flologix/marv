@@ -47,7 +47,7 @@ mod test_fs;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-pub use backend::{Prepared, SandboxBackend, SandboxCommand, backend, kill_group, wait_exited};
+pub use backend::{Prepared, PrivateEnv, PrivateInput, SandboxBackend, SandboxCommand, backend, kill_group, wait_exited};
 pub use bwrap::{Bwrap, MESH_SOCKET, SandboxOptions, sandbox_args, sandbox_available};
 pub use fs::{EntryKind, FileKind, FsProbe, RealFs};
 pub use home::home_project;
@@ -191,6 +191,9 @@ pub struct CommandMounts {
     pub project_read_only: bool,
     /// Mounts of their own (the process door's relay, Marv #51).
     pub binds: Vec<Bind>,
+    /// The person's secrets this command uses (#328), set only in its own environment, never in an argv
+    /// ([`SandboxBackend::add_private_env`]).
+    pub private_env: PrivateEnv,
 }
 
 impl Sandbox {
@@ -229,7 +232,11 @@ impl Sandbox {
     /// that exist are read-only (`protected::protected_mounts`).
     pub fn prepare(&self, root: &Path, mounts: &CommandMounts, inner: &[OsString]) -> Result<Prepared, SandboxError> {
         let backend = self.backend();
-        Ok(Prepared::new(backend.command(&self.plan(root, mounts), inner, &RealFs)?, backend))
+        let mut command = backend.command(&self.plan(root, mounts), inner, &RealFs)?;
+        if !mounts.private_env.0.is_empty() {
+            backend.add_private_env(&mut command, &mounts.private_env);
+        }
+        Ok(Prepared::new(command, backend))
     }
 
     /// The [`Plan`] for one command in the project: the session's sandbox merged with the command's own mounts, plus

@@ -1709,7 +1709,7 @@ impl LoopState {
                 // The rewritten history may have lost the step limit's note: the wrap-up asks for it again.
                 if wrap_up.is_some() {
                     let last = self.options.history.lock().unwrap_or_else(|e| e.into_inner()).last().cloned();
-                    if !matches!(last, Some(ChatTurn::User { text }) if text.ends_with(STEP_LIMIT_NOTE)) {
+                    if !matches!(last, Some(ChatTurn::User { text, .. }) if text.ends_with(STEP_LIMIT_NOTE)) {
                         self.push_note(NoteKind::StepLimit, STEP_LIMIT_NOTE);
                     }
                 }
@@ -1889,11 +1889,11 @@ impl LoopState {
             // Never two user turns in a row: a user turn that no request has carried yet (the turn's own message, a
             // check's note, a nudge) takes the person's words after a blank line. One already sent is never rewritten.
             match history.last_mut() {
-                Some(ChatTurn::User { text }) => {
+                Some(ChatTurn::User { text, .. }) => {
                     text.push_str("\n\n");
                     text.push_str(&joined);
                 }
-                _ => history.push(ChatTurn::User { text: joined }),
+                _ => history.push(ChatTurn::user(joined)),
             }
             (texts, reports)
         };
@@ -2189,7 +2189,7 @@ mod tests {
     #[test]
     fn answer_all_calls_gives_waiting_calls_a_not_run_result() {
         let history = vec![
-            ChatTurn::User { text: "go".into() },
+            ChatTurn::user("go"),
             ChatTurn::Assistant { text: "".into(), tool_calls: vec![call("c1", "a.ts"), call("c2", "b.ts")], reasoning: None },
             ChatTurn::Tool { call_id: "c1".into(), name: "read_file".into(), text: "a".into() },
         ];
@@ -2197,10 +2197,7 @@ mod tests {
         assert_eq!(answered[..3], history[..]);
         assert!(matches!(&answered[3], ChatTurn::Tool { call_id, text, .. } if call_id == "c2" && text.contains("Interrupted")));
         assert_eq!(answered.len(), 4);
-        let done = vec![
-            ChatTurn::User { text: "hi".into() },
-            ChatTurn::Assistant { text: "hello".into(), tool_calls: vec![], reasoning: None },
-        ];
+        let done = vec![ChatTurn::user("hi"), ChatTurn::Assistant { text: "hello".into(), tool_calls: vec![], reasoning: None }];
         assert_eq!(answer_all_calls(&done), done);
     }
 
@@ -2208,7 +2205,7 @@ mod tests {
     #[test]
     fn answer_all_calls_with_gives_each_waiting_call_its_own_result() {
         let history = vec![
-            ChatTurn::User { text: "go".into() },
+            ChatTurn::user("go"),
             ChatTurn::Assistant { text: "".into(), tool_calls: vec![call("c1", "a.ts"), call("c2", "b.ts")], reasoning: None },
         ];
         let answered = answer_all_calls_with(&history, |c| if c.id == "c1" { "contents".into() } else { not_run::QUIT.into() });
@@ -2489,7 +2486,7 @@ mod tests {
         })
     }
     fn user(text: &str) -> ChatTurn {
-        ChatTurn::User { text: text.into() }
+        ChatTurn::user(text)
     }
     fn tool(id: &str, text: &str) -> ChatTurn {
         ChatTurn::Tool { call_id: id.into(), name: "read_file".into(), text: text.into() }
@@ -2618,7 +2615,7 @@ mod tests {
     fn checkpoint_notes(history: &History, events: &[LoopEvent]) -> (usize, usize) {
         let in_history = snapshot(history)
             .iter()
-            .filter(|t| matches!(t, ChatTurn::User { text } if text.contains("without answering")))
+            .filter(|t| matches!(t, ChatTurn::User { text, .. } if text.contains("without answering")))
             .count();
         let logged = count(events, |e| matches!(e, LoopEvent::Note { kind: NoteKind::AnswerCheckpoint, .. }));
         (in_history, logged)
@@ -2636,7 +2633,7 @@ mod tests {
         let (twelfth, thirteenth) = (&requests[11].0, &requests[12].0);
         assert_eq!(thirteenth[..twelfth.len()], twelfth[..]);
         assert!(
-            matches!(thirteenth.last(), Some(ChatTurn::User { text }) if *text == answer_checkpoint_note(12)),
+            matches!(thirteenth.last(), Some(ChatTurn::User { text, .. }) if *text == answer_checkpoint_note(12)),
             "{thirteenth:?}"
         );
         assert_eq!(requests[12].1.system.as_deref(), Some("SYSTEM"), "the system prompt is untouched");
@@ -3144,7 +3141,8 @@ mod tests {
         assert_eq!(provider.requests().len(), 2, "one continue per turn: the second announcement stops the run");
         assert_eq!(announced_steps(&events), [true, false]);
         assert_eq!(end(&events), Some(StopReason::End));
-        let notes = snapshot(&h).iter().filter(|t| matches!(t, ChatTurn::User { text } if text == ANNOUNCED_STEP_NOTE)).count();
+        let notes =
+            snapshot(&h).iter().filter(|t| matches!(t, ChatTurn::User { text, .. } if text == ANNOUNCED_STEP_NOTE)).count();
         assert_eq!(notes, 1);
     }
 
@@ -3157,7 +3155,7 @@ mod tests {
         let events = collect(options(provider.clone(), &h, plain())).await;
         assert_eq!(provider.requests().len(), 1, "the question ended the run as before");
         assert_eq!(announced_steps(&events), Vec::<bool>::new());
-        assert!(snapshot(&h).iter().all(|t| !matches!(t, ChatTurn::User { text } if text == ANNOUNCED_STEP_NOTE)));
+        assert!(snapshot(&h).iter().all(|t| !matches!(t, ChatTurn::User { text, .. } if text == ANNOUNCED_STEP_NOTE)));
         assert_eq!(end(&events), Some(StopReason::End));
 
         let provider = Arc::new(ScriptedProvider::new(vec![announced("Done. Both modes work as expected."), say("never asked")]));
@@ -3181,7 +3179,7 @@ mod tests {
             collect(AgentOptions { max_steps: 2, wrap_up_at_limit: true, ..options(provider.clone(), &h, runner) }).await;
         let requests = provider.requests();
         assert_eq!(requests.len(), 3, "the continue used the last step; then only the wrap-up");
-        assert!(matches!(requests[2].0.last(), Some(ChatTurn::User { text }) if text.ends_with(STEP_LIMIT_NOTE)));
+        assert!(matches!(requests[2].0.last(), Some(ChatTurn::User { text, .. }) if text.ends_with(STEP_LIMIT_NOTE)));
         assert!(crate::compact::alternates(&requests[2].0));
         assert_eq!(requests[2].1.tool_choice, ToolChoice::None);
         assert_eq!(announced_steps(&events), [true]);
@@ -4341,7 +4339,7 @@ mod tests {
             Arc::new(ScriptedProvider::new(vec![repeat("Fix the test scripts now.", 10), say("I'll do something else.")]));
         let events = collect(options(provider.clone(), &history(vec![user("go")]), plain())).await;
         assert_eq!(text_loops(&events), [true]);
-        assert!(matches!(provider.requests()[1].0.last(), Some(ChatTurn::User { text }) if text.contains("stuck repeating")));
+        assert!(matches!(provider.requests()[1].0.last(), Some(ChatTurn::User { text, .. }) if text.contains("stuck repeating")));
         assert_eq!(end(&events), Some(StopReason::End));
     }
 
@@ -4359,7 +4357,7 @@ mod tests {
         assert!(count(&events, |e| matches!(e, LoopEvent::TextDelta(_))) < 40);
         let next = &provider.requests()[1].0;
         assert!(!format!("{next:?}").contains(sentence.trim()));
-        assert!(matches!(next.last(), Some(ChatTurn::User { text }) if text.contains("stuck repeating")));
+        assert!(matches!(next.last(), Some(ChatTurn::User { text, .. }) if text.contains("stuck repeating")));
     }
 
     #[tokio::test]
@@ -4994,7 +4992,7 @@ mod tests {
         // Each call pushed it once: two messages, one user turn (never two in a row), in order.
         assert!(matches!(
             &second[second.len() - 3..],
-            [ChatTurn::Tool { call_id: a, .. }, ChatTurn::Tool { call_id: b, .. }, ChatTurn::User { text }]
+            [ChatTurn::Tool { call_id: a, .. }, ChatTurn::Tool { call_id: b, .. }, ChatTurn::User { text, .. }]
                 if a == "c1" && b == "c2" && text == "also b\n\nalso b"
         ));
         // Appended, not inserted: the second request starts with the first one (prompt cache).
@@ -5175,7 +5173,7 @@ mod tests {
         .await;
         let requests = provider.requests();
         assert_eq!(requests.len(), 2, "delivered once, and nothing more after the plain answer");
-        assert_eq!(requests[1].0.last(), Some(&ChatTurn::User { text: "also b\n\n[Marv: agent-1 finished]".into() }));
+        assert_eq!(requests[1].0.last(), Some(&ChatTurn::user("also b\n\n[Marv: agent-1 finished]")));
         assert_eq!(
             count(
                 &events,
@@ -5200,7 +5198,7 @@ mod tests {
         r.finished("[Marv: report]".into());
         h.lock().unwrap().push(user("next"));
         collect(AgentOptions { background: Some(r.clone()), ..options(provider.clone(), &h, plain()) }).await;
-        assert_eq!(provider.requests()[1].0.last(), Some(&ChatTurn::User { text: "next\n\n[Marv: report]".into() }));
+        assert_eq!(provider.requests()[1].0.last(), Some(&ChatTurn::user("next\n\n[Marv: report]")));
     }
 
     #[tokio::test]
@@ -5225,7 +5223,7 @@ mod tests {
         finisher.await.unwrap();
         let requests = provider.requests();
         assert_eq!(requests.len(), 2);
-        assert_eq!(requests[1].0.last(), Some(&ChatTurn::User { text: "[Marv: late report]".into() }));
+        assert_eq!(requests[1].0.last(), Some(&ChatTurn::user("[Marv: late report]")));
         assert_eq!(end(&events), Some(StopReason::End));
     }
 
@@ -5275,7 +5273,7 @@ mod tests {
     #[tokio::test]
     async fn sent_now_waits_at_the_step_limit_goes_in_on_continue_and_comes_back_on_a_stop() {
         let mentions = |p: &ScriptedProvider| {
-            p.requests().iter().any(|(h, _)| h.iter().any(|t| matches!(t, ChatTurn::User { text } if text.contains("and b"))))
+            p.requests().iter().any(|(h, _)| h.iter().any(|t| matches!(t, ChatTurn::User { text, .. } if text.contains("and b"))))
         };
         // "Continue": read by the next request.
         let (provider, q, _) = at_the_limit(Some(LimitAnswer::Continue)).await;
@@ -5367,7 +5365,7 @@ mod tests {
     fn notes_in(turns: &[ChatTurn]) -> usize {
         turns
             .iter()
-            .filter(|t| matches!(t, ChatTurn::User { text } if text.contains("before the time limit stops this run")))
+            .filter(|t| matches!(t, ChatTurn::User { text, .. } if text.contains("before the time limit stops this run")))
             .count()
     }
 
@@ -5427,7 +5425,7 @@ mod tests {
         }
         let deadline = notes(&events, NoteKind::Deadline);
         assert_eq!(deadline.len(), 1);
-        assert!(matches!(snapshot(&h)[0].clone(), ChatTurn::User { text } if text.ends_with(&deadline[0])));
+        assert!(matches!(snapshot(&h)[0].clone(), ChatTurn::User { text, .. } if text.ends_with(&deadline[0])));
         let footers = notes(&events, NoteKind::TimeLeft);
         assert_eq!(footers.len(), 1);
         assert!(tool_texts(&h)[0].ends_with(&footers[0]), "{footers:?}");
