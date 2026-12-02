@@ -406,6 +406,11 @@ pub fn map_event(
         // #124: Marv's line about a radio report it sent (checked names and fixed words; printable anyway).
         SessionEvent::RadioNote { text } => vec![system(printable(&format!("✻ {text}")), false)],
         SessionEvent::Notice { text } => vec![system(printable(&format!("✻ {text}")), false)],
+        // #306: dim, under the person's message; paths they typed or the project names (printable).
+        SessionEvent::Attached { items } => {
+            let line = marv_session::mentions::Attachments { items, ..Default::default() }.line();
+            vec![system(printable(&line), false)]
+        }
         SessionEvent::CheckpointFailed { message } => {
             // Said once while the same failure lasts (`checkpoint_turn`), so it says what follows for later turns.
             vec![system(
@@ -1131,7 +1136,20 @@ pub struct Bridge {
     hooks_refused: Option<String>,
     /// The next-step suggestion being asked for after a turn: a new turn, a command or Esc stops it.
     suggesting: Mutex<Option<CancellationToken>>,
+    /// #306: the project's paths for the prompt's `@` list, listed once and again when they're old.
+    mention_paths: Arc<Mutex<MentionPaths>>,
 }
+
+/// [`Bridge::mention_paths`]: the last list, when it was made, and whether a listing runs.
+#[derive(Default)]
+struct MentionPaths {
+    list: Option<Arc<Vec<String>>>,
+    at: Option<std::time::Instant>,
+    listing: bool,
+}
+
+/// The `@` list's paths are listed again when they're older than this (files come and go during a session).
+const MENTION_PATHS_FRESH: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// [`Bridge::gate`]'s state.
 #[derive(Default)]
@@ -1335,6 +1353,7 @@ impl Bridge {
             gate: Mutex::default(),
             hooks_refused,
             suggesting: Mutex::default(),
+            mention_paths: Arc::default(),
         });
         *changed.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(&bridge));
         Ok(bridge)
@@ -3091,6 +3110,32 @@ impl SessionPort for Port {
 
     fn stop_suggesting(&self) {
         self.0.stop_suggesting();
+    }
+
+    /// #306: the cached list at once; a new one (off the async threads) when there's none or it's old.
+    fn list_mentions(&self) {
+        let b = &self.0;
+        let mut cache = b.mention_paths.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(list) = &cache.list {
+            b.emit(UiEvent::MentionPaths(list.clone()));
+        }
+        let fresh = cache.at.is_some_and(|at| at.elapsed() < MENTION_PATHS_FRESH);
+        if fresh || cache.listing {
+            return;
+        }
+        cache.listing = true;
+        let (bridge, root, cache) = (self.0.clone(), b.root.clone(), b.mention_paths.clone());
+        tokio::spawn(async move {
+            let list = tokio::task::spawn_blocking(move || marv_session::mentions::list_mention_paths(&root)).await;
+            let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+            held.listing = false;
+            if let Ok(list) = list {
+                let list = Arc::new(list);
+                held.list = Some(list.clone());
+                held.at = Some(std::time::Instant::now());
+                bridge.emit(UiEvent::MentionPaths(list));
+            }
+        });
     }
 
     fn abort(&self) {

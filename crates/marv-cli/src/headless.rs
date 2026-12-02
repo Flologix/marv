@@ -426,6 +426,11 @@ impl Collector {
             }
             E::Compaction(result) => Some(marv_session::compaction_json(result)),
             E::Notice { text } => Some(json!({"type": "notice", "text": text})),
+            // #306: what the prompt's @-mentions attached.
+            E::Attached { items } => Some(json!({
+                "type": "attached",
+                "items": items.iter().map(|a| json!({"path": a.path, "summary": a.summary})).collect::<Vec<_>>(),
+            })),
             E::TurnEnd { reason, .. } => {
                 self.reason = reason.as_str().into();
                 None

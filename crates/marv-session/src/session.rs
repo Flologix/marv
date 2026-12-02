@@ -333,6 +333,12 @@ pub enum SessionEvent {
     Notice {
         text: String,
     },
+    /// #306: what the person's `@`-mentions attached to their message (`crate::mentions`), right after the message
+    /// goes in: the client shows [`crate::mentions::Attachments::line`] under it. Paths as the person typed or the
+    /// project names them: draw them through `printable()`.
+    Attached {
+        items: Vec<crate::mentions::Attached>,
+    },
     /// Always last, exactly once, however the turn ended.
     TurnEnd {
         turn: String,
@@ -2046,9 +2052,15 @@ impl MarvSession {
         if let Some(note) = &mcp_note {
             record(TrajectoryRecord::McpNote { turn: turn.into(), text: note.clone() });
         }
+        // #306: the person's @-mentions, attached after their own words (never a woken turn's: nobody typed it).
+        let attached = if woken.is_woken() { None } else { self.attach_mentions(text).await };
+        let for_model = match &attached {
+            Some(attached) => format!("{for_model}\n\n{}", attached.block),
+            None => for_model.to_string(),
+        };
         let message = match &mcp_note {
             Some(note) => format!("{note}\n\n{for_model}"),
-            None => for_model.to_string(),
+            None => for_model.clone(),
         };
         // #124: the radio's messages are read only in the person's own turn (hop 0: a person typing resets the chain)
         // and in a turn the radio started (automatic approval off; its hop rises past the deepest message it reads).
@@ -2157,6 +2169,13 @@ impl MarvSession {
         self.state().person_message = Some(message.clone());
         // A woken turn (#78): who woke it is Marv's line in the transcript; the user said nothing.
         self.note(if woken.is_woken() { Role::System } else { Role::User }, text);
+        if let Some(attached) = attached {
+            for (path, bytes) in &attached.seen {
+                self.inner.file_versions.saw(path, bytes);
+            }
+            self.note(Role::System, &marv_core::printable(&attached.line()));
+            emit(SessionEvent::Attached { items: attached.items });
+        }
         // #202: saved as it goes from here, so a Marv that quits mid-turn keeps the message and the calls.
         self.state().turn_open = Some(OpenTurn::default());
         self.save_soon();
@@ -4493,6 +4512,18 @@ impl MarvSession {
             (Some(t), Some(last)) => (last.prompt_tokens + last.completion_tokens) as f64 >= t,
             _ => false,
         }
+    }
+
+    /// #306: the attachments for the `@`-mentions in `text` (the project's files, under read_file's rules), read off
+    /// the async threads.
+    async fn attach_mentions(&self, text: &str) -> Option<crate::mentions::Attachments> {
+        if crate::mentions::parse_mentions(text).is_empty() {
+            return None;
+        }
+        // #307's added folders go in `extra` when they land.
+        let roots = crate::mentions::MentionRoots::new(&self.inner.init.root, crate::paths::home_dir());
+        let text = text.to_string();
+        tokio::task::spawn_blocking(move || crate::mentions::attach(&text, &roots)).await.ok().flatten()
     }
 
     /// The default transcript's next entry.
@@ -8584,6 +8615,37 @@ mod turn_tests {
         cancel.cancel();
         drop(worker);
         let _ = std::fs::remove_dir_all(runtime);
+    }
+
+    // ---- @-mentions (#306) ----
+
+    #[tokio::test]
+    async fn at_mentions_attach_the_file_after_the_message_fenced_and_the_transcript_keeps_what_was_typed() {
+        let dirs = Dirs::new();
+        std::fs::write(dirs.project.join(".env"), "KEY=top secret\n").unwrap();
+        let provider = Scripted::new(vec![say("Got it."), say("Two.")]);
+        let session = scripted(&dirs, &provider, |_| {});
+        let typed = "look at @notes.txt, not @.env; mail a@b.com";
+        let events = collect(go(&session, typed)).await;
+        let attached: Vec<_> = events
+            .iter()
+            .filter_map(|e| if let SessionEvent::Attached { items } = e { Some(items.clone()) } else { None })
+            .collect();
+        let summaries: Vec<(String, String)> = attached[0].iter().map(|a| (a.path.clone(), a.summary.clone())).collect();
+        assert_eq!(summaries, [("notes.txt".into(), "1 line".into()), (".env".into(), "not attached: may hold secrets".into())]);
+        let sent = text_of(provider.requests()[0].0.last().unwrap()).to_string();
+        assert!(sent.starts_with(&format!("{typed}\n\n{}", crate::mentions::ATTACHED_INTRO)), "{sent}");
+        assert!(
+            sent.contains("<untrusted-data source=\"project\" from=\"notes.txt\">\n    1→remember the milk\n</untrusted-data>")
+        );
+        assert!(!sent.contains("top secret"), "{sent}");
+        // The transcript: the message as typed, then the attached line (in Marv's voice).
+        let transcript: Vec<(Role, String)> = session.state().messages.iter().map(|m| (m.role, m.text.clone())).collect();
+        assert!(transcript.contains(&(Role::User, typed.to_string())));
+        assert!(transcript.iter().any(|(r, t)| *r == Role::System && t.starts_with("attached: notes.txt (1 line)")));
+        // A message without mentions goes as typed.
+        collect(go(&session, "and @nothing-here")).await;
+        assert_eq!(text_of(provider.requests()[1].0.last().unwrap()), "and @nothing-here");
     }
 
     // ---- session-start hooks (#108) ----

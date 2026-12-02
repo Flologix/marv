@@ -10,6 +10,7 @@ pub mod command_palette;
 pub mod diff_view;
 pub mod markdown;
 pub mod martian;
+pub mod mention_menu;
 pub mod message_view;
 pub mod model_picker;
 pub mod notice_view;

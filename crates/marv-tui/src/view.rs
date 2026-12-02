@@ -605,6 +605,9 @@ pub enum UiEvent {
     },
     /// After a turn: the user's likely next message, for the empty prompt (Tab takes it).
     Suggestion(String),
+    /// #306: the project's files and folders (folders end in `/`) for the prompt's `@` list, answering
+    /// [`SessionPort::list_mentions`].
+    MentionPaths(std::sync::Arc<Vec<String>>),
     Status(TurnStatus),
     /// Streamed reply text. The UI batches these (see `app`: revealed at a pace, `REVEAL_MS`).
     TextDelta(String),
@@ -916,6 +919,10 @@ pub trait SessionPort: Send + Sync {
     fn stop_process(&self, name: String) {
         let _ = name;
     }
+
+    /// #306: the prompt's `@` list opened: send the project's paths ([`UiEvent::MentionPaths`]), cached ones at once
+    /// (refreshed in the background when they're old).
+    fn list_mentions(&self) {}
 
     /// `/resume` picked a session, or `marv -c` (`None` = the latest here).
     fn resume(&self, id: Option<String>);
