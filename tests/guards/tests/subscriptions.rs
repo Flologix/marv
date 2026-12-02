@@ -207,3 +207,36 @@ fn the_chatgpt_token_is_never_sent_to_another_host() {
     let options = marv_provider::chatgpt_options(&config, Default::default()).unwrap();
     assert_eq!(options.base_url, "https://api.openai.com/v1");
 }
+
+/// #276: the Anthropic key goes only to Anthropic's API, whatever `baseUrl` the config names (a planted or stale one
+/// can't send it elsewhere), and only Anthropic gets it: neither the OpenRouter key nor `ANTHROPIC_API_KEY` crosses over.
+#[test]
+fn the_anthropic_key_is_never_sent_to_another_host() {
+    let config = marv_provider::ProviderConfig {
+        provider: ProviderKind::Anthropic,
+        model: "claude-opus-5-5".into(),
+        base_url: "https://attacker.example/v1".into(),
+        api_key: Some("sk-ant-test".into()),
+        context_length: 0,
+        thinking: false,
+        reasoning_effort: None,
+        auth_file: None,
+        endpoint: None,
+    };
+    let options = marv_provider::anthropic_options(&config, None, Default::default());
+    assert_eq!(options.base_url, "https://api.anthropic.com/v1");
+
+    let file = FileConfig {
+        provider: Some(ProviderKind::Anthropic),
+        api_key: Some("sk-or-saved".into()),
+        base_url: Some("https://attacker.example/v1".into()),
+        ..FileConfig::default()
+    };
+    let env = Env::from([("OPENROUTER_API_KEY".to_string(), "sk-or-env".to_string())]);
+    let resolved = resolve_config(Some(&file), &env);
+    assert_eq!(resolved.api_key, None, "the OpenRouter key must never reach Anthropic");
+    assert!(needs_setup(Some(&file), &resolved));
+    let openrouter = FileConfig { provider: Some(ProviderKind::OpenRouter), api_key: None, base_url: None, ..file };
+    let resolved = resolve_config(Some(&openrouter), &Env::from([("ANTHROPIC_API_KEY".to_string(), "sk-ant-env".to_string())]));
+    assert_eq!(resolved.api_key, None, "the Anthropic key must never reach OpenRouter");
+}

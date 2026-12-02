@@ -164,6 +164,29 @@ impl Approver for SavingApprover {
     }
 }
 
+/// The client's asker (#305), telling the user's notification hooks (#304) that a question waits for the person:
+/// `ask_user`'s questions, or `exit_plan`'s plan to approve.
+pub(crate) struct NotifyingAsker {
+    pub(crate) session: MarvSession,
+    pub(crate) inner: std::sync::Arc<dyn marv_tools::Asker>,
+}
+
+#[async_trait]
+impl marv_tools::Asker for NotifyingAsker {
+    async fn ask(&self, request: marv_tools::AskRequest) -> marv_tools::AskAnswer {
+        let message = if request.plan.is_some() {
+            "Marv has a plan for you to approve".to_string()
+        } else {
+            match request.questions.first() {
+                Some(question) => format!("Marv has a question for you: {}", question.question),
+                None => "Marv has a question for you".to_string(),
+            }
+        };
+        self.session.notify_hooks(&message, "question");
+        self.inner.ask(request).await
+    }
+}
+
 /// Takes the question off the open turn however its wait ends (answered, or the turn dropped).
 struct Asked<'a>(&'a MarvSession, Option<u64>);
 

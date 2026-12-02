@@ -36,6 +36,7 @@ pub const AFTER_HELP: &str = "Config:
   KIMI_API_KEY          overrides the saved Kimi Code key
   DEEPSEEK_API_KEY      overrides the saved DeepSeek key
   QWEN_API_KEY          overrides the saved Qwen Coding Plan key
+  ANTHROPIC_API_KEY     overrides the saved Anthropic key
   OLLAMA_HOST           where Ollama runs (default localhost:11434)
   MARV_LOCAL_MODEL      a GGUF file to run with llama.cpp (as --local-model)
   MARV_MODEL            overrides the saved model
@@ -111,6 +112,26 @@ pub struct Cli {
     /// and command results say how much is left. Nothing stops the run at the limit: the caller does.
     #[arg(long = "time-limit", value_name = "SECONDS")]
     pub time_limit: Option<u64>,
+
+    /// In -p: the output style for this run: default (coding), general (research and writing), explain (teaching), or
+    /// one of yours in ~/.marv/styles (default: your config's "style").
+    #[arg(long = "style", value_name = "NAME")]
+    pub style: Option<String>,
+
+    /// In -p: after N tool calls with no word to the user, in a turn that changed no files, tell the model once to
+    /// answer if it can (0: never). Default: your config's answerCheckpoint, else off in -p.
+    #[arg(long = "answer-checkpoint", value_name = "N")]
+    pub answer_checkpoint: Option<u32>,
+    /// In -p: answers for the model's questions (ask_user), as a JSON object keyed by each question's text, e.g.
+    /// {"Which database?": "SQLite"} (a list for several picks). Without it, -p refuses the questions and the model
+    /// decides itself.
+    #[arg(long = "answers", value_name = "FILE")]
+    pub answers: Option<std::path::PathBuf>,
+
+    /// In -p: `plan` explores read-only and hands in a plan (the JSON result's "plan") without changing anything;
+    /// `default` is the usual run. In the TUI, /mode plan or shift+tab.
+    #[arg(long = "mode", value_name = "MODE", value_parser = ["default", "plan"])]
+    pub mode: Option<String>,
 
     /// Steps before the turn stops (0 never stops; default: your config's maxSteps).
     #[arg(long = "max-steps", value_name = "N")]
@@ -376,6 +397,9 @@ mod tests {
         let opted = parse(&["-p", "x", "--approve", "web", "--approve-tainted", "--approve-protected"]);
         assert!(opted.approve_tainted && opted.approve_protected);
         assert!(!opted.trust_project && parse(&["-p", "x", "--trust-project"]).trust_project);
+        assert_eq!(parse(&["-p", "x", "--style", "general"]).style.as_deref(), Some("general"));
+        assert_eq!(parse(&["-p", "x"]).answer_checkpoint, None);
+        assert_eq!(parse(&["-p", "x", "--answer-checkpoint", "12"]).answer_checkpoint, Some(12));
         assert_eq!((cli.max_steps, cli.model.as_deref(), cli.continue_), (Some(0), Some("m"), true));
     }
 

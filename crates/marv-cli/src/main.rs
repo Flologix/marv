@@ -136,6 +136,10 @@ async fn run_mode(cli: Cli, mode: Mode, quit: signals::Quit) -> i32 {
                 },
                 trust_project: cli.trust_project,
                 time_limit: cli.time_limit,
+                style: cli.style,
+                answer_checkpoint: cli.answer_checkpoint,
+                answers: cli.answers,
+                plan: cli.mode.as_deref() == Some("plan"),
             };
             headless::run_headless(options, quit).await as i32
         }
@@ -149,6 +153,15 @@ async fn run_mode(cli: Cli, mode: Mode, quit: signals::Quit) -> i32 {
         // A person is at the TUI to approve each command; this flag would answer for them.
         _ if cli.dangerously_run_unsandboxed => {
             eprintln!("marv: --dangerously-run-unsandboxed works only with -p (marv -p \"<prompt>\").");
+            1
+        }
+        // In the TUI the person answers the questions themselves.
+        _ if cli.mode.is_some() => {
+            eprintln!("marv: --mode works only with -p; in marv, /mode plan or shift+tab switches plan mode.");
+            1
+        }
+        _ if cli.answers.is_some() => {
+            eprintln!("marv: --answers works only with -p (marv -p \"<prompt>\").");
             1
         }
         Mode::Interactive { resume, approve } => match tui::run(resume, approve, cli.model, cli.local_model, quit).await {

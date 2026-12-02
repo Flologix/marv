@@ -2,7 +2,7 @@
 //! `src/config/config.ts` (and `providerFactory` from `src/provider/factory.ts`, which needs `resolve_config`).
 //!
 //! Two layers, later wins: `~/.marv/config.json` (validated, written 0600 because it can hold the API keys), then env
-//! vars (`OPENROUTER_API_KEY`, `ZAI_API_KEY`, `KIMI_API_KEY`, `DEEPSEEK_API_KEY`, `QWEN_API_KEY`, `MARV_MODEL`, `OLLAMA_HOST`, `MARV_MAX_STEPS`). [`FileConfig`] is what's on disk;
+//! vars (`OPENROUTER_API_KEY`, `ZAI_API_KEY`, `KIMI_API_KEY`, `DEEPSEEK_API_KEY`, `QWEN_API_KEY`, `ANTHROPIC_API_KEY`, `MARV_MODEL`, `OLLAMA_HOST`, `MARV_MAX_STEPS`). [`FileConfig`] is what's on disk;
 //! [`resolve_config`] produces the [`Config`] the app runs on.
 //!
 //! **Security (docs/SECURITY.md):** the config folder comes only from `~/.marv` or `MARV_CONFIG_DIR` *in the real
@@ -117,6 +117,14 @@ pub fn preset(kind: ProviderKind) -> Preset {
             key_url: Some("modelstudio.console.alibabacloud.com"),
             default_model: marv_provider::models::QWEN_CODING_MODELS[0].0,
         },
+        // #276: Anthropic's Messages API with the person's own key; always Anthropic's own host (`baseUrl` is ignored).
+        ProviderKind::Anthropic => Preset {
+            label: "Anthropic",
+            base_url: marv_provider::anthropic::API_BASE_URL,
+            key_env: Some("ANTHROPIC_API_KEY"),
+            key_url: Some("console.anthropic.com/settings/keys"),
+            default_model: marv_provider::anthropic::DEFAULT_MODEL,
+        },
         // #278: a GGUF file on this machine, through a llama-server Marv starts; the model is the file's path.
         ProviderKind::LlamaCpp => {
             Preset { label: "llama.cpp (local)", base_url: "", key_env: None, key_url: None, default_model: "" }
@@ -157,6 +165,8 @@ pub struct FileConfig {
     pub deepseek_api_key: Option<String>,
     /// `qwenApiKey`: the Qwen Coding Plan key (`sk-sp-…`).
     pub qwen_api_key: Option<String>,
+    /// `anthropicApiKey` (#276): the Anthropic API key (`sk-ant-…`).
+    pub anthropic_api_key: Option<String>,
     /// Overrides the preset endpoint, e.g. Ollama on another machine.
     pub base_url: Option<String>,
     pub thinking: Option<bool>,
@@ -209,6 +219,11 @@ pub struct FileConfig {
     /// `herdr.peers` (#74): how many panes the Herdr door may open (commands and spawned workers) per session
     /// (default [`DEFAULT_HERDR_PEERS`], at most [`MAX_HERDR_PEERS`]; 0: none). The user's own file only.
     pub herdr_peers: Option<u32>,
+    /// `style` (#310): the output style sessions start with (`crate::styles`); unset: `default`.
+    pub style: Option<String>,
+    /// `answerCheckpoint` (#289): tool calls with no text to the user, in a turn that changed no files, before Marv
+    /// tells the model to answer if it can (once a turn); `0`: never. Unset: the TUI's 12, `marv -p`'s off.
+    pub answer_checkpoint: Option<u32>,
 }
 
 /// A language a diagnostics checker covers (#187): the keys of `"diagnostics": {…}` and `/diagnostics <language>`.
@@ -422,6 +437,7 @@ impl FileConfig {
             ProviderKind::Kimi => self.kimi_api_key.as_deref(),
             ProviderKind::DeepSeek => self.deepseek_api_key.as_deref(),
             ProviderKind::Qwen => self.qwen_api_key.as_deref(),
+            ProviderKind::Anthropic => self.anthropic_api_key.as_deref(),
             // #275: a custom provider's key is in its own entry.
             ProviderKind::Ollama | ProviderKind::ChatGpt | ProviderKind::Custom | ProviderKind::LlamaCpp => None,
         }
@@ -435,6 +451,7 @@ impl FileConfig {
             ProviderKind::Kimi => self.kimi_api_key = Some(key),
             ProviderKind::DeepSeek => self.deepseek_api_key = Some(key),
             ProviderKind::Qwen => self.qwen_api_key = Some(key),
+            ProviderKind::Anthropic => self.anthropic_api_key = Some(key),
             ProviderKind::Ollama | ProviderKind::ChatGpt | ProviderKind::Custom | ProviderKind::LlamaCpp => {}
         }
     }
@@ -505,6 +522,9 @@ impl FileConfig {
                 custom_provider = Some(name.to_string());
                 Some(ProviderKind::Custom)
             }
+            // #276: after the user's own endpoints, so one they named "anthropic" before this provider existed keeps
+            // working.
+            Some("anthropic") => Some(ProviderKind::Anthropic),
             _ => None, // a provider Marv no longer has (or an endpoint taken out of "providers") is dropped, so setup opens
         };
         let base_url = string("baseUrl", &mut problems);
@@ -577,6 +597,16 @@ impl FileConfig {
                 Some(n) => Some(n),
                 None => {
                     problems.push("compactTailTokens: expected a whole number of tokens (0: no tail)".into());
+                    None
+                }
+            },
+        };
+        let answer_checkpoint = match map.get("answerCheckpoint") {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_u64().filter(|n| *n <= u64::from(u32::MAX)) {
+                Some(n) => Some(n as u32),
+                None => {
+                    problems.push("answerCheckpoint: expected a whole number of tool calls (0: never)".into());
                     None
                 }
             },
@@ -693,6 +723,7 @@ impl FileConfig {
             kimi_api_key: string("kimiApiKey", &mut problems),
             deepseek_api_key: string("deepseekApiKey", &mut problems),
             qwen_api_key: string("qwenApiKey", &mut problems),
+            anthropic_api_key: string("anthropicApiKey", &mut problems),
             base_url,
             thinking: boolean("thinking", &mut problems),
             reasoning_effort,
@@ -718,6 +749,8 @@ impl FileConfig {
             mesh_wake,
             mesh_radio,
             herdr_peers,
+            style: string("style", &mut problems),
+            answer_checkpoint,
         };
         if problems.is_empty() { Ok(config) } else { Err(problems.join("\n")) }
     }
@@ -743,6 +776,7 @@ impl FileConfig {
         put("kimiApiKey", self.kimi_api_key.clone().map(Value::from));
         put("deepseekApiKey", self.deepseek_api_key.clone().map(Value::from));
         put("qwenApiKey", self.qwen_api_key.clone().map(Value::from));
+        put("anthropicApiKey", self.anthropic_api_key.clone().map(Value::from));
         put("baseUrl", self.base_url.clone().map(Value::from));
         put("thinking", self.thinking.map(Value::from));
         put("reasoningEffort", self.reasoning_effort.map(|e| Value::from(e.map_or("default", |e| e.as_str()))));
@@ -787,6 +821,8 @@ impl FileConfig {
         }
         put("mesh", (!mesh.is_empty()).then_some(Value::Object(mesh)));
         put("herdr", self.herdr_peers.map(|n| serde_json::json!({"peers": n})));
+        put("style", self.style.clone().map(Value::from));
+        put("answerCheckpoint", self.answer_checkpoint.map(Value::from));
         put("providers", self.providers.as_ref().map(crate::providers::to_value));
         put("llamaCpp", self.llama_cpp.as_ref().map(crate::local_model::LlamaCppSetting::to_value));
         Value::Object(map)
@@ -846,6 +882,12 @@ pub struct Config {
     pub mesh_radio: bool,
     /// `herdr.peers` (#74): the panes the Herdr door may open per session.
     pub herdr_peers: u32,
+    /// `style` (#310): the output style sessions start with; `None`: `default`.
+    pub style: Option<String>,
+    /// `answerCheckpoint` (#289) when the file sets it; 0: off. Unset, each front end picks its own: the TUI
+    /// `marv_agent::agent::DEFAULT_ANSWER_CHECKPOINT` (a person is waiting for the answer), `marv -p` off (unattended
+    /// runs such as Terminal-Bench are often all bash, where an "answer now" nudge would mislead).
+    pub answer_checkpoint: Option<u32>,
     /// #159: the ChatGPT sign-in's token file, `chatgpt.json` in the config folder (`MARV_CONFIG_DIR`, else
     /// `$HOME/.marv`); `None` when the environment names neither.
     pub auth_file: Option<PathBuf>,
@@ -975,7 +1017,8 @@ pub fn resolve_config(file: Option<&FileConfig>, env: &Env) -> Config {
                 | ProviderKind::ChatGpt
                 | ProviderKind::Kimi
                 | ProviderKind::DeepSeek
-                | ProviderKind::Qwen => preset.base_url.into(),
+                | ProviderKind::Qwen
+                | ProviderKind::Anthropic => preset.base_url.into(),
                 ProviderKind::Custom => custom.map(|(_, entry)| entry.base_url.clone()).unwrap_or_default(),
                 ProviderKind::LlamaCpp => endpoint.as_ref().map(|e| e.base_url.clone()).unwrap_or_default(),
             }),
@@ -1022,6 +1065,8 @@ pub fn resolve_config(file: Option<&FileConfig>, env: &Env) -> Config {
         mesh_radio: file.and_then(|f| f.mesh_radio).is_some_and(|r| r.on),
         radio_titles: file.and_then(|f| f.mesh_radio).is_none_or(|r| r.titles),
         herdr_peers: file.and_then(|f| f.herdr_peers).unwrap_or(DEFAULT_HERDR_PEERS),
+        style: file.and_then(|f| f.style.clone()).filter(|s| !s.trim().is_empty()),
+        answer_checkpoint: file.and_then(|f| f.answer_checkpoint),
         auth_file: env
             .get("MARV_CONFIG_DIR")
             .map(PathBuf::from)
@@ -1052,8 +1097,14 @@ pub fn needs_setup(file: Option<&FileConfig>, config: &Config) -> bool {
 /// a custom provider's key read by its `command:`, its headers' values). Values too short to be keys are dropped by
 /// [`marv_core::Secrets`].
 pub fn configured_secrets(file: Option<&FileConfig>, env: &Env, config: Option<&Config>) -> Vec<String> {
-    const KINDS: [ProviderKind; 5] =
-        [ProviderKind::OpenRouter, ProviderKind::Zai, ProviderKind::Kimi, ProviderKind::DeepSeek, ProviderKind::Qwen];
+    const KINDS: [ProviderKind; 6] = [
+        ProviderKind::OpenRouter,
+        ProviderKind::Zai,
+        ProviderKind::Kimi,
+        ProviderKind::DeepSeek,
+        ProviderKind::Qwen,
+        ProviderKind::Anthropic,
+    ];
     let mut out: Vec<String> = Vec::new();
     for kind in KINDS {
         out.extend(file.and_then(|f| f.key_for(kind)).map(str::to_string));
@@ -1084,7 +1135,8 @@ pub fn provider_option_secrets(option: &ProviderOption) -> Vec<String> {
         | ProviderOption::Zai { api_key, .. }
         | ProviderOption::Kimi { api_key, .. }
         | ProviderOption::DeepSeek { api_key, .. }
-        | ProviderOption::Qwen { api_key, .. } => vec![api_key.clone()],
+        | ProviderOption::Qwen { api_key, .. }
+        | ProviderOption::Anthropic { api_key, .. } => vec![api_key.clone()],
         ProviderOption::Endpoint { endpoint, .. } => {
             endpoint.api_key.iter().cloned().chain(endpoint.headers.iter().map(|(_, v)| v.clone())).collect()
         }
@@ -1262,6 +1314,15 @@ pub fn provider_factory(
             },
             Env::new(),
         ),
+        ProviderOption::Anthropic { api_key, model } => (
+            FileConfig {
+                provider: Some(ProviderKind::Anthropic),
+                anthropic_api_key: Some(api_key),
+                model,
+                ..FileConfig::default()
+            },
+            Env::new(),
+        ),
     };
     config_factory(Config { thinking, reasoning_effort, ..resolve_config(Some(&file), &env) })
 }
@@ -1308,10 +1369,22 @@ mod tests {
             }
         }))
         .unwrap();
-        let env = env(&[("KIMI_API_KEY", "kimi-fake-env-key"), ("ACME_FAKE_KEY", "acme-fake-env-key"), ("PATH", "/usr/bin")]);
+        let env = env(&[
+            ("KIMI_API_KEY", "kimi-fake-env-key"),
+            ("ANTHROPIC_API_KEY", "sk-ant-fake-env-key"),
+            ("ACME_FAKE_KEY", "acme-fake-env-key"),
+            ("PATH", "/usr/bin"),
+        ]);
         let config = resolve_config(Some(&file), &env);
         let got = configured_secrets(Some(&file), &env, Some(&config));
-        for key in ["sk-or-v1-fake-file-key", "zai-fake-file-key", "lit-fake-key-123", "acme-fake-env-key", "kimi-fake-env-key"] {
+        for key in [
+            "sk-or-v1-fake-file-key",
+            "zai-fake-file-key",
+            "lit-fake-key-123",
+            "acme-fake-env-key",
+            "kimi-fake-env-key",
+            "sk-ant-fake-env-key",
+        ] {
             assert!(got.iter().any(|g| g == key), "{key} missing");
         }
         assert!(!got.iter().any(|g| g == "/usr/bin" || g.starts_with("command:")));
@@ -1629,6 +1702,19 @@ mod tests {
         assert!(FileConfig::from_value(&json!({ "compactTailTokens": -1 })).unwrap_err().contains("compactTailTokens"));
     }
 
+    /// #289: `answerCheckpoint` is unset unless the file sets it (the front ends pick the default), 0 turns it off,
+    /// anything but a whole number is a problem.
+    #[test]
+    fn answer_checkpoint_is_read_and_written() {
+        assert_eq!(resolve_config(None, &Env::new()).answer_checkpoint, None);
+        let file = FileConfig::from_value(&json!({ "answerCheckpoint": 0 })).unwrap();
+        assert_eq!(file.to_value()["answerCheckpoint"], json!(0));
+        assert_eq!(resolve_config(Some(&file), &Env::new()).answer_checkpoint, Some(0));
+        for bad in [json!(-1), json!("lots"), json!(2.5)] {
+            assert!(FileConfig::from_value(&json!({ "answerCheckpoint": bad })).unwrap_err().contains("answerCheckpoint"));
+        }
+    }
+
     #[test]
     fn compact_tokens_defaults_to_100k_and_0_or_false_turns_it_off() {
         assert_eq!(resolve_config(None, &Env::new()).compact_tokens, Some(DEFAULT_COMPACT_TOKENS));
@@ -1760,6 +1846,14 @@ mod tests {
                 "QWEN_API_KEY",
                 "https://coding-intl.dashscope.aliyuncs.com/v1",
                 "qwen3.7-plus",
+            ),
+            (
+                ProviderKind::Anthropic,
+                "anthropic",
+                "anthropicApiKey",
+                "ANTHROPIC_API_KEY",
+                "https://api.anthropic.com/v1",
+                "claude-opus-5-5",
             ),
         ] {
             let f = FileConfig::from_value(&json!({"provider": id, field: "file-key", "apiKey": "sk-or"})).unwrap();

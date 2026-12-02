@@ -95,7 +95,7 @@ pub fn parse(raw: &Value) -> Result<BTreeMap<String, CustomProvider>, Vec<String
             Some(v) => match v.as_str().and_then(Wire::parse) {
                 Some(wire) => wire,
                 None => {
-                    problems.push(format!("{at}.wire: expected \"openai-chat\" or \"openai-responses\""));
+                    problems.push(format!("{at}.wire: expected \"openai-chat\", \"openai-responses\" or \"anthropic\""));
                     Wire::OpenAiChat
                 }
             },
@@ -286,7 +286,7 @@ mod tests {
         assert!(err(json!({"openrouter": {"baseUrl": "https://x"}})).contains("providers.openrouter: a name"));
         assert!(err(json!({"a b": {"baseUrl": "https://x"}})).contains("providers.a b"));
         assert!(err(json!({"g": {"baseUrl": "ftp://x"}})).contains("providers.g.baseUrl"));
-        assert!(err(json!({"g": {"baseUrl": "https://x", "wire": "anthropic"}})).contains("providers.g.wire"));
+        assert!(err(json!({"g": {"baseUrl": "https://x", "wire": "claude"}})).contains("providers.g.wire"));
         assert!(err(json!({"g": {"baseUrl": "https://x", "base_url": "https://y"}})).contains("unknown key \"base_url\""));
         assert!(err(json!({"g": {"baseUrl": "https://x", "headers": {"X-A": "a\r\nX-B: b"}}})).contains("headers.X-A"));
         assert!(err(json!({"g": {"baseUrl": "https://x", "key": "env:"}})).contains("providers.g.key"));

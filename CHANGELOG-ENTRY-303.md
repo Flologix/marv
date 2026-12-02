@@ -1,0 +1,4 @@
+### Added
+
+- **Plan mode.** `/mode plan` (or shift+tab) lets Marv read and search but not change anything: the tools that edit files, run commands (bash included), start processes, save memories or start subagents, and MCP tools that aren't read-only, are left out of what the model is offered, not just refused. It explores, then hands you a plan with its new `exit_plan` tool. You pick: approve and run (it carries the plan out in the same turn, with the usual asks), approve and run with yolo (for that turn), or keep planning, typing what to change. An approved plan's list becomes the plan checklist. `/mode default` (or shift+tab again) leaves plan mode. Switching modes changes the tools Marv sends, so the first request after a switch isn't cached.
+- **`marv -p --mode plan`.** A non-interactive run that only plans: the JSON (and stream-json) result carries the plan in `plan`, nothing is carried out, and it exits 0.

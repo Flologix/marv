@@ -72,6 +72,10 @@ pub struct SessionOptions {
     /// conversation without touching the files.
     pub mcp_skip: Vec<String>,
     pub approve: Option<Arc<dyn Approver>>,
+    /// Who `ask_user` asks (#305); None: the tool tells the model there's no one to ask.
+    pub ask: Option<Arc<dyn marv_tools::Asker>>,
+    /// The mode it starts in (#303): `Plan` offers only reading tools and `exit_plan`. Default: `Default`.
+    pub mode: crate::session::SessionMode,
     pub max_steps: Option<u32>,
     /// Offer the plan tool: a checklist the model keeps for a long task (`session.plan()` reads it, each change also
     /// arrives as a tool end's `result.plan`). Default true. Fixed for the session, since it changes the tool list.
@@ -85,6 +89,9 @@ pub struct SessionOptions {
     pub compaction: marv_agent::compact::Version,
     /// `compactTailTokens` (#63): v2's verbatim tail; `None`: the default.
     pub compact_tail_tokens: Option<u64>,
+    /// `answerCheckpoint` (#289): see `SessionInit::answer_checkpoint`. Default 0 (off): a library session, like
+    /// `marv -p`, usually runs unattended, where the nudge to answer the user misleads.
+    pub answer_checkpoint: u32,
     /// The formatter the edit tools run after a change (#67). Default on (detect from the project's config).
     pub formatter: FormatterSetting,
     /// Before a turn's first change, snapshot the project (git commits under a hidden ref,
@@ -112,6 +119,9 @@ pub struct SessionOptions {
     pub thinking: bool,
     /// `reasoningEffort` (#143): how hard an OpenRouter reasoning model reasons; `None`: the model's default.
     pub reasoning_effort: Option<marv_provider::ReasoningEffort>,
+    /// The output style to start with (#310, `marv -p --style`, `"style"` in the config); `None`: `default`. Found among
+    /// the built-in styles and, with the sources, the person's and a trusted project's.
+    pub style: Option<String>,
     pub persist: Store<SessionStore>,
     pub trajectories: Store<TrajectoryStore>,
     pub transcript: Option<TranscriptFn>,
@@ -180,6 +190,8 @@ impl SessionBuilder {
                 mcp_servers: Vec::new(),
                 mcp_skip: Vec::new(),
                 approve: None,
+                ask: None,
+                mode: crate::session::SessionMode::Default,
                 max_steps: None,
                 plan: true,
                 diagnostics: crate::config::Diagnostics::ON,
@@ -187,6 +199,7 @@ impl SessionBuilder {
                 compact_tokens: Some(crate::config::DEFAULT_COMPACT_TOKENS),
                 compaction: marv_agent::compact::Version::V1,
                 compact_tail_tokens: None,
+                answer_checkpoint: 0,
                 formatter: FormatterSetting::Auto,
                 checkpoints: true,
                 mcp_tools: McpToolsSetting::Auto,
@@ -198,6 +211,7 @@ impl SessionBuilder {
                 yolo: true,
                 thinking: false,
                 reasoning_effort: None,
+                style: None,
                 persist: Store::Off,
                 trajectories: Store::Off,
                 transcript: None,
@@ -394,6 +408,8 @@ pub async fn create_session(options: SessionOptions) -> Result<MarvSession, Sess
     init.project_files = project_files;
     init.skills = loaded.skills;
     init.agents = loaded.agents;
+    init.styles = loaded.styles;
+    init.style = options.style;
     init.memory = loaded.memory;
     init.mcp = mcp;
     init.owns_mcp = true;
@@ -407,6 +423,8 @@ pub async fn create_session(options: SessionOptions) -> Result<MarvSession, Sess
     init.secrets = crate::config::configured_secrets(file.as_ref(), &env, None);
     init.secrets.extend(given_key);
     init.approve = options.approve;
+    init.ask = options.ask;
+    init.mode = options.mode;
     init.mesh = options.mesh;
     init.wire_approver = options.wire_approver;
     init.max_steps = options.max_steps;
@@ -415,6 +433,7 @@ pub async fn create_session(options: SessionOptions) -> Result<MarvSession, Sess
     init.checks = options.checks;
     init.compact_tokens = options.compact_tokens;
     (init.compaction, init.compact_tail_tokens) = (options.compaction, options.compact_tail_tokens);
+    init.answer_checkpoint = options.answer_checkpoint;
     init.formatter = options.formatter;
     init.checkpoints = options.checkpoints;
     init.checkpoints_dir = Some(config_dir.join("checkpoints").join(project_key(&root)));
