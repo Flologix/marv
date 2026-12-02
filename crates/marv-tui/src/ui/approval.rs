@@ -26,6 +26,10 @@
 //! open (`escape_cancels: false`): Esc then only closes the view. Every string from the request
 //! goes through `printable()`: a Trojan-Source command must not look like something else.
 //!
+//! marv-rs (#305): a request with `questions` (the model's `ask_user`, `exit_plan`'s choice) comes through the same
+//! queue but is drawn and answered by [`QuestionPicker`] instead of the choices: Enter on the last question answers
+//! `Decision::Answered`, Esc stops like a no.
+//!
 //! The command and text wrap (the full payload is shown); the diff is drawn by `diff_view` (lines
 //! cut, not wrapped, numbered as in the transcript). Each queued request gets a fresh `ApprovalView`
 //! (Marv keyed it by id), so the cursor starts on Yes for every one.
@@ -39,6 +43,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Padding, Widget};
 
 use super::diff_view::{self, DiffOptions};
+use super::question_picker::{PickerOutcome, QuestionPicker};
 use super::select::{Select, SelectItem, wrap_all};
 use super::theme;
 use crate::view::{ApprovalRequest, Decision};
@@ -89,6 +94,8 @@ pub struct ApprovalView {
     files_max: std::cell::Cell<usize>,
     /// The reason being typed after "No, and say why" (#185); None while the choices show.
     pub reason: Option<String>,
+    /// #305: the request asks questions, answered here instead of the choices.
+    pub picker: Option<QuestionPicker>,
 }
 
 impl ApprovalView {
@@ -108,7 +115,9 @@ impl ApprovalView {
             items.push(SelectItem::new(Decision::Declined(String::new()), "No, and say why (Marv carries on)").hint("tab"));
         }
         let window_rows = crossterm::terminal::size().map_or(24, |(_, rows)| rows);
+        let picker = request.questions.clone().map(QuestionPicker::new);
         Self {
+            picker,
             request,
             waiting,
             escape_cancels,
@@ -153,6 +162,9 @@ impl ApprovalView {
     /// Pasted text while the reason is being typed: added on one line (newlines become spaces). False when the
     /// input isn't open, so the paste goes nowhere.
     pub fn paste(&mut self, text: &str) -> bool {
+        if let Some(picker) = &mut self.picker {
+            return picker.paste(text);
+        }
         match self.reason.as_mut() {
             Some(reason) => {
                 push_reason(reason, text);
@@ -163,6 +175,11 @@ impl ApprovalView {
     }
 
     pub fn on_key(&mut self, key: KeyEvent) -> Option<ApprovalOutcome> {
+        if let Some(picker) = self.picker.as_mut().filter(|p| key.code != KeyCode::Esc || p.typing) {
+            return picker
+                .on_key(key)
+                .map(|PickerOutcome::Answered(answers)| ApprovalOutcome::Decide(Decision::Answered(answers)));
+        }
         if key.code == KeyCode::Esc {
             return self.escape_cancels.then_some(ApprovalOutcome::CancelAll);
         }
@@ -229,6 +246,10 @@ impl ApprovalView {
 
     /// The box's content at an inner width of `width`.
     pub fn lines(&self, width: u16) -> Vec<Line<'static>> {
+        if let Some(picker) = &self.picker {
+            // The plan gets at most half the window: the question below it must always fit.
+            return picker.lines(width, (self.window_rows / 2) as usize, self.waiting);
+        }
         let dim = Style::new().fg(theme::DIM);
         let request = &self.request;
         let preview = &request.preview;
@@ -326,9 +347,10 @@ impl ApprovalView {
         let skip = lines.len().saturating_sub(inner.height as usize);
         // What stays pinned at the bottom: the blank line, then the reason block (its question, the input wrapped at
         // this width, the hint) or "Do you want to proceed?" and the choices.
-        let pinned = match &self.reason {
-            Some(_) => 1 + self.reason_lines(inner.width).len(),
-            None => 2 + self.select.items.len(),
+        let pinned = match (&self.picker, &self.reason) {
+            (Some(picker), _) => picker.question_lines(inner.width).len(),
+            (None, Some(_)) => 1 + self.reason_lines(inner.width).len(),
+            (None, None) => 2 + self.select.items.len(),
         };
         let keep_head = lines.len().saturating_sub(pinned + skip);
         let shown = lines[..keep_head].iter().chain(&lines[keep_head + skip..]);
@@ -353,6 +375,7 @@ mod tests {
     fn edit() -> ApprovalRequest {
         let line = |kind, text: &str| DiffLine { kind, text: text.into(), old_line: None, new_line: None };
         ApprovalRequest {
+            questions: None,
             reason: true,
             tool: "edit_file".into(),
             label: "src/greet.ts".into(),
@@ -377,6 +400,7 @@ mod tests {
 
     fn command() -> ApprovalRequest {
         ApprovalRequest {
+            questions: None,
             reason: true,
             tool: "bash".into(),
             label: "bun test".into(),
@@ -435,6 +459,7 @@ mod tests {
     fn a_mesh_wire_request_shows_the_whole_wire_and_yes_or_no_only() {
         // What marv-session's `mesh::wire_approval` sends for `worker-1`'s first send to the parent.
         let wire = ApprovalRequest {
+            questions: None,
             reason: false,
             tool: "mesh_wire".into(),
             label: "Wire worker-1 -> agent.parent.inbox (send)".into(),
@@ -473,6 +498,7 @@ mod tests {
     fn a_call_needing_a_new_wire_is_one_prompt_answered_yes_wire_it_or_no() {
         // What marv-session's `mesh::call_wire_approval` sends for `worker-1`'s first send to the parent.
         let call = ApprovalRequest {
+            questions: None,
             reason: false,
             tool: MESH_WIRE_CALL.into(),
             label: "Wire worker-1 -> agent.parent.inbox (send)".into(),
@@ -734,6 +760,7 @@ mod tests {
             more: 0,
         };
         ApprovalRequest {
+            questions: None,
             reason: false,
             tool: "undo".into(),
             label: "turn 3".into(),

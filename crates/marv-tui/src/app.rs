@@ -1511,7 +1511,9 @@ impl App {
             // just before its prompt is drawn, and must not be left waiting on a stopped run. With a subagent's view
             // open, Esc only closes it (the run carries on).
             KeyCode::Esc => {
-                if self.viewing.is_some() {
+                if self.approval.as_ref().is_some_and(|(_, view)| view.picker.as_ref().is_some_and(|p| p.typing)) {
+                    // #305: an answer being typed at a question: Esc only leaves its input (the picker takes it).
+                } else if self.viewing.is_some() {
                     self.open_view(None);
                 } else if self.busy() {
                     self.cancel_all();
@@ -2478,6 +2480,7 @@ mod tests {
 
     fn write_request(path: &str, agent: Option<&str>) -> ApprovalRequest {
         ApprovalRequest {
+            questions: None,
             reason: true,
             tool: "write_file".into(),
             label: path.into(),
@@ -3203,6 +3206,47 @@ mod tests {
         h.events([UiEvent::ApprovalWithdrawn(ApprovalId(2)), UiEvent::ApprovalWithdrawn(ApprovalId(9))]);
         assert!(!h.frame().contains("Do you want to proceed?"));
         assert!(h.calls().iter().all(|c| !matches!(c, Call::Answer(..))), "nothing was answered");
+    }
+
+    fn question_request(labels: &[&str]) -> ApprovalRequest {
+        let options =
+            labels.iter().map(|l| crate::view::QuestionOption { label: l.to_string(), description: String::new() }).collect();
+        let question =
+            crate::view::Question { question: "Which database?".into(), header: "Database".into(), options, multi_select: false };
+        ApprovalRequest {
+            questions: Some(crate::view::QuestionSet { questions: vec![question], plan: None }),
+            once: true,
+            must_ask: true,
+            ..write_request("x", None)
+        }
+    }
+
+    /// #305: the model's question shows as a picker in the prompt's place; the pick reaches the engine as the answer.
+    /// Esc while typing an answer of one's own only leaves the input; Esc at the picker stops, like a no.
+    #[test]
+    fn a_question_is_answered_from_the_picker() {
+        let mut h = harness();
+        h.typed("set up storage");
+        h.events([UiEvent::Approval { id: ApprovalId(1), request: question_request(&["Postgres", "SQLite"]) }]);
+        let frame = h.frame();
+        assert!(frame.contains("Which database?") && frame.contains("2. SQLite") && frame.contains("3. Other"), "{frame}");
+        assert!(!frame.contains("Do you want to proceed?") && !frame.contains("Type a message"), "{frame}");
+        h.arm();
+        h.key(DOWN);
+        h.key(ENTER);
+        assert_eq!(h.calls().last(), Some(&Call::Answer(1, Decision::Answered(vec![vec!["SQLite".into()]]))));
+        assert!(!h.frame().contains("Which database?"));
+
+        h.events([UiEvent::Approval { id: ApprovalId(2), request: question_request(&["Postgres", "SQLite"]) }]);
+        h.arm();
+        for c in "redis".chars() {
+            h.key(KeyCode::Char(c));
+        }
+        h.key(ESC);
+        assert!(h.frame().contains("Other: redis"), "Esc left the input, the picker stays");
+        assert!(!h.calls().iter().any(|c| matches!(c, Call::Answer(2, _))));
+        h.key(ESC);
+        assert!(h.calls().contains(&Call::Answer(2, Decision::No)), "{:?}", h.calls());
     }
 
     #[test]

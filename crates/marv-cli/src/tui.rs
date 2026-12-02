@@ -137,6 +137,7 @@ pub fn approval_request(request: &marv_tools::ApprovalRequest) -> view::Approval
     };
     view::ApprovalRequest {
         reason: request.reason,
+        questions: None,
         tool: request.tool.clone(),
         label: request.label.clone(),
         preview: view::Preview {
@@ -775,7 +776,9 @@ struct Ask {
     id: u64,
     /// Herdr's message: the asking subagent and the request's label.
     message: String,
-    answer: oneshot::Sender<marv_tools::Decision>,
+    /// The App's answer as it gave it: an approval maps it to a `marv_tools::Decision`, a question (#305) reads the
+    /// answers out of it.
+    answer: oneshot::Sender<view::Decision>,
 }
 
 /// What the bridge has handed out and not yet seen finish: approvals and work. Herdr's state follows it.
@@ -854,7 +857,7 @@ impl Activity {
         self.report();
     }
 
-    fn answer(&self, id: u64, decision: marv_tools::Decision) {
+    fn answer(&self, id: u64, decision: view::Decision) {
         let ask = {
             let mut asks = self.asks.lock().unwrap_or_else(|e| e.into_inner());
             asks.iter().position(|a| a.id == id).map(|i| asks.remove(i))
@@ -914,12 +917,73 @@ impl marv_tools::Approver for TuiApprover {
         activity.report();
         activity.emit(UiEvent::Approval { id: ApprovalId(id), request: approval_request(&request) });
         // The App gone (its queue dropped) answers no, like a stopped run.
-        receive.await.unwrap_or(marv_tools::Decision::No)
+        decision(receive.await.unwrap_or(view::Decision::No))
+    }
+}
+
+/// The session's asker (#305): the model's questions go to the App's approval queue (as a request with `questions`,
+/// shown as a picker) and wait for the person's answers. `exit_plan`'s plan goes into the transcript first, whole.
+pub struct TuiAsker(pub Arc<Activity>);
+
+#[async_trait]
+impl marv_tools::Asker for TuiAsker {
+    async fn ask(&self, request: marv_tools::AskRequest) -> marv_tools::AskAnswer {
+        let activity = &self.0;
+        if let Some(plan) = &request.plan {
+            activity.emit(UiEvent::Message(view::Message { markdown: true, ..message(Role::Assistant, plan.clone()) }));
+        }
+        let id = activity.next.fetch_add(1, Ordering::SeqCst);
+        let (send, receive) = oneshot::channel();
+        let header = request.questions.first().map(|q| q.header.clone()).unwrap_or_default();
+        let message = if request.plan.is_some() { "a plan to approve".to_string() } else { format!("a question: {header}") };
+        activity.asks.lock().unwrap_or_else(|e| e.into_inner()).push(Ask { id, message, answer: send });
+        let _forget = Forget(activity, id);
+        activity.report();
+        activity.emit(UiEvent::Approval { id: ApprovalId(id), request: question_request(&request) });
+        match receive.await {
+            Ok(view::Decision::Answered(answers)) => marv_tools::AskAnswer::Answered(answers),
+            // Esc, a stopped turn, or the App gone.
+            _ => marv_tools::AskAnswer::Dismissed,
+        }
+    }
+}
+
+/// The view's request for questions (#305): no scope (nothing is remembered), the picker in place of the choices.
+fn question_request(request: &marv_tools::AskRequest) -> view::ApprovalRequest {
+    let questions = request
+        .questions
+        .iter()
+        .map(|q| view::Question {
+            question: q.question.clone(),
+            header: q.header.clone(),
+            options: q
+                .options
+                .iter()
+                .map(|o| view::QuestionOption { label: o.label.clone(), description: o.description.clone() })
+                .collect(),
+            multi_select: q.multi_select,
+        })
+        .collect();
+    let tool = if request.plan.is_some() { "exit_plan" } else { "ask_user" };
+    view::ApprovalRequest {
+        tool: tool.into(),
+        label: request.questions.first().map(|q| q.header.clone()).unwrap_or_default(),
+        preview: view::Preview::default(),
+        scope: view::Scope { key: tool.into(), description: "this question".into() },
+        agent: None,
+        network: false,
+        once: true,
+        must_ask: true,
+        door: None,
+        reason: false,
+        questions: Some(view::QuestionSet { questions, plan: request.plan.clone() }),
     }
 }
 
 fn decision(d: view::Decision) -> marv_tools::Decision {
     match d {
+        // An approval is never answered with answers: the App sends those only for a question (#305).
+        view::Decision::Answered(_) => marv_tools::Decision::No,
         view::Decision::Yes => marv_tools::Decision::Yes,
         view::Decision::Always => marv_tools::Decision::Always,
         view::Decision::No => marv_tools::Decision::No,
@@ -1138,6 +1202,7 @@ impl Bridge {
         // The CLI started them, so the CLI closes them (on the way out).
         init.owns_mcp = false;
         init.approve = Some(Arc::new(TuiApprover(activity.clone())));
+        init.ask = Some(Arc::new(TuiAsker(activity.clone())));
         init.mesh = s.mesh.clone();
         // #124: the TUI's session can be on the radio; the first conversation offers radio_tx if the user's own
         // config has the radio on (the radio itself joins once the door is open: `set_radio`).
@@ -2951,7 +3016,7 @@ impl SessionPort for Port {
     }
 
     fn answer(&self, id: ApprovalId, d: view::Decision) {
-        self.0.activity.answer(id.0, decision(d));
+        self.0.activity.answer(id.0, d);
     }
 
     fn stop_suggesting(&self) {

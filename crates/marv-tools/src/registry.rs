@@ -83,6 +83,7 @@ pub fn builtin_tools() -> &'static [ToolRef] {
             Arc::new(crate::process::ProcessTool),
             Arc::new(crate::memory::Memory),
             Arc::new(crate::plan::Plan),
+            Arc::new(crate::ask_user::AskUser),
             Arc::new(crate::agent::Agent),
             Arc::new(crate::recall::Recall),
         ]
@@ -884,15 +885,17 @@ mod tests {
                 "process",
                 "memory",
                 "plan",
+                // marv-rs #305.
+                "ask_user",
                 "agent",
                 // marv-rs, after Marv #63: last, always offered.
                 "recall"
             ]
         );
         assert!(!tool_specs_for(false, true, true).iter().any(|s| s.name == "skill"));
-        assert_eq!(tool_specs_for(true, true, true).len(), 14);
+        assert_eq!(tool_specs_for(true, true, true).len(), 15);
         assert!(!tool_specs_for(true, false, true).iter().any(|s| s.name == "plan"));
-        assert_eq!(tool_specs_for(true, false, true).len(), 13);
+        assert_eq!(tool_specs_for(true, false, true).len(), 14);
         // github only where it's offered (#47), the same values every time (cache).
         assert!(!tool_specs_for(true, true, false).iter().any(|s| s.name == "github"));
         assert_eq!(tool_specs_for(true, true, true), tool_specs_for(true, true, true));
@@ -1078,6 +1081,11 @@ mod tests {
             ("memory", json!({"action": "add", "scope": "project", "text": "t"})),
             ("memory", json!({"action": "remove", "scope": "personal", "text": "t"})),
             ("plan", json!({"items": []})),
+            (
+                "ask_user",
+                json!({"questions": [{"question": "q?", "header": "h", "options": [
+                {"label": "a", "description": "a"}, {"label": "b", "description": "b"}]}]}),
+            ),
             ("agent", json!({"description": "d", "prompt": "p"})),
             ("recall", json!({"query": "q"})),
             ("recall", json!({"page": 1})),

@@ -112,6 +112,12 @@ pub struct Cli {
     #[arg(long = "time-limit", value_name = "SECONDS")]
     pub time_limit: Option<u64>,
 
+    /// In -p: answers for the model's questions (ask_user), as a JSON object keyed by each question's text, e.g.
+    /// {"Which database?": "SQLite"} (a list for several picks). Without it, -p refuses the questions and the model
+    /// decides itself.
+    #[arg(long = "answers", value_name = "FILE")]
+    pub answers: Option<std::path::PathBuf>,
+
     /// Steps before the turn stops (0 never stops; default: your config's maxSteps).
     #[arg(long = "max-steps", value_name = "N")]
     pub max_steps: Option<u32>,

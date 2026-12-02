@@ -199,6 +199,33 @@ pub struct ApprovalRequest {
     pub door: Option<marv_core::Door>,
     /// #185: the prompt offers "No, and say why": a model's tool call, whose result the reason becomes.
     pub reason: bool,
+    /// #305: not a yes or no but questions for the person (`ask_user`, and `exit_plan`'s choice): the panel shows a
+    /// picker, answered with [`Decision::Answered`] (or `No` when dismissed).
+    pub questions: Option<QuestionSet>,
+}
+
+/// One choice of a [`Question`] (#305).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuestionOption {
+    pub label: String,
+    pub description: String,
+}
+
+/// One question the model asks (#305). The picker adds an "Other" row of its own for a typed answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Question {
+    pub question: String,
+    /// A short tag shown above it.
+    pub header: String,
+    pub options: Vec<QuestionOption>,
+    pub multi_select: bool,
+}
+
+/// The questions of one ask (#305), and the plan they're about (`exit_plan`, #303), shown above them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuestionSet {
+    pub questions: Vec<Question>,
+    pub plan: Option<String>,
 }
 
 /// Identifies one pending approval so the answer reaches the right waiter (parallel subagents can
@@ -218,6 +245,8 @@ pub enum Decision {
     /// Don't, and tell the model why (#185): the call's result gives the reason, as typed, and the turn goes on.
     /// Never a yes. (In the approval's choices it's the empty-reason item that opens the reason input.)
     Declined(String),
+    /// #305: the answers to a [`QuestionSet`], one list per question (the labels picked, or the text typed in "Other").
+    Answered(Vec<Vec<String>>),
 }
 
 // ---------------------------------------------------------------------------------------------

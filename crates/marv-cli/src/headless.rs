@@ -26,6 +26,10 @@
 //! tainted egress also needs `--approve-tainted`, a protected-path write `--approve-protected`. Without them the call
 //! is refused like any other (listed in `refused`, exit 3) with a stderr line naming the flag. Subagents reach the
 //! same [`ScopeApprover`], so the same rule holds for them.
+//! marv-rs (#305): the model's questions (`ask_user`) have nobody to answer them here. Without `--answers` they're
+//! refused with a readable error (the model decides itself and says what it assumed); `--answers <file.json>` answers
+//! them from a JSON object keyed by each question's text ([`HeadlessAsker`]), and a question the file doesn't cover is
+//! refused the same way. Nothing ever waits for a person.
 //! A mesh message never starts a turn here (`mesh.wake`, #78, is the TUI's): the one turn reads what's in the inbox
 //! when it starts and between steps, and anything later waits for whoever runs the next one.
 //!
@@ -117,6 +121,67 @@ impl Approver for ScopeApprover {
             return Decision::Unavailable;
         }
         Decision::Yes
+    }
+}
+
+/// `marv -p`'s answers to the model's questions (#305): `--answers <file.json>`, `{"<question>": "<answer>" | [..]}`,
+/// or none. It never waits: a question it has no answer for is refused at once.
+#[derive(Debug, Clone, Default)]
+pub struct HeadlessAsker {
+    /// By question text (trimmed); each a list (one answer, or several picks).
+    pub answers: Option<std::collections::HashMap<String, Vec<String>>>,
+}
+
+impl HeadlessAsker {
+    /// Reads `--answers`' file. A string value is one answer; a list, several (a multi-select); anything else, or a
+    /// file that isn't a JSON object, is an error before anything runs (exit 1).
+    pub fn from_file(path: &std::path::Path) -> Result<Self, String> {
+        let shown = path.display();
+        let text = std::fs::read_to_string(path).map_err(|e| format!("--answers {shown}: {e}"))?;
+        let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("--answers {shown}: not JSON ({e})"))?;
+        let serde_json::Value::Object(map) = value else {
+            return Err(format!("--answers {shown}: expected a JSON object keyed by question text"));
+        };
+        let mut answers = std::collections::HashMap::new();
+        for (question, answer) in map {
+            let list = match answer {
+                serde_json::Value::String(one) => vec![one],
+                serde_json::Value::Array(items) => items
+                    .into_iter()
+                    .map(|item| item.as_str().map(str::to_string))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| format!("--answers {shown}: \"{question}\": a list of strings expected"))?,
+                _ => return Err(format!("--answers {shown}: \"{question}\": a string or a list of strings expected")),
+            };
+            answers.insert(question.trim().to_string(), list);
+        }
+        Ok(Self { answers: Some(answers) })
+    }
+}
+
+#[async_trait]
+impl marv_tools::Asker for HeadlessAsker {
+    async fn ask(&self, request: marv_tools::AskRequest) -> marv_tools::AskAnswer {
+        use marv_tools::AskAnswer;
+        let no_one = marv_tools::ask_user::NO_ONE_TO_ASK;
+        let Some(answers) = &self.answers else {
+            return AskAnswer::Unavailable(format!(
+                "{no_one}: this is an unattended run (marv -p, without --answers). Decide yourself and say what you assumed."
+            ));
+        };
+        let mut out = Vec::new();
+        for q in &request.questions {
+            match answers.get(q.question.trim()) {
+                Some(answer) => out.push(answer.clone()),
+                None => {
+                    return AskAnswer::Unavailable(format!(
+                        "{no_one}: marv -p's --answers file has no answer for \"{}\". Decide yourself and say what you assumed.",
+                        q.question.trim()
+                    ));
+                }
+            }
+        }
+        AskAnswer::Answered(out)
     }
 }
 
@@ -437,6 +502,8 @@ pub struct HeadlessOptions {
     pub trust_project: bool,
     /// `--time-limit`: seconds for the whole run.
     pub time_limit: Option<u64>,
+    /// `--answers`: a JSON file of answers to the model's questions (#305).
+    pub answers: Option<std::path::PathBuf>,
 }
 
 /// Runs one headless turn and writes the result to stdout. Returns the exit code.
@@ -459,6 +526,16 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
             eprintln!("{e}");
             return ExitCode::Error;
         }
+    };
+    let asker = match &options.answers {
+        Some(path) => match HeadlessAsker::from_file(path) {
+            Ok(asker) => asker,
+            Err(e) => {
+                eprintln!("marv: {}", printable(&e));
+                return ExitCode::Error;
+            }
+        },
+        None => HeadlessAsker::default(),
     };
     // The real environment only (docs/SECURITY.md): never a project's .env.
     let mut env: Env = std::env::vars().collect();
@@ -594,6 +671,8 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
     if let Some(approve) = approve {
         builder = builder.approve(approve);
     }
+    // Always one: without --answers it refuses each question with why, so the model doesn't stop to wait.
+    builder.options.ask = Some(Arc::new(asker));
     // gh with the user's login, when it's there (MARV_GITHUB=off hides it): reads run, writes need --approve github.
     // Asked here, before the mesh starts: another Marv lists this one once its main agent's plug is bound, and gh
     // auth status can take up to 2 s. No host_commands: nobody approves each command here (#52).

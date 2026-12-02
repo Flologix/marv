@@ -386,6 +386,9 @@ pub struct SessionInit {
     /// Asked for every call that needs a yes; without it only what yolo vouches for runs. Wrapped by the session
     /// (`SessionApprover`): "always" scopes, `must_ask`, a stop answers "no".
     pub approve: Option<Arc<dyn Approver>>,
+    /// Who `ask_user` asks (#305): the TUI's picker, `marv -p --answers`. Given to the main agent in a turn the person
+    /// started, never to a subagent or a woken or radio turn. None: the tool says there's no one to ask.
+    pub ask: Option<Arc<dyn marv_tools::Asker>>,
     /// The main agent's step limit (default 25; 0 never asks and never stops it). Subagents keep their own 50.
     pub max_steps: Option<u32>,
     /// Offer the plan tool (#15): a checklist the main agent keeps for a long task. Default true. Fixed for the
@@ -517,6 +520,7 @@ impl SessionInit {
             files_anywhere: false,
             secrets: Vec::new(),
             approve: None,
+            ask: None,
             max_steps: None,
             plan: true,
             diagnostics: Diagnostics::ON,
@@ -2087,6 +2091,10 @@ impl MarvSession {
             marv_tools::CallMode::Person
         };
         debug_assert_eq!(ctx.mode.auto_approval(), !unattended);
+        // #305: only a turn the person started can put a question to them.
+        if matches!(ctx.mode, marv_tools::CallMode::Person | marv_tools::CallMode::Headless) {
+            ctx.asker = init.ask.clone();
+        }
         ctx.skills = self.inner.skills.clone();
         ctx.memory = init.memory.as_ref().map(|(paths, _)| paths.for_tools());
         // The session's id now (a resume changes it): its cut outputs are saved, and readable, there (#61).
