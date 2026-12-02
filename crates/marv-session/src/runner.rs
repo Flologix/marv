@@ -78,6 +78,35 @@ pub fn tool_run_from(outcome: ToolOutcome, note: Option<&str>) -> ToolRun {
     ToolRun { result: core, label, declined, provenance, changed, approval, door, invalid, display: Some(Arc::new(display)) }
 }
 
+/// A turn's tool set after a mid-turn mode change (#303: plan mode approved through `exit_plan`): the specs the loop
+/// sends from its next request (taken once, `AgentOptions::retool`), the tools the runner runs from now on, and whether
+/// the person chose yolo for the rest of the turn.
+#[derive(Default)]
+pub struct Retool(Mutex<RetoolState>);
+
+#[derive(Default)]
+struct RetoolState {
+    specs: Option<Vec<marv_core::ToolSpec>>,
+    tools: Option<Arc<Vec<ToolRef>>>,
+    yolo: bool,
+}
+
+impl Retool {
+    pub fn set(&self, specs: Vec<marv_core::ToolSpec>, tools: Arc<Vec<ToolRef>>, yolo: bool) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = RetoolState { specs: Some(specs), tools: Some(tools), yolo };
+    }
+    /// The new specs, once: the loop sends them from its next request on.
+    pub fn take_specs(&self) -> Option<Vec<marv_core::ToolSpec>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).specs.take()
+    }
+    fn tools(&self) -> Option<Arc<Vec<ToolRef>>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).tools.clone()
+    }
+    fn yolo(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).yolo
+    }
+}
+
 /// The loop's tool runner for one turn (main agent or subagent).
 pub struct SessionToolRunner {
     /// The turn's context: root, approver ([`SessionApprover`]), sandbox, yolo, taint, agent host, before_change.
@@ -89,11 +118,18 @@ pub struct SessionToolRunner {
     /// Nested instruction files this agent's conversation has had (#62): a read_file, edit_file or write_file result
     /// in a folder with its own `AGENTS.md` gets it as a note, once. None: never.
     pub nested: Option<Arc<crate::instructions::NestedInstructions>>,
+    /// The main agent's tool set after plan mode is approved mid-turn (#303). None: `tools` for the whole turn.
+    pub retool: Option<Arc<Retool>>,
 }
 
 impl SessionToolRunner {
     pub fn new(ctx: ToolContext, tools: Arc<Vec<ToolRef>>) -> Self {
-        Self { ctx, tools, rewritten: Mutex::default(), nested: None }
+        Self { ctx, tools, rewritten: Mutex::default(), nested: None, retool: None }
+    }
+
+    /// What it runs now: the turn's tools, or the set plan mode's approval put in their place (#303).
+    fn tools(&self) -> Arc<Vec<ToolRef>> {
+        self.retool.as_ref().and_then(|r| r.tools()).unwrap_or_else(|| self.tools.clone())
     }
 
     /// The nested instruction files' note for a read_file, edit_file or write_file that worked (#62). The path is
@@ -121,26 +157,35 @@ impl SessionToolRunner {
 impl ToolRunner for SessionToolRunner {
     fn kind(&self, call: &ToolCall) -> ToolKind {
         // An unknown tool fails at once; Execute keeps it out of a concurrent group.
-        self.tools.iter().find(|t| t.name() == call.name).map_or(ToolKind::Execute, |t| t.kind())
+        self.tools().iter().find(|t| t.name() == call.name).map_or(ToolKind::Execute, |t| t.kind())
     }
 
     /// A read runs with its neighbours (#58), unless this call asks (the github tool's writes, Marv #47): approvals
     /// come one at a time, and a "no" stops the calls behind it, as in Marv.
     fn concurrent(&self, call: &ToolCall) -> bool {
-        let tool = self.tools.iter().find(|t| t.name() == call.name);
+        let tools = self.tools();
+        let tool = tools.iter().find(|t| t.name() == call.name);
         let asks = tool.is_some_and(|t| {
             let raw = serde_json::from_str(if call.arguments.is_empty() { "{}" } else { &call.arguments });
             // Judged on the arguments `run_tool` will parse: repaired against the schema (#65).
             let raw = raw.ok().map(|raw| marv_tools::schema_repaired(t.as_ref(), raw).0);
             raw.and_then(|raw| t.parse(raw).ok()).is_some_and(|input| t.needs_approval(input.as_ref(), &self.ctx) == Some(true))
         });
-        (self.kind(call) == ToolKind::Read && !asks) || marv_tools::is_parallel_call(call, &self.tools)
+        (self.kind(call) == ToolKind::Read && !asks) || marv_tools::is_parallel_call(call, &tools)
     }
 
     async fn run(&self, call: ToolCall, cancel: CancellationToken) -> Result<ToolRun, MarvError> {
         let mut ctx = self.ctx.clone();
         ctx.cancel = cancel;
-        let outcome = marv_tools::run_tool(&call, &ctx, &self.tools).await;
+        // #303: the plan was approved with yolo: the rest of the turn runs as in yolo (a turn the person started).
+        if self.retool.as_ref().is_some_and(|r| r.yolo()) {
+            ctx.yolo = ctx.mode.auto_approval();
+        }
+        // Plan mode ended mid-turn: `exit_plan` goes with it.
+        if self.retool.as_ref().is_some_and(|r| r.tools().is_some()) {
+            ctx.plan_mode = None;
+        }
+        let outcome = marv_tools::run_tool(&call, &ctx, &self.tools()).await;
         let mut note = self.rewritten.lock().unwrap_or_else(|e| e.into_inner()).remove(&call.id);
         if let Some(nested) = self.nested_note(&call, &outcome) {
             note = Some(match note {
