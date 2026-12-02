@@ -34,6 +34,7 @@ Marv is written in Rust and ships as one static binary. Nothing else runs it: no
 - **Plan mode.** `/mode plan` (or shift+tab) lets Marv read and search but not change anything: the tools that edit files, run commands or save memories aren't even offered to the model. It explores, then shows you a plan. Approve it and Marv carries it out right away (with the usual asks, or with yolo for that turn), its steps becoming the plan checklist; or keep planning and say what to change. `marv -p --mode plan` prints the plan in its JSON result and runs nothing.
 - **A plan for long tasks.** For a task of four or more steps (or a request with several asks in one paragraph), the model writes a checklist with its `plan` tool and ticks it off as it works, updating it alongside its other tool calls rather than in requests of its own. Marv pins it above the prompt (`Plan 2/5`, the current item highlighted) until every item is done, saves it with the session, and hands it back to the model after the conversation is compacted.
 - **Undo a turn.** Before a turn's first change Marv snapshots the project's files, and `/undo` shows what that turn changed (each file's diff) and, on a yes, puts those files back: edits, new files and deleted ones, whether a tool or a `bash` command made them. Your branch, index and stash are never touched. See [Undo](#undo).
+- **Rewind and fork.** `/rewind` (or Esc twice at an empty prompt) goes back to one of your earlier messages: the conversation, the files, or both, with the message back in the prompt to edit. The conversation you left is kept as a session of its own; `/fork` copies the session to try another approach. See [Rewind](#rewind).
 - **No dead stops.** After 25 steps without finishing, Marv asks whether to keep going instead of giving up. Raise the interval with `/steps 40` (or `maxSteps` in the config), or turn the asking off with `/steps off` (subagents still stop at their own 50).
 - **Cost tracking.** OpenRouter's actual charge per request, plus context and cache use, in the status bar; `/cost` for the breakdown, per model when the session used more than one (a `/model` switch, a subagent's own model).
 - **Herdr aware.** Run Marv in a [Herdr](https://herdr.dev) pane and Herdr's sidebar shows whether it's working, waiting for your approval, or done, with nothing to set up. There the model also gets a `herdr` tool: it lists and reads panes without asking (what it reads counts as untrusted), asks before focusing or renaming a pane or typing a prompt into an idle agent's pane, and asks every time before running a command in a new pane or starting a worker (another Marv, or an agent such as Claude Code or Codex, optionally in its own git worktree). `/peers` lists the panes it opened.
@@ -202,11 +203,14 @@ Sandboxed reads, edits and test runs go ahead on their own; a commit, the networ
 | `/yolo` | Run edits and sandboxed commands without asking (`/yolo on`, `/yolo off`) |
 | `/mode` | Plan mode: explore read-only, then approve a plan before any change (`/mode plan`, `/mode default`; shift+tab switches) |
 | `/permissions` | What Marv may do without asking: this session's "always" answers, pre-approved scopes, yolo, the sandbox and doors, and what's saved in your config |
+| `/add-dir` | Work in another folder too (`/add-dir ../other-repo`): Marv reads and changes files there, asked like the project's, and sandboxed commands can write there; saved for this project. `/add-dir` alone lists them, `/remove-dir <path>` drops one, and `marv --add-dir <path>` adds one at the start. Secret folders, the home folder and `/` are refused |
 | `/processes` | List the background processes Marv started (dev servers, watchers); `/processes stop <name>` stops one |
 | `/good`, `/bad` | Rate the last turn, with an optional note (`/bad edited the wrong file`) |
 | `/label` | Tag the last turn (`/label refactor, tests`) |
 | `/mcp` | Show MCP servers and their tools; `/mcp add <package \| URL \| repo>` adds one, `/mcp search <words>` finds one, `/mcp remove <name>` takes yours out, `/mcp trust` starts the project's, `/mcp login <name>` logs in to a remote server (OAuth), `/mcp logout <name>` forgets the login |
 | `/undo` | Show what the last turn changed and, on a yes, put those files back; again for the turn before ([Undo](#undo)) |
+| `/rewind` | Go back to one of your earlier messages: the conversation, the files, or both, then edit the message (also Esc Esc at an empty prompt; [Rewind](#rewind)) |
+| `/fork [title]` | Carry on in a copy of this session; the original stays for `/resume` |
 | `/checkpoints` | Show or set the snapshots `/undo` needs (`/checkpoints on`, `/checkpoints off`) |
 | `/diagnostics` | Show or set the checkers after edits, tsc, cargo check and pyright (`/diagnostics on`, `/diagnostics off`, one language: `/diagnostics rust off`; `/diagnostics clear` deletes this project's check cache) |
 | `/checks` | List the project's checks and their last result (`/checks on`, `/checks off`) |
@@ -222,6 +226,8 @@ Sandboxed reads, edits and test runs go ahead on their own; a commit, the networ
 | `/exit` | Quit |
 
 Type `/` to open the command menu: ↑/↓ to choose, Enter to run, Tab or → to complete. Or press ctrl+k for the command palette: it opens over what you've typed (Esc brings it back) and while a reply streams, searches commands, skills, settings and keys by name and description, and shows each setting's current value (`Yolo: off`, `Model: …`): Enter on a toggle flips it as its command would.
+
+Type `@` to pick a file or folder from the project (fuzzy search, `.gitignore` respected): Tab or Enter puts `@src/app.rs` in your message, and sending it attaches the file with line numbers (a folder as a list of what's in it), so the model doesn't spend a step finding and reading it. Big files are attached in part, and secrets like `.env` and anything outside the project aren't attached. `marv -p "explain @src/app.rs"` attaches the same way.
 
 ### Keys
 
@@ -452,6 +458,10 @@ Every turn that changes files gets two snapshots: one just before its first chan
 
 What `/undo` can't put back: files git ignores (`.env`, `node_modules/`, build output; they're listed as "not restored"), anything outside the project folder, and anything a command did outside files (a database, a server, a push). Changes you make yourself while a turn runs count as that turn's. A repository's clean filters (git-lfs) run when Marv snapshots, as they do on your `git status`. At a session's first turn, refs older than 14 days beyond the 20 newest sessions are deleted; git's own gc collects their objects later. `/checkpoints off` (config `checkpoints`) turns it all off.
 
+## Rewind
+
+`/rewind` (or Esc twice at an empty prompt, when nothing is running) lists your earlier messages, newest first. Pick one, then choose: restore the conversation and files, the conversation only, or the files only. The files go back as they were before that message, through the same snapshots `/undo` uses (every later turn's changes undone, newest first); when a snapshot they need is missing (a failed checkpoint, `/checkpoints off`), Marv says so and offers the conversation only. Restoring the conversation cuts it to just before that message and puts the message back in the prompt to edit. The conversation you left isn't lost: it's saved as a session of its own, "… (before rewind)", which `/resume` lists. You can't rewind past a compaction. `/fork [title]` copies the session and carries on in the copy, leaving the original as it was. Like a compaction, a rewind makes the next request start the prompt cache over from the cut.
+
 ## The mesh: talking to other agents
 
 Marv's agents are sandboxed: no network, and every process ends with its command. So two agents can't talk to each other, or to your other tools, unless you wire them. The mesh is how: each Marv runs a **switchboard** outside every sandbox, agents reach it through a **plug** (a Unix socket mounted into their sandbox, so it works with no network), and services they can reach are **receptacles**, such as another agent's inbox. Nothing is live until it's wired.
@@ -603,6 +613,7 @@ Two kinds of call ask a person every time, even in yolo, so `--approve` alone do
 | `--approve <name>` | Auto-approve calls in this scope (repeatable) |
 | `--approve-tainted` | Also approve egress in those scopes after the session read untrusted content |
 | `--approve-protected` | Also approve writes to protected paths (with `--approve files`) |
+| `--add-dir <path>` | Work in this folder too (repeatable): its files change as the project's do, and sandboxed commands can write there. Not saved |
 | `--answers <file.json>` | Answers to the model's questions (`ask_user`), keyed by question text: `{"Which database?": "SQLite"}`; without it they're refused and the model decides itself |
 | `--mode plan` | Plan only: Marv explores read-only and hands in a plan (in the JSON result's `plan`) without changing anything |
 | `--max-steps <N>` | Steps before the turn stops (`0` never stops) |

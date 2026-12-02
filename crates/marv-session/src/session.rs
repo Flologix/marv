@@ -78,6 +78,9 @@ use crate::trajectory::{AgentRecorder, CheckStatus, Trajectory, TrajectoryRecord
 use crate::types::{Message, Role};
 use crate::usage::{Prices, Totals, add_model_usage};
 
+pub mod rewind;
+use rewind::RewindPoint;
+
 /// Saved this long after a turn ends (and again on flush), so a burst of turns is one write.
 pub const SAVE_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
 pub const BUSY: &str = "Marv is working on a turn: wait for it to end, or interrupt() it, first.";
@@ -105,7 +108,8 @@ pub enum TurnStatus {
 /// write tools, bash, process, memory, the agent tool, MCP tools that aren't read-only, the mesh and the doors); it
 /// hands in a plan with `exit_plan`, which only plan mode offers. Switching changes the tool list, so the next request
 /// misses the prompt cache once (the system prompt stays the same bytes: the mode is told in the user message).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SessionMode {
     #[default]
     Default,
@@ -335,6 +339,12 @@ pub enum SessionEvent {
     Notice {
         text: String,
     },
+    /// #306: what the person's `@`-mentions attached to their message (`crate::mentions`), right after the message
+    /// goes in: the client shows [`crate::mentions::Attachments::line`] under it. Paths as the person typed or the
+    /// project names them: draw them through `printable()`.
+    Attached {
+        items: Vec<crate::mentions::Attached>,
+    },
     /// Always last, exactly once, however the turn ended.
     TurnEnd {
         turn: String,
@@ -425,6 +435,12 @@ pub struct SessionInit {
     pub deadline: Option<std::time::Instant>,
     /// `marv -p --dangerously-run-unsandboxed`: the file tools may reach outside the project ([`ToolContext::files_anywhere`]).
     pub files_anywhere: bool,
+    /// The folders added to the session at its start (#307, `--add-dir`, restored ones), canonical and checked
+    /// (`marv_sandbox::roots::check_root`). `/add-dir` adds more ([`MarvSession::add_dir`]).
+    pub added: Vec<PathBuf>,
+    /// Where the added folders are saved for this project (`crate::added_dirs::AddedDirs`), `/add-dir` and
+    /// `/remove-dir` included; None: not saved (`marv -p`, the SDK).
+    pub added_store: Option<crate::added_dirs::AddedDirs>,
     /// Marv's own configured secrets (the provider keys: [`crate::config::configured_secrets`]), redacted from every
     /// tool result with the MCP servers' tokens (docs/SECURITY.md). Never sent, shown or saved.
     pub secrets: Vec<String>,
@@ -573,6 +589,8 @@ impl SessionInit {
             system_prompt: None,
             deadline: None,
             files_anywhere: false,
+            added: Vec::new(),
+            added_store: None,
             secrets: Vec::new(),
             web_search: Arc::default(),
             approve: None,
@@ -841,6 +859,11 @@ struct State {
     checkpoint_failure: Option<String>,
     /// What the model hasn't been told about an undo yet: it starts the next user message.
     pending_note: Option<String>,
+    /// Turns whose checkpoint failed this session (#308): `/rewind` can't put their files back.
+    failed_turns: std::collections::BTreeSet<u32>,
+    /// #308: the person's messages in this conversation, oldest first: what `/rewind` can go back to. Saved; emptied
+    /// with the conversation (`clear`) and by a compaction (the turns they point into are summarized away).
+    rewind_points: Vec<RewindPoint>,
     /// The checkpoint chain this conversation's turns go on: its id, unless a resume couldn't read that chain. Saved.
     chain_id: String,
     /// Old chains are pruned once per session, at its first turn.
@@ -864,6 +887,11 @@ struct State {
     prune_task: Option<tokio::task::JoinHandle<()>>,
     /// This conversation offers `radio_tx` (#124): it started with the radio on. Fixed until `clear()`.
     radio_offered: bool,
+    /// The session's added folders (#307), as they are now: every turn's file tools and sandbox get them.
+    added: Vec<PathBuf>,
+    /// What `/add-dir` and `/remove-dir` changed since the model was last told: said at the start of the next user
+    /// message (as the MCP note is), never by changing the system prompt (the cache).
+    added_notes: Vec<String>,
     /// #303: the session's mode, read by each turn as it starts (an approved plan ends plan mode mid-turn).
     mode: SessionMode,
     /// The mode the model was last told about: a turn whose mode differs says so at the start of its message.
@@ -913,6 +941,8 @@ impl State {
         self.reported.clear();
         self.pending_note = None;
         self.checkpoint_failure = None;
+        self.failed_turns.clear();
+        self.rewind_points.clear();
     }
 
     /// The paths a turn's tool reported changing (`ToolOutput::changed`), main agent or subagent.
@@ -1421,6 +1451,8 @@ impl MarvSession {
             hook_task: None,
             prune_task: None,
             radio_offered: init.radio == Some(true) && init.mesh.is_some(),
+            added: init.added.clone(),
+            added_notes: Vec::new(),
             mode: init.mode,
             mode_told: SessionMode::Default,
             radio_requests: Vec::new(),
@@ -1429,6 +1461,8 @@ impl MarvSession {
             save_seq: 0,
             written: Arc::default(),
             cut_off_notice: None,
+            failed_turns: Default::default(),
+            rewind_points: Vec::new(),
         };
         // The config's pre-approved scopes (#98) seed the "always" layer: they mean "always, for this session",
         // through the same path a person's "always" takes, so must_ask and taint still win. An unknown name is a
@@ -1591,10 +1625,67 @@ impl MarvSession {
             remembered: self.inner.always.remembered(),
             pre_approved: init.pre_approved.clone(),
             writable: init.writable.clone(),
+            added: self.added_dirs(),
             tainted: self.inner.taint.sources(),
             approved_urls: self.inner.taint.approved_prefixes(),
         }
     }
+    /// The session's added folders (#307), as they are now.
+    pub fn added_dirs(&self) -> Vec<PathBuf> {
+        self.state().added.clone()
+    }
+
+    /// `/add-dir <path>` (#307): checked like `--add-dir` (`marv_sandbox::roots::check_root`; a relative path is the
+    /// project's), then readable and writable through the file tools and the sandbox from the next turn, told to the
+    /// model at the start of the next message (the system prompt stays the same: the cache), and saved for this
+    /// project when the session saves them. The canonical folder, or why not.
+    pub async fn add_dir(&self, entry: &str) -> Result<PathBuf, String> {
+        let init = &self.inner.init;
+        let here = marv_sandbox::roots::HereRules::new(&init.root);
+        let real = marv_sandbox::roots::check_root(entry, &init.root, &here.rules(), &self.added_dirs())?;
+        let home = crate::paths::home_dir();
+        let shown = crate::paths::shorten_home(&real, &home);
+        let instructions = crate::instructions::added_instructions(std::slice::from_ref(&real), &home);
+        {
+            let mut s = self.state();
+            s.added.push(real.clone());
+            s.added_notes.push(crate::prompt::added_note(&shown, instructions.as_deref()));
+        }
+        self.save_added().await;
+        Ok(real)
+    }
+
+    /// `/remove-dir <path>` (#307): the added folder `entry` names (as added, or as typed: `~/x`, relative to the
+    /// project) leaves the session from the next turn, and the saved list. The folder removed, or why not.
+    pub async fn remove_dir(&self, entry: &str) -> Result<PathBuf, String> {
+        let init = &self.inner.init;
+        let home = crate::paths::home_dir();
+        let expanded = marv_sandbox::paths::expand_home(entry.trim(), &home);
+        let absolute = marv_sandbox::paths::normalize(&init.root.join(expanded));
+        let real = std::fs::canonicalize(&absolute).unwrap_or(absolute);
+        let removed = {
+            let mut s = self.state();
+            let Some(at) = s.added.iter().position(|d| *d == real) else {
+                return Err(format!("\"{}\" isn't an added folder. /add-dir lists them.", marv_core::printable(entry)));
+            };
+            let removed = s.added.remove(at);
+            s.added_notes.push(crate::prompt::removed_note(&crate::paths::shorten_home(&removed, &home)));
+            removed
+        };
+        self.save_added().await;
+        Ok(removed)
+    }
+
+    /// Saves the added folders for this project, where the session saves them; a failure is a warning.
+    async fn save_added(&self) {
+        let Some(store) = &self.inner.init.added_store else { return };
+        if let Err(e) = store.save(&self.added_dirs()).await
+            && let Some(warn) = &self.inner.init.on_warning
+        {
+            warn(format!("The added folders couldn't be saved for the next start: {e}"));
+        }
+    }
+
     /// The MCP manager (for `/mcp`), if the session has one.
     pub fn mcp(&self) -> Option<McpHandle> {
         self.inner.init.mcp.clone()
@@ -1984,6 +2075,8 @@ impl MarvSession {
         // that one's, priced with what the model list said about the turn's model.
         // The servers have settled: the first turn with MCP tools decides whether this conversation defers them (#14).
         let context = self.context_length();
+        // #308: as it was before this message, for a rewind to it (the first turn with MCP tools decides the mode here).
+        let listing_before = self.state().listing.clone();
         let mcp_choice = self.decide_mcp(context);
         let turn_specs = init.mcp.as_ref().map(|m| m.specs()).unwrap_or_default();
         self.state().turn_mcp_specs = turn_specs.clone();
@@ -2058,10 +2151,20 @@ impl MarvSession {
         if let Some(note) = &mcp_note {
             record(TrajectoryRecord::McpNote { turn: turn.into(), text: note.clone() });
         }
-        let message = match &mcp_note {
-            Some(note) => format!("{note}\n\n{for_model}"),
+        // #306: the person's @-mentions, attached after their own words (never a woken turn's: nobody typed it).
+        let attached = if woken.is_woken() { None } else { self.attach_mentions(text).await };
+        let for_model = match &attached {
+            Some(attached) => format!("{for_model}\n\n{}", attached.block),
             None => for_model.to_string(),
         };
+        let message = match &mcp_note {
+            Some(note) => format!("{note}\n\n{for_model}"),
+            None => for_model.clone(),
+        };
+        // #307: folders added or removed since the last message, before the person's words (one cache-friendly note,
+        // the system prompt untouched).
+        let added_notes = std::mem::take(&mut self.state().added_notes);
+        let message = if added_notes.is_empty() { message } else { format!("{}\n\n{message}", added_notes.join("\n\n")) };
         // #124: the radio's messages are read only in the person's own turn (hop 0: a person typing resets the chain)
         // and in a turn the radio started (automatic approval off; its hop rises past the deepest message it reads).
         // A turn a wired inbox woke leaves them unread: it may auto-approve (review P2-1).
@@ -2111,10 +2214,11 @@ impl MarvSession {
         };
         // An undo since the last turn: the model hears of it here, in the message Marv sends anyway (the cache holds).
         let undo = self.state().pending_note.take();
-        let message = match undo {
+        let message = match &undo {
             Some(note) => format!("{note}\n\n{message}"),
             None => message,
         };
+        let mode_told_before = self.state().mode_told;
         // #303: the mode changed since the model last heard: it's told here, in the message Marv sends anyway, never in
         // the system prompt (which stays the same bytes; the tool list changing already costs one cache miss).
         let mode_note = {
@@ -2164,11 +2268,41 @@ impl MarvSession {
             emit(SessionEvent::Tainted { source: *source });
         }
         tainted = sources.len();
+        // #308: where this message starts, and what the conversation's state was before it, for `/rewind`. A message
+        // joined to a user turn already there (below) takes that turn with it when rewound.
+        let point = (!woken.is_woken()).then(|| {
+            let at = {
+                let h = lock(&history);
+                h.len() - usize::from(matches!(h.last(), Some(ChatTurn::User { .. })))
+            };
+            let s = self.state();
+            RewindPoint {
+                turn: 0,
+                chain: s.chain_id.clone(),
+                at_ms: crate::time::now_ms(),
+                text: text.to_string(),
+                for_model: for_model.to_string(),
+                history: at,
+                transcript: s.messages.len(),
+                plan: s.plan.clone(),
+                pending_note: undo.clone(),
+                hooks_sent: hook_runs.is_some(),
+                mode_told: mode_told_before,
+                mcp: listing_before.clone(),
+            }
+        });
         // After an overflow's drop note (its level 3) the history can end with a user turn: never two in a row.
         marv_agent::compact::push_user(&mut lock(&history), &message);
         self.state().person_message = Some(message.clone());
         // A woken turn (#78): who woke it is Marv's line in the transcript; the user said nothing.
         self.note(if woken.is_woken() { Role::System } else { Role::User }, text);
+        if let Some(attached) = attached {
+            for (path, bytes) in &attached.seen {
+                self.inner.file_versions.saw(path, bytes);
+            }
+            self.note(Role::System, &marv_core::printable(&attached.line()));
+            emit(SessionEvent::Attached { items: attached.items });
+        }
         // #202: saved as it goes from here, so a Marv that quits mid-turn keeps the message and the calls.
         self.state().turn_open = Some(OpenTurn::default());
         self.save_soon();
@@ -2179,6 +2313,9 @@ impl MarvSession {
             let mut s = self.state();
             s.turn_number += 1;
             let number = s.turn_number;
+            if let Some(point) = point {
+                s.rewind_points.push(RewindPoint { turn: number, ..point });
+            }
             s.radio_turn = RadioTurnFacts { number, handles: handles_requests, ..RadioTurnFacts::default() };
             s.reported.insert(number, Vec::new());
             let prune = s.checkpoints && !s.pruned;
@@ -2247,6 +2384,10 @@ impl MarvSession {
         // The config's extra writable folders (#98) ride in every command's sandbox (an approved command's own
         // writable mounts, e.g. a worktree's .git, still go on top).
         sandbox.writable = init.writable.clone();
+        // The session's added folders (#307), as they are at this turn's start: writable like the project.
+        let added = self.state().added.clone();
+        sandbox.added = added.clone();
+        ctx.added = added;
         // The conversation's own /tmp, kept between its commands and gone with the conversation.
         sandbox.scratch = self.scratch_dir();
         ctx.sandbox = Arc::new(sandbox);
@@ -2593,6 +2734,7 @@ impl MarvSession {
     /// had (the same message, counts aside: a home folder's "too large" every turn) isn't said again until a
     /// checkpoint works or another failure comes.
     fn checkpoint_turn(&self, number: u32, label: &str, turn: &str, emit: &Emit, record: &Record) -> CheckpointTurn {
+        let failed_turn = self.clone();
         let (session, record, turn) = (self.clone(), record.clone(), turn.to_string());
         let on_snapshot = move |kind: CheckpointKind, r: &SnapshotResult| {
             record(checkpoint_record(&turn, kind, r));
@@ -2602,6 +2744,7 @@ impl MarvSession {
         };
         let (session, failed_emit, said) = (self.clone(), emit.clone(), AtomicBool::new(false));
         let on_failed = move |message: String| {
+            failed_turn.state().failed_turns.insert(number);
             let before = session.state().checkpoint_failure.replace(message.clone());
             if before.is_some_and(|before| same_failure(&before, &message)) {
                 said.store(true, Ordering::SeqCst);
@@ -3128,6 +3271,8 @@ impl MarvSession {
                 listing.announced.clear();
             }
             s.last = None;
+            // #308: the turns the rewind points led to are summarized now: there's nothing left to go back to.
+            s.rewind_points.clear();
             if let Some(summary) = summary {
                 s.saved.summary = Some(summary);
                 s.saved.summary_v2 = s.compaction == marv_agent::compact::Version::V2;
@@ -3463,6 +3608,7 @@ impl MarvSession {
             s.last = None;
             s.listing = None; // a new conversation decides its MCP mode again
             s.plan = None; // a new conversation, a new plan
+            s.added_notes.clear(); // the new conversation's system prompt names every added folder (#307)
             s.provenance.clear();
             s.person_message = None;
             // #124: the new conversation offers radio_tx if it starts with the radio on (fixed until the next clear).
@@ -3566,6 +3712,7 @@ impl MarvSession {
                 cut_off: notice,
             };
             let (saved_checkpoints, pending_note, id) = (saved.saved_checkpoints(), saved.pending_note(), saved.id.clone());
+            let rewind_points = saved.rewind.clone().unwrap_or_default();
             let pending_note = match (pending_note, cut_off.as_deref().map(cut_off_note)) {
                 (Some(earlier), Some(note)) => Some(format!("{earlier}\n\n{note}")),
                 (earlier, note) => note.or(earlier),
@@ -3582,6 +3729,8 @@ impl MarvSession {
             // An undo's note the model hadn't been sent yet: it still leads the next message (the conversation is
             // untouched).
             s.pending_note = pending_note;
+            // #308: what /rewind can go back to (checked against the conversation when it's used).
+            s.rewind_points = rewind_points;
             (resumed, id)
         };
         // Its saved outputs are this conversation's again: kept while it lives, 7 days from now after (#61).
@@ -3590,8 +3739,11 @@ impl MarvSession {
         // numbers can't meet its turns. Its id is saved with the session, so the next resume finds those turns.
         let chain = self.inner.checkpoints.chain().await;
         let mut s = self.state();
+        // #308: past the last rewind point's turn too (a turn that changed nothing has no checkpoint): its number names
+        // that point, so a new turn mustn't take it again.
+        let pointed = s.rewind_points.iter().map(|p| p.turn).max().unwrap_or(0);
         match chain {
-            Ok(chain) => s.turn_number = chain.iter().map(|c| c.turn).max().unwrap_or(0),
+            Ok(chain) => s.turn_number = chain.iter().map(|c| c.turn).max().unwrap_or(0).max(pointed),
             Err(error) => {
                 s.chain_id = format!("{id}.{}", crate::time::now_ms());
                 self.inner.checkpoints.set_session(&s.chain_id);
@@ -3656,6 +3808,12 @@ impl MarvSession {
             }
         }
         let _free = Free(self);
+        self.apply_undo_logged(plan, true).await
+    }
+
+    /// Puts a plan's files back and logs it; `tell`: the model hears of it at the start of the next message (a rewind
+    /// of the conversation too doesn't: the turns that made the changes are gone from it). The caller holds the session.
+    async fn apply_undo_logged(&self, plan: &UndoPlan, tell: bool) -> Result<UndoResult, SessionError> {
         let result = apply_undo(&self.inner.checkpoints, plan, None).await.map_err(SessionError::Undo)?;
         if let Some(log) = self.trajectory() {
             let turn = self.state().last_turn.as_ref().map(|(turn, _)| turn.clone()).unwrap_or_default();
@@ -3672,7 +3830,7 @@ impl MarvSession {
             let skipped = result.refused.iter().map(|r| r.path.clone()).collect();
             log.write(&TrajectoryRecord::Undo { turn: plan.turn, paths, skipped });
         }
-        if let Some(note) = undo_note(plan, &result) {
+        if let Some(note) = undo_note(plan, &result).filter(|_| tell) {
             let mut s = self.state();
             s.pending_note = Some(match s.pending_note.take() {
                 Some(earlier) => format!("{earlier}\n\n{note}"),
@@ -3908,6 +4066,7 @@ impl MarvSession {
         saved.pending_note = s.pending_note.clone().map(serde_json::Value::String);
         saved.taint = Some(self.inner.taint.sources());
         saved.radio_requests = (!s.radio_requests.is_empty()).then(|| s.radio_requests.clone());
+        saved.rewind = (!s.rewind_points.is_empty()).then(|| s.rewind_points.clone());
         let conversation = std::mem::take(&mut saved.conversation);
         s.saved = saved.clone();
         saved.conversation = conversation;
@@ -4175,9 +4334,9 @@ impl MarvSession {
     /// What the main agent's system prompt is made from (`build_system`, and `/context`'s split of it).
     fn prompt_input(&self) -> PromptInput {
         let init = &self.inner.init;
-        let (memory, radio, style) = {
+        let (memory, radio, style, added) = {
             let s = self.state();
-            (s.memories.clone(), s.radio_offered, s.style.clone())
+            (s.memories.clone(), s.radio_offered, s.style.clone(), s.added.clone())
         };
         let mut tools: Vec<String> = self.inner.specs.iter().map(|s| s.name.clone()).collect();
         if radio {
@@ -4207,6 +4366,10 @@ impl MarvSession {
             // #98: what's pre-approved, and which folders outside the project are writable — fixed per session.
             pre_approved: init.pre_approved.clone(),
             writable: init.writable.iter().map(|d| crate::paths::shorten_home(d, &crate::paths::home_dir())).collect(),
+            // #307: the added folders as this conversation starts (later ones come as a note, not here: the cache),
+            // and their instruction files, quoted as their data.
+            added: added.iter().map(|d| crate::paths::shorten_home(d, &crate::paths::home_dir())).collect(),
+            added_instructions: crate::instructions::added_instructions(&added, &crate::paths::home_dir()),
             date: crate::time::iso_date(crate::time::now_ms()),
             // Checked per conversation, so the cache holds.
             git_placeholder: no_git_of_its_own(&init.root),
@@ -4230,7 +4393,17 @@ impl MarvSession {
         let parts = match &self.inner.init.system_prompt {
             // The caller's own prompt: none of Marv's sections are in it.
             Some(SystemPrompt::Replace(_)) => crate::prompt::PromptParts { base: system.clone(), ..Default::default() },
-            _ => crate::prompt::prompt_parts(&self.prompt_input()),
+            _ => {
+                let mut parts = crate::prompt::prompt_parts(&self.prompt_input());
+                // Rebuilt now, a piece can differ from what the conversation's prompt holds (a folder added since
+                // comes as a note in a message, #307; the date): one not found as it is counts as "other" instead.
+                for part in [&mut parts.base, &mut parts.instructions, &mut parts.added, &mut parts.memory, &mut parts.skills] {
+                    if !system.contains(part.as_str()) {
+                        part.clear();
+                    }
+                }
+                parts
+            }
         };
         let specs = self.offered().0;
         let history = self.conversation();
@@ -4537,6 +4710,18 @@ impl MarvSession {
             (Some(t), Some(last)) => (last.prompt_tokens + last.completion_tokens) as f64 >= t,
             _ => false,
         }
+    }
+
+    /// #306: the attachments for the `@`-mentions in `text` (the project's files, under read_file's rules), read off
+    /// the async threads.
+    async fn attach_mentions(&self, text: &str) -> Option<crate::mentions::Attachments> {
+        if crate::mentions::parse_mentions(text).is_empty() {
+            return None;
+        }
+        // #307's added folders go in `extra` when they land.
+        let roots = crate::mentions::MentionRoots::new(&self.inner.init.root, crate::paths::home_dir());
+        let text = text.to_string();
+        tokio::task::spawn_blocking(move || crate::mentions::attach(&text, &roots)).await.ok().flatten()
     }
 
     /// The default transcript's next entry.
@@ -5477,6 +5662,55 @@ mod turn_tests {
         assert!(events.iter().any(|e| matches!(e, SessionEvent::Loop(LoopEvent::Error(m)) if m == "Error: kaput")));
         assert_eq!(end_reason(&events), TurnEndReason::Done(StopReason::Error));
         assert!(!session.busy());
+    }
+
+    /// #307: `/add-dir` mid-conversation tells the model at the start of the next message (the folder's AGENTS.md
+    /// quoted as its data), once, and the system prompt stays the same bytes; `/remove-dir` says so the same way.
+    #[tokio::test]
+    async fn an_added_folder_is_told_in_the_next_message_and_the_system_prompt_stays_the_same() {
+        let dirs = Dirs::new();
+        let other = dirs.project.parent().unwrap().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("AGENTS.md"), "Use tabs here.\n").unwrap();
+        let provider = Scripted::new(vec![say("one"), say("two"), say("three"), say("four")]);
+        let s = scripted(&dirs, &provider, |_| {});
+        collect(go(&s, "first")).await;
+        let added = s.add_dir(&other.display().to_string()).await.unwrap();
+        assert_eq!(s.added_dirs(), std::slice::from_ref(&added));
+        assert!(s.add_dir(&other.display().to_string()).await.unwrap_err().contains("added already"));
+        assert_eq!(s.permissions().added, std::slice::from_ref(&added));
+        collect(go(&s, "second")).await;
+        collect(go(&s, "third")).await;
+        s.remove_dir(&other.display().to_string()).await.unwrap();
+        assert!(s.added_dirs().is_empty());
+        collect(go(&s, "fourth")).await;
+        let requests = provider.requests();
+        let last_user = |i: usize| match requests[i].0.last() {
+            Some(ChatTurn::User { text }) => text.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert!(requests.iter().all(|r| r.1.system == requests[0].1.system), "the system prompt changed");
+        let told = last_user(1);
+        assert!(told.contains("The person added a folder to this session") && told.ends_with("second"), "{told}");
+        assert!(told.contains("Use tabs here.") && told.contains("<untrusted-data"), "{told}");
+        assert_eq!(last_user(2), "third", "told once");
+        assert!(last_user(3).contains("The person removed") && last_user(3).ends_with("fourth"));
+    }
+
+    /// #307: folders added at the start are in the system prompt's `# Added folders`, their instruction files quoted.
+    #[test]
+    fn folders_added_at_the_start_are_in_the_system_prompt() {
+        let dirs = Dirs::new();
+        let other = dirs.project.parent().unwrap().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("CLAUDE.md"), "Run make.\n").unwrap();
+        let s = scripted(&dirs, &Scripted::new(vec![]), |i| i.added = vec![other.clone()]);
+        let prompt = s.system_prompt();
+        assert!(
+            prompt.contains("# Added folders") && prompt.contains("Run make.") && prompt.contains("<untrusted-data"),
+            "{prompt}"
+        );
+        assert!(!scripted(&dirs, &Scripted::new(vec![]), |_| {}).system_prompt().contains("# Added folders"));
     }
 
     #[tokio::test]
@@ -8633,6 +8867,37 @@ mod turn_tests {
         cancel.cancel();
         drop(worker);
         let _ = std::fs::remove_dir_all(runtime);
+    }
+
+    // ---- @-mentions (#306) ----
+
+    #[tokio::test]
+    async fn at_mentions_attach_the_file_after_the_message_fenced_and_the_transcript_keeps_what_was_typed() {
+        let dirs = Dirs::new();
+        std::fs::write(dirs.project.join(".env"), "KEY=top secret\n").unwrap();
+        let provider = Scripted::new(vec![say("Got it."), say("Two.")]);
+        let session = scripted(&dirs, &provider, |_| {});
+        let typed = "look at @notes.txt, not @.env; mail a@b.com";
+        let events = collect(go(&session, typed)).await;
+        let attached: Vec<_> = events
+            .iter()
+            .filter_map(|e| if let SessionEvent::Attached { items } = e { Some(items.clone()) } else { None })
+            .collect();
+        let summaries: Vec<(String, String)> = attached[0].iter().map(|a| (a.path.clone(), a.summary.clone())).collect();
+        assert_eq!(summaries, [("notes.txt".into(), "1 line".into()), (".env".into(), "not attached: may hold secrets".into())]);
+        let sent = text_of(provider.requests()[0].0.last().unwrap()).to_string();
+        assert!(sent.starts_with(&format!("{typed}\n\n{}", crate::mentions::ATTACHED_INTRO)), "{sent}");
+        assert!(
+            sent.contains("<untrusted-data source=\"project\" from=\"notes.txt\">\n    1→remember the milk\n</untrusted-data>")
+        );
+        assert!(!sent.contains("top secret"), "{sent}");
+        // The transcript: the message as typed, then the attached line (in Marv's voice).
+        let transcript: Vec<(Role, String)> = session.state().messages.iter().map(|m| (m.role, m.text.clone())).collect();
+        assert!(transcript.contains(&(Role::User, typed.to_string())));
+        assert!(transcript.iter().any(|(r, t)| *r == Role::System && t.starts_with("attached: notes.txt (1 line)")));
+        // A message without mentions goes as typed.
+        collect(go(&session, "and @nothing-here")).await;
+        assert_eq!(text_of(provider.requests()[1].0.last().unwrap()), "and @nothing-here");
     }
 
     // ---- session-start hooks (#108) ----

@@ -125,6 +125,7 @@ pub fn breakdown(input: &ContextInput) -> ContextBreakdown {
     let named = [
         ("base", "Base prompt", estimate_tokens(&parts.base)),
         ("instructions", "Project instructions", estimate_tokens(&parts.instructions)),
+        ("added", "Added folders", estimate_tokens(&parts.added)),
         ("memory", "Memory", estimate_tokens(&parts.memory)),
         ("skills", "Skills list", estimate_tokens(&parts.skills)),
     ];
@@ -329,11 +330,14 @@ mod tests {
         let parts = PromptParts {
             base: "You are Marv. ".repeat(20),
             instructions: "\n\n# Project instructions\n".to_string() + &"Use tabs. ".repeat(50),
+            added: "\n\n# Added folders\nBesides the project, `~/notes`.".into(),
             memory: "\n\n# Memory\n- likes short replies".into(),
             skills: "\n\n# Skills\n- review: reviews".into(),
         };
-        let system =
-            format!("{}{}{}{}\n\n# Web\nweb_fetch reads pages.", parts.base, parts.memory, parts.skills, parts.instructions);
+        let system = format!(
+            "{}{}{}{}{}\n\n# Web\nweb_fetch reads pages.",
+            parts.base, parts.added, parts.memory, parts.skills, parts.instructions
+        );
         let specs = vec![
             spec("read_file", "Read a file"),
             spec("bash", "Run a command"),
@@ -399,6 +403,7 @@ mod tests {
         assert_eq!(part("instructions"), estimate_tokens(&parts.instructions));
         assert_eq!(part("memory"), estimate_tokens(&parts.memory));
         assert_eq!(part("skills"), estimate_tokens(&parts.skills));
+        assert_eq!(part("added"), estimate_tokens(&parts.added));
         assert!(part("other") > 0, "the web section is in other");
         // Built-ins apart from MCP; MCP per server, in the order they're offered.
         let tools = category(&b, "tools").tokens;

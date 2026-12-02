@@ -69,6 +69,12 @@ pub enum CommandAction {
     },
     /// Show the last turn's changes and, on a yes, put its files back (#16).
     Undo,
+    /// #308: pick one of your earlier messages and go back to it (the conversation, the files, or both).
+    Rewind,
+    /// #308: carry on in a copy of this session (the original stays, for /resume).
+    Fork {
+        title: Option<String>,
+    },
     /// The step limit: set it (0 never asks). Showing it is a `Print`.
     Steps {
         every: u32,
@@ -78,6 +84,14 @@ pub enum CommandAction {
         name: String,
     },
     McpTrust,
+    /// `/add-dir <path>` (#307): add a folder to the session (`crate::MarvSession::add_dir`); without a path, list them.
+    AddDir {
+        path: Option<String>,
+    },
+    /// `/remove-dir <path>` (#307): take an added folder out of the session.
+    RemoveDir {
+        path: String,
+    },
     /// `/trust`: use the project's instruction files, skills and agent types as the person's own
     /// (`crate::project_trust`), from the next start.
     TrustProject,
@@ -402,6 +416,22 @@ pub fn commands() -> &'static [Command] {
             },
         },
         Command {
+            name: "add-dir",
+            // It changes what the next turn's tools reach and what's saved: never under a running reply.
+            while_busy: false,
+            description: "Work in another folder too (/add-dir <path>; /add-dir lists them)",
+            run: |args, _| CommandAction::AddDir { path: Some(args.trim().to_string()).filter(|a| !a.is_empty()) },
+        },
+        Command {
+            name: "remove-dir",
+            while_busy: false,
+            description: "Stop working in an added folder (/remove-dir <path>)",
+            run: |args, _| match args.trim() {
+                "" => error("Usage: /remove-dir <path> (/add-dir lists the added folders)"),
+                path => CommandAction::RemoveDir { path: path.to_string() },
+            },
+        },
+        Command {
             name: "mcp",
             while_busy: false,
             description: "Show MCP servers and their tools (/mcp add <package | URL | repo>, search, remove, trust, login, logout)",
@@ -573,6 +603,24 @@ pub fn commands() -> &'static [Command] {
                     error("Usage: /undo (it takes back the last turn not yet undone; again for the one before)")
                 }
             },
+        },
+        Command {
+            name: "rewind",
+            while_busy: false,
+            description: "Go back to an earlier message: the conversation, the files, or both (Esc Esc)",
+            run: |args, _| {
+                if args.trim().is_empty() {
+                    CommandAction::Rewind
+                } else {
+                    error("Usage: /rewind (then pick the message to go back to)")
+                }
+            },
+        },
+        Command {
+            name: "fork",
+            while_busy: false,
+            description: "Carry on in a copy of this session; the original stays for /resume (/fork <title>)",
+            run: |args, _| CommandAction::Fork { title: (!args.trim().is_empty()).then(|| args.trim().to_string()) },
         },
         Command {
             name: "checkpoints",
@@ -798,6 +846,7 @@ pub fn help_text() -> String {
             "Shortcuts:",
             "  ↑/↓       input history",
             "  esc       stop a reply or tool",
+            "  esc esc   go back to an earlier message (/rewind), with an empty prompt",
             "  ctrl+k    command palette: commands, skills, settings and keys",
             "  ctrl+o    show subagents' steps and whole diffs",
             "  ctrl+p    background processes: commands, addresses, live output (or click \"N running\")",
@@ -1372,6 +1421,15 @@ fn agents_text(agents: &[AgentType], problems: &[String]) -> String {
     parts.join("\n\n")
 }
 
+/// `/add-dir` without a path (#307): the session's added folders, or how to add one.
+pub fn added_dirs_text(dirs: &[std::path::PathBuf], home: &std::path::Path) -> String {
+    if dirs.is_empty() {
+        return "No folders added. /add-dir <path> adds one: Marv can then read and change files there, and sandboxed commands can write there. It's saved for this project.".into();
+    }
+    let shown: Vec<String> = dirs.iter().map(|d| format!("- {}", printable(&crate::paths::shorten_home(d, home)))).collect();
+    format!("Added folders (saved for this project; /remove-dir <path> drops one):\n{}", shown.join("\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1690,7 +1748,9 @@ mod tests {
     #[test]
     fn only_commands_that_show_something_or_set_from_the_next_turn_run_during_a_reply() {
         let busy: Vec<&str> = commands().iter().filter(|c| c.while_busy).map(|c| c.name).collect();
-        for name in ["undo", "clear", "resume", "compact", "setup", "model", "mcp", "exit", "good", "trajectories"] {
+        for name in
+            ["undo", "rewind", "fork", "clear", "resume", "compact", "setup", "model", "mcp", "exit", "good", "trajectories"]
+        {
             assert!(!busy.contains(&name), "/{name} needs an idle session");
         }
         for name in ["help", "cost", "config", "yolo", "think", "steps"] {
@@ -1839,6 +1899,10 @@ mod tests {
         with(|ctx| {
             assert_eq!(run_command("/undo", ctx), CommandAction::Undo);
             assert!(matches!(run_command("/undo 3", ctx), CommandAction::Print { is_error: true, .. }));
+            assert_eq!(run_command("/rewind", ctx), CommandAction::Rewind);
+            assert!(matches!(run_command("/rewind 3", ctx), CommandAction::Print { is_error: true, .. }));
+            assert_eq!(run_command("/fork", ctx), CommandAction::Fork { title: None });
+            assert_eq!(run_command("/fork  try b ", ctx), CommandAction::Fork { title: Some("try b".into()) });
             assert_eq!(run_command("/checkpoints off", ctx), CommandAction::Checkpoints { on: false });
             assert_eq!(run_command("/checkpoints on", ctx), CommandAction::Checkpoints { on: true });
             let CommandAction::Print { text, is_error: false, .. } = run_command("/checkpoints", ctx) else { panic!() };

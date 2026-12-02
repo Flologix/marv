@@ -108,6 +108,12 @@ pub struct Cli {
     #[arg(long = "trust-project")]
     pub trust_project: bool,
 
+    /// Work in another folder too (repeatable): Marv reads and changes files there, asked like the project's, and
+    /// sandboxed commands can write there. The TUI saves the list for this project (/add-dir, /remove-dir); -p doesn't.
+    /// Secret folders (~/.ssh, ~/.aws, ~/.marv…), the home folder and / are refused.
+    #[arg(long = "add-dir", value_name = "PATH")]
+    pub add_dir: Vec<String>,
+
     /// In -p: the run's time limit in seconds. The model is told its budget, each command is capped at the time left,
     /// and command results say how much is left. Nothing stops the run at the limit: the caller does.
     #[arg(long = "time-limit", value_name = "SECONDS")]

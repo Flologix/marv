@@ -61,6 +61,11 @@ pub struct PromptInput {
     pub pre_approved: Vec<String>,
     /// Extra writable sandbox folders (#98), outside the project, shortened for display ("~/Projects/x/.beads").
     pub writable: Vec<String>,
+    /// The folders added to the session as this conversation starts (#307, `--add-dir`), shortened for display. One
+    /// added later comes as a note on the next message ([`added_note`]), never here: the system prompt stays the same.
+    pub added: Vec<String>,
+    /// Their instruction files, quoted (`crate::instructions::added_instructions`).
+    pub added_instructions: Option<String>,
     /// `YYYY-MM-DD`.
     pub date: String,
     /// The project has no `.git` of its own (none, or an empty folder), so confined commands see the sandbox's empty
@@ -178,7 +183,8 @@ pub fn access_facts(input: &PromptInput) -> String {
             None => format!("\n\n{ACCESS_HEADING}\n{UNSANDBOXED_FACTS}"),
         };
     }
-    let extra = if input.writable.is_empty() { "" } else { " (and the extra writable folders listed below)" };
+    let extra =
+        if input.writable.is_empty() && input.added.is_empty() { "" } else { " (and the extra writable folders listed below)" };
     let (project, hidden) = if input.home_project {
         (
             format!(
@@ -402,6 +408,39 @@ fn project_section(instructions: Option<&str>) -> String {
     }
 }
 
+/// What an added folder (#307) allows, in the system prompt and in the note for one added later.
+const ADDED_REACH: &str = "Read and change files there with the file tools, using absolute or ~/ paths (a relative path is the project's); changes there are asked like the project's. Sandboxed commands can write there too, except each folder's .git and protected files, which stay read-only.";
+
+/// `# Added folders` (#307): the folders added at the session's start, and their instruction files. Empty without any.
+pub fn added_section(added: &[String], instructions: Option<&str>) -> String {
+    if added.is_empty() {
+        return String::new();
+    }
+    let named = added.iter().map(|d| format!("`{}`", marv_core::printable(d))).collect::<Vec<_>>().join(", ");
+    let instructions = instructions.map(|i| format!("\n\n{i}")).unwrap_or_default();
+    format!(
+        "\n\n# Added folders\n\nBesides the project, the person added these folders to this session: {named}. {ADDED_REACH}{instructions}"
+    )
+}
+
+/// The note at the start of the next message after `/add-dir` (#307): what the system prompt would have said, so the
+/// prompt itself stays the same bytes (the cache).
+pub fn added_note(dir: &str, instructions: Option<&str>) -> String {
+    let instructions = instructions.map(|i| format!("\n{i}")).unwrap_or_default();
+    format!(
+        "(Automatic note from Marv, the program running you) The person added a folder to this session: `{}`. {ADDED_REACH}{instructions}",
+        marv_core::printable(dir)
+    )
+}
+
+/// The note after `/remove-dir` (#307).
+pub fn removed_note(dir: &str) -> String {
+    format!(
+        "(Automatic note from Marv, the program running you) The person removed `{}` from this session: the file tools and sandboxed commands can't reach it any more.",
+        marv_core::printable(dir)
+    )
+}
+
 /// The style in effect (#310): `default` is no style at all, so its prompt is the same bytes as before styles existed.
 fn active_style(input: &PromptInput) -> Option<&crate::styles::OutputStyle> {
     input.style.as_ref().filter(|s| !s.is_default())
@@ -435,6 +474,8 @@ fn base_section(input: &PromptInput) -> String {
 pub struct PromptParts {
     pub base: String,
     pub instructions: String,
+    /// `# Added folders` (#307), with their instruction files.
+    pub added: String,
     pub memory: String,
     pub skills: String,
 }
@@ -443,6 +484,7 @@ pub fn prompt_parts(input: &PromptInput) -> PromptParts {
     PromptParts {
         base: base_section(input),
         instructions: project_section(input.instructions.as_deref()),
+        added: added_section(&input.added, input.added_instructions.as_deref()),
         memory: input.memory.as_ref().map(|m| format!("\n\n{}", memory_section(m))).unwrap_or_default(),
         skills: skills_section(&input.skills),
     }
@@ -471,6 +513,7 @@ pub fn system_prompt(input: &PromptInput) -> String {
     let style = style.map(style_section).unwrap_or_default();
     let git = if input.git_placeholder && input.tools.iter().any(|t| t == "bash") { GIT_PLACEHOLDER } else { "" };
     let outside = outside_section(&input.doors);
+    let added = added_section(&input.added, input.added_instructions.as_deref());
     let situation = situation_section(
         input.cwd == "~",
         &input.pre_approved,
@@ -478,7 +521,7 @@ pub fn system_prompt(input: &PromptInput) -> String {
         input.doors.herdr.then_some(input.doors.herdr_runs),
     );
     format!(
-        "{base}{fixing}{style}{limits}{git}{outside}{situation}{remembered}{}{agents}{web}{web_search}{MCP_SETUP}{}{}",
+        "{base}{fixing}{style}{limits}{git}{outside}{situation}{added}{remembered}{}{agents}{web}{web_search}{MCP_SETUP}{}{}",
         skills_section(&input.skills),
         if input.mcp { MCP_TOOLS } else { "" },
         project_section(input.instructions.as_deref())

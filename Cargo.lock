@@ -1735,6 +1735,7 @@ dependencies = [
  "dirs",
  "futures",
  "globset",
+ "ignore",
  "marv-agent",
  "marv-core",
  "marv-fs",

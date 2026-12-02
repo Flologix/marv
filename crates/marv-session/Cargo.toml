@@ -34,6 +34,7 @@ serde_norway = "0.9"
 regress = "0.12"
 # `.marv/checks` globs, with Bun.Glob's semantics (`*` stays in its folder, `**` crosses them, `{a,b}`).
 globset = "0.4"
+ignore = "0.4.33"
 # The home folder (`shorten_home`, `home_or_above`, personal skills and agents).
 dirs = "6.0"
 # Background processes (#51): signals to their sandboxes, and the uid for their socket folder. `fs`: opening a

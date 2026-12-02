@@ -32,6 +32,10 @@
 //!   moves the cursor. Typing or a paste replaces the selection; Backspace and Delete take it; ctrl+x cuts it
 //!   ([`PromptOutcome::Copy`]) and the App's ctrl+c copies it ([`PromptInput::take_selection`]). A chip is one char,
 //!   so a selection holds it whole, and what's copied is its text.
+//! - **`@` mentions** (#306): an `@` at a word's start opens a list of the project's files and folders under the box
+//!   ([`super::mention_menu`]; the paths come from the engine, [`PromptInput::mention_paths`], asked for by the App
+//!   while it's open): ↑/↓ select, Tab or Enter types the highlighted path (`@src/a.rs `, `@"a b.md" `), Esc hides it
+//!   until the text changes. The `/` menu wins when both could show. The engine attaches what the message mentions.
 //! - **ctrl+z** undoes, **ctrl+y** or ctrl+shift+z redoes: one edit at a time (a typed word, a paste, a cut), the last
 //!   [`UNDO_STEPS`] of them. A new line ([`PromptInput::set`]: submitted, recalled, cleared) starts over.
 //!
@@ -41,6 +45,7 @@
 //! cases all still hold except that one.
 
 use std::cell::RefCell;
+use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use marv_core::printable;
@@ -51,6 +56,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Padding, Widget};
 use unicode_width::UnicodeWidthStr;
 
+use super::mention_menu;
 use super::select::truncate_end;
 use super::theme;
 use crate::view::CommandInfo;
@@ -223,6 +229,12 @@ pub struct PromptInput {
     redo: Vec<Snapshot>,
     /// The last edit was a typed word char: the next one joins its undo step.
     typing: bool,
+    /// #306: the project's files and folders for the `@` list (`None` until the engine's list arrives).
+    pub mention_paths: Option<Arc<Vec<String>>>,
+    /// The highlighted row of the `@` list, and the query it was chosen for (a new query starts at the top).
+    mention_index: (String, usize),
+    /// The last `@` query's matches, so a frame's several looks don't each score every path.
+    mention_cache: RefCell<Option<(String, usize, Vec<usize>)>>,
     /// Where the press that started a drag in the box put the cursor, until the release.
     dragging: Option<usize>,
     shown: RefCell<Shown>,
@@ -519,6 +531,105 @@ impl PromptInput {
         self.menu_index = 0;
     }
 
+    /// #306: the `@` mention the cursor is in (its `@`'s place and the query), unless Esc hid the list for this text
+    /// or the `/` menu is the one showing.
+    fn mention(&self, busy: bool, commands: &[CommandInfo]) -> Option<(usize, String)> {
+        if self.dismissed_at.as_deref() == Some(self.value.as_str()) || !self.menu(busy, commands).is_empty() {
+            return None;
+        }
+        mention_menu::mention_at(&self.value, self.cursor)
+    }
+
+    /// Whether the `@` list is open (the App asks the engine for the paths, and Esc is the list's).
+    pub fn mention_open(&self) -> bool {
+        self.dismissed_at.as_deref() != Some(self.value.as_str()) && mention_menu::mention_at(&self.value, self.cursor).is_some()
+    }
+
+    /// The paths matching `query` (indices into `mention_paths`), cached per query and list.
+    fn mention_matches(&self, query: &str) -> Vec<usize> {
+        let Some(paths) = &self.mention_paths else { return Vec::new() };
+        let key = Arc::as_ptr(paths) as usize;
+        if let Some((q, k, hits)) = self.mention_cache.borrow().as_ref()
+            && q == query
+            && *k == key
+        {
+            return hits.clone();
+        }
+        let hits = mention_menu::match_paths(query, paths);
+        *self.mention_cache.borrow_mut() = Some((query.to_string(), key, hits.clone()));
+        hits
+    }
+
+    /// The highlighted row for `query`, of `n`.
+    fn mention_row(&self, query: &str, n: usize) -> usize {
+        if self.mention_index.0 == query { self.mention_index.1.min(n.saturating_sub(1)) } else { 0 }
+    }
+
+    /// Types `path` in place of the `@word` that starts at `start`.
+    fn insert_mention(&mut self, start: usize, path: &str) {
+        let text = mention_menu::mention_text(path);
+        let (from, to) = (self.byte_at(start), self.byte_at(self.cursor));
+        self.value.replace_range(from..to, &text);
+        self.cursor = start + text.chars().count();
+        self.anchor = None;
+        self.mention_index = (String::new(), 0);
+    }
+
+    /// The `@` list's keys: ↑/↓, Tab or Enter (types the path), Esc. Whether the key was the list's.
+    fn mention_key(&mut self, key: KeyEvent, busy: bool, commands: &[CommandInfo]) -> bool {
+        let Some((start, query)) = self.mention(busy, commands) else { return false };
+        if key.code == KeyCode::Esc {
+            self.dismissed_at = Some(self.value.clone());
+            return true;
+        }
+        let matches = self.mention_matches(&query);
+        if matches.is_empty() || key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+            return false;
+        }
+        let n = matches.len();
+        let row = self.mention_row(&query, n);
+        match key.code {
+            KeyCode::Up => self.mention_index = (query, (row + n - 1) % n),
+            KeyCode::Down => self.mention_index = (query, (row + 1) % n),
+            KeyCode::Tab | KeyCode::Enter => {
+                let Some(path) = self.mention_paths.as_ref().map(|p| p[matches[row]].clone()) else { return false };
+                self.insert_mention(start, &path);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// The `@` list's rows: the matches (the highlighted one `❯ `), then the keys; "listing…" until the paths come.
+    fn mention_rows(&self, inner: u16, busy: bool, commands: &[CommandInfo]) -> Vec<Line<'static>> {
+        let Some((_, query)) = self.mention(busy, commands) else { return Vec::new() };
+        let dim = Style::new().fg(theme::DIM);
+        let Some(paths) = &self.mention_paths else {
+            return vec![truncate_end(Line::styled("  Listing the project's files…", dim), inner)];
+        };
+        let matches = self.mention_matches(&query);
+        if matches.is_empty() {
+            return Vec::new();
+        }
+        let row = self.mention_row(&query, matches.len());
+        let mut rows: Vec<Line<'static>> = matches
+            .iter()
+            .enumerate()
+            .map(|(i, &m)| {
+                let active = i == row;
+                let style = if active { Style::new().fg(theme::ACCENT) } else { Style::new() };
+                // File names are the project's: printable() them.
+                let line = Line::from(vec![
+                    Span::styled(if active { "❯ " } else { "  " }, style),
+                    Span::styled(printable(&format!("@{}", paths[m])), style),
+                ]);
+                truncate_end(line, inner)
+            })
+            .collect();
+        rows.push(truncate_end(Line::styled("  ↑/↓ select · Tab/Enter insert · Esc hide", dim), inner));
+        rows
+    }
+
     /// The menu's matches, or none when it's closed (busy, nothing matches, or dismissed).
     pub fn menu<'a>(&self, busy: bool, commands: &'a [CommandInfo]) -> Vec<&'a CommandInfo> {
         if busy || self.dismissed_at.as_deref() == Some(self.value.as_str()) {
@@ -566,6 +677,9 @@ impl PromptInput {
     }
 
     fn edit(&mut self, key: KeyEvent, busy: bool, commands: &[CommandInfo]) -> Option<PromptOutcome> {
+        if self.mention_key(key, busy, commands) {
+            return None;
+        }
         let matches = self.menu(busy, commands);
         let highlighted = (!matches.is_empty()).then(|| matches[self.menu_index.min(matches.len() - 1)]);
         if let Some(highlighted) = highlighted {
@@ -890,7 +1004,7 @@ impl PromptInput {
     fn menu_rows(&self, width: u16, busy: bool, commands: &[CommandInfo]) -> Vec<Line<'static>> {
         let matches = self.menu(busy, commands);
         if matches.is_empty() {
-            return Vec::new();
+            return self.mention_rows(width.saturating_sub(4), busy, commands);
         }
         let highlighted = self.menu_index.min(matches.len() - 1);
         let name_width = matches.iter().map(|c| c.name.width()).max().unwrap_or(0) + 1;
@@ -1080,6 +1194,76 @@ mod tests {
         h.press(&[KeyCode::Enter]);
         assert_eq!(h.submitted, ["/h"]);
         // Typing again brings it back.
+        h.typed("/h");
+        assert!(h.frame().contains("Show available commands"));
+    }
+
+    fn with_paths(h: &mut Harness) {
+        let paths = ["README.md", "my notes.md", "src/", "src/app.rs", "src/main.rs"];
+        h.prompt.mention_paths = Some(Arc::new(paths.into_iter().map(String::from).collect()));
+    }
+
+    #[test]
+    fn at_opens_the_path_list_and_tab_or_enter_types_the_highlighted_path() {
+        let mut h = Harness::new(&[]);
+        h.typed("fix @");
+        // The paths haven't come yet: the list says so, and Enter would still submit.
+        assert!(h.prompt.mention_open());
+        assert!(h.frame().contains("Listing the project's files"));
+        with_paths(&mut h);
+        h.typed("ma");
+        assert!(h.frame().contains("❯ @src/main.rs"), "{}", h.frame());
+        h.press(&[KeyCode::Tab]);
+        assert_eq!(h.prompt.value, "fix @src/main.rs ");
+        assert!(!h.prompt.mention_open());
+        // ↓ moves the highlight; Enter types the path instead of submitting.
+        h.typed("and @src");
+        h.press(&[KeyCode::Down, KeyCode::Enter]);
+        assert_eq!(h.prompt.value, "fix @src/main.rs and @src/app.rs ");
+        assert!(h.submitted.is_empty());
+        // ctrl+z takes the pick back.
+        h.key(KeyCode::Char('z'), KeyModifiers::CONTROL);
+        assert_eq!(h.prompt.value, "fix @src/main.rs and @src");
+        h.press(&[KeyCode::Esc, KeyCode::Enter]);
+        assert_eq!(h.submitted, ["fix @src/main.rs and @src"]);
+    }
+
+    #[test]
+    fn a_folder_keeps_the_list_open_a_spaced_path_is_quoted_and_esc_hides_it() {
+        let mut h = Harness::new(&[]);
+        with_paths(&mut h);
+        h.typed("@src/");
+        h.press(&[KeyCode::Tab]);
+        assert_eq!(h.prompt.value, "@src/");
+        assert!(h.prompt.mention_open());
+        h.prompt.set("");
+        h.typed("@notes");
+        h.press(&[KeyCode::Tab]);
+        assert_eq!(h.prompt.value, "@\"my notes.md\" ");
+        h.prompt.set("");
+        h.typed("@zzz");
+        assert!(!h.frame().contains("Tab/Enter insert")); // nothing matches: no list, Enter submits
+        h.prompt.set("");
+        h.typed("@app");
+        h.press(&[KeyCode::Esc]);
+        assert!(!h.frame().contains("@src/app.rs"));
+        assert!(!h.prompt.mention_open());
+        h.typed("s");
+        assert!(h.prompt.mention_open()); // the text changed: back
+    }
+
+    #[test]
+    fn no_path_list_inside_a_word_or_after_the_mention() {
+        let mut h = Harness::new(&[]);
+        with_paths(&mut h);
+        h.typed("mail a@b");
+        assert!(!h.prompt.mention_open());
+        assert!(!h.frame().contains("insert"));
+        h.prompt.set("");
+        h.typed("@src/app.rs then");
+        assert!(!h.prompt.mention_open());
+        // The `/` menu wins while it shows.
+        h.prompt.set("");
         h.typed("/h");
         assert!(h.frame().contains("Show available commands"));
     }
