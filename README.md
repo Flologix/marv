@@ -201,6 +201,7 @@ Sandboxed reads, edits and test runs go ahead on their own; a commit, the networ
 | `/yolo` | Run edits and sandboxed commands without asking (`/yolo on`, `/yolo off`) |
 | `/mode` | Plan mode: explore read-only, then approve a plan before any change (`/mode plan`, `/mode default`; shift+tab switches) |
 | `/permissions` | What Marv may do without asking: this session's "always" answers, pre-approved scopes, yolo, the sandbox and doors, and what's saved in your config |
+| `/add-dir` | Work in another folder too (`/add-dir ../other-repo`): Marv reads and changes files there, asked like the project's, and sandboxed commands can write there; saved for this project. `/add-dir` alone lists them, `/remove-dir <path>` drops one, and `marv --add-dir <path>` adds one at the start. Secret folders, the home folder and `/` are refused |
 | `/processes` | List the background processes Marv started (dev servers, watchers); `/processes stop <name>` stops one |
 | `/good`, `/bad` | Rate the last turn, with an optional note (`/bad edited the wrong file`) |
 | `/label` | Tag the last turn (`/label refactor, tests`) |
@@ -600,6 +601,7 @@ Two kinds of call ask a person every time, even in yolo, so `--approve` alone do
 | `--approve <name>` | Auto-approve calls in this scope (repeatable) |
 | `--approve-tainted` | Also approve egress in those scopes after the session read untrusted content |
 | `--approve-protected` | Also approve writes to protected paths (with `--approve files`) |
+| `--add-dir <path>` | Work in this folder too (repeatable): its files change as the project's do, and sandboxed commands can write there. Not saved |
 | `--answers <file.json>` | Answers to the model's questions (`ask_user`), keyed by question text: `{"Which database?": "SQLite"}`; without it they're refused and the model decides itself |
 | `--mode plan` | Plan only: Marv explores read-only and hands in a plan (in the JSON result's `plan`) without changing anything |
 | `--max-steps <N>` | Steps before the turn stops (`0` never stops) |

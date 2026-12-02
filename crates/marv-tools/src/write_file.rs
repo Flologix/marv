@@ -23,7 +23,7 @@ use crate::diff::{Diff, added_lines, change_summary, diff_text, shown_diff};
 use crate::edit_file::{INTERRUPTED_BEFORE_WRITE, await_before_change, package_json, protected_target, start_before_change};
 use crate::edit_match::{line_ending, with_line_ending};
 use crate::file_lock::with_file_lock;
-use crate::files::{is_directory, project_path, refuse_git, require_regular_file, resolve_in_project, touches_git};
+use crate::files::{is_directory, project_path, refuse_git_in, require_regular_file, resolve_in_project, touches_git};
 use crate::repair::repair_path_field;
 use crate::syntax::{broken_by, syntax_note};
 use crate::types::{Preview, Repaired, Scope, Tool, ToolContext, ToolError, ToolOutput};
@@ -69,7 +69,7 @@ pub fn plan_text(before: Option<&str>, content: &str, append: bool) -> (String, 
 pub async fn plan(input: &WriteFileInput, ctx: &ToolContext) -> Result<Plan, ToolError> {
     let absolute = resolve_in_project(ctx, &input.path)?;
     if ctx.confined {
-        refuse_git(&ctx.root, &absolute)?;
+        refuse_git_in(ctx, &absolute)?;
     }
     let shown = project_path(&ctx.root, &absolute);
     if is_directory(&absolute) {

@@ -16,6 +16,7 @@
 //! The engine never imports the TUI. It never writes to the terminal: clients run model text through
 //! `marv_core::printable()`.
 
+pub mod added_dirs;
 pub mod agents;
 pub mod approvals;
 pub mod checkpoints;

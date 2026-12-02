@@ -56,6 +56,9 @@ pub struct Plan {
     /// Paths inside a writable folder that stay read-only on top of it, mounted after the writable extras: the parts
     /// of a `.git` that a command changing the repository without asking may not touch (`git_guard::git_write_guard`).
     pub read_only_on_top: Vec<PathBuf>,
+    /// The session's added folders (#307) among [`Plan::writable`]: second project roots, whose protected names
+    /// Seatbelt denies by name as it does the project's (bubblewrap mounts what exists, through `read_only_on_top`).
+    pub added: Vec<PathBuf>,
     /// Paths inside the project that don't exist yet and must stay that way: each gets an empty read-only folder
     /// (a project without `.git`, so a command can't create a repository whose config git would run outside). bwrap
     /// leaves the empty mount point behind; [`SandboxBackend::after`] removes it.

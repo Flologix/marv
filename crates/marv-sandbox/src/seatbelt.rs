@@ -597,6 +597,14 @@ fn build_profile(plan: &Plan, run: &Invocation, fs: &dyn FsProbe, allow_links: b
             b.line(&format!("(deny file-write-unlink (literal {p}))"));
         }
     }
+    // The added folders (#307), second project roots: no protected name and no `.git` at any depth can be created or
+    // changed there, approved command or not (bwrap mounts the ones that exist read-only; nothing can mount here).
+    for (i, dir) in plan.added.iter().enumerate() {
+        let prefix = regex_prefix(&canon(dir), &format!("added folder {i}"))?;
+        let names: Vec<String> = PROTECTED_NAMES.iter().map(|n| any_case(n)).collect();
+        b.line(&name_rule("file-write*", &prefix, &names.join("|"), true));
+        b.line(&name_rule("file-write*", &prefix, &any_case(".git"), false));
+    }
     // No hard link to anything denied above, even inside the project or the private TMPDIR: Library, the masks,
     // Marv's folders, credentials, protected paths, read-only extras (see HARD_LINK_OP).
     for key in std::mem::take(&mut b.no_links) {
@@ -1610,6 +1618,7 @@ mod tests {
             read_only: vec!["/srv/ro".into()],
             writable: vec!["/srv/rw".into()],
             read_only_on_top: vec!["/srv/rw/config".into()],
+            added: vec!["/srv/rw".into()],
             placeholders: vec!["/Users/me/proj/.git".into()],
             project_read_only: false,
             protected: vec!["/Users/me/proj/.envrc".into()],
@@ -1629,6 +1638,7 @@ mod tests {
             read_only,
             writable,
             read_only_on_top,
+            added, // among `writable` (bwrap binds it there); Seatbelt adds its protected-name rules
             placeholders,
             project_read_only,
             protected,
@@ -1665,6 +1675,7 @@ mod tests {
             assert!(bwrap.contains(&*value.to_string_lossy()), "bwrap renders {}", value.display());
         }
         assert!(!network && bwrap.contains("--unshare-net") && !p.text.contains("remote ip"));
+        assert!(added == writable && p.text.contains("(regex #\"^/srv/rw/(.*/)?("), "{}", p.text);
         assert!(!project_read_only && p.text.contains("(allow file-write* (subpath (param \"PROJECT\")))"));
     }
 }

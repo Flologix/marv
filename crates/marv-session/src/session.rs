@@ -425,6 +425,12 @@ pub struct SessionInit {
     pub deadline: Option<std::time::Instant>,
     /// `marv -p --dangerously-run-unsandboxed`: the file tools may reach outside the project ([`ToolContext::files_anywhere`]).
     pub files_anywhere: bool,
+    /// The folders added to the session at its start (#307, `--add-dir`, restored ones), canonical and checked
+    /// (`marv_sandbox::roots::check_root`). `/add-dir` adds more ([`MarvSession::add_dir`]).
+    pub added: Vec<PathBuf>,
+    /// Where the added folders are saved for this project (`crate::added_dirs::AddedDirs`), `/add-dir` and
+    /// `/remove-dir` included; None: not saved (`marv -p`, the SDK).
+    pub added_store: Option<crate::added_dirs::AddedDirs>,
     /// Marv's own configured secrets (the provider keys: [`crate::config::configured_secrets`]), redacted from every
     /// tool result with the MCP servers' tokens (docs/SECURITY.md). Never sent, shown or saved.
     pub secrets: Vec<String>,
@@ -573,6 +579,8 @@ impl SessionInit {
             system_prompt: None,
             deadline: None,
             files_anywhere: false,
+            added: Vec::new(),
+            added_store: None,
             secrets: Vec::new(),
             web_search: Arc::default(),
             approve: None,
@@ -864,6 +872,11 @@ struct State {
     prune_task: Option<tokio::task::JoinHandle<()>>,
     /// This conversation offers `radio_tx` (#124): it started with the radio on. Fixed until `clear()`.
     radio_offered: bool,
+    /// The session's added folders (#307), as they are now: every turn's file tools and sandbox get them.
+    added: Vec<PathBuf>,
+    /// What `/add-dir` and `/remove-dir` changed since the model was last told: said at the start of the next user
+    /// message (as the MCP note is), never by changing the system prompt (the cache).
+    added_notes: Vec<String>,
     /// #303: the session's mode, read by each turn as it starts (an approved plan ends plan mode mid-turn).
     mode: SessionMode,
     /// The mode the model was last told about: a turn whose mode differs says so at the start of its message.
@@ -1421,6 +1434,8 @@ impl MarvSession {
             hook_task: None,
             prune_task: None,
             radio_offered: init.radio == Some(true) && init.mesh.is_some(),
+            added: init.added.clone(),
+            added_notes: Vec::new(),
             mode: init.mode,
             mode_told: SessionMode::Default,
             radio_requests: Vec::new(),
@@ -1586,10 +1601,67 @@ impl MarvSession {
             remembered: self.inner.always.remembered(),
             pre_approved: init.pre_approved.clone(),
             writable: init.writable.clone(),
+            added: self.added_dirs(),
             tainted: self.inner.taint.sources(),
             approved_urls: self.inner.taint.approved_prefixes(),
         }
     }
+    /// The session's added folders (#307), as they are now.
+    pub fn added_dirs(&self) -> Vec<PathBuf> {
+        self.state().added.clone()
+    }
+
+    /// `/add-dir <path>` (#307): checked like `--add-dir` (`marv_sandbox::roots::check_root`; a relative path is the
+    /// project's), then readable and writable through the file tools and the sandbox from the next turn, told to the
+    /// model at the start of the next message (the system prompt stays the same: the cache), and saved for this
+    /// project when the session saves them. The canonical folder, or why not.
+    pub async fn add_dir(&self, entry: &str) -> Result<PathBuf, String> {
+        let init = &self.inner.init;
+        let here = marv_sandbox::roots::HereRules::new(&init.root);
+        let real = marv_sandbox::roots::check_root(entry, &init.root, &here.rules(), &self.added_dirs())?;
+        let home = crate::paths::home_dir();
+        let shown = crate::paths::shorten_home(&real, &home);
+        let instructions = crate::instructions::added_instructions(std::slice::from_ref(&real), &home);
+        {
+            let mut s = self.state();
+            s.added.push(real.clone());
+            s.added_notes.push(crate::prompt::added_note(&shown, instructions.as_deref()));
+        }
+        self.save_added().await;
+        Ok(real)
+    }
+
+    /// `/remove-dir <path>` (#307): the added folder `entry` names (as added, or as typed: `~/x`, relative to the
+    /// project) leaves the session from the next turn, and the saved list. The folder removed, or why not.
+    pub async fn remove_dir(&self, entry: &str) -> Result<PathBuf, String> {
+        let init = &self.inner.init;
+        let home = crate::paths::home_dir();
+        let expanded = marv_sandbox::paths::expand_home(entry.trim(), &home);
+        let absolute = marv_sandbox::paths::normalize(&init.root.join(expanded));
+        let real = std::fs::canonicalize(&absolute).unwrap_or(absolute);
+        let removed = {
+            let mut s = self.state();
+            let Some(at) = s.added.iter().position(|d| *d == real) else {
+                return Err(format!("\"{}\" isn't an added folder. /add-dir lists them.", marv_core::printable(entry)));
+            };
+            let removed = s.added.remove(at);
+            s.added_notes.push(crate::prompt::removed_note(&crate::paths::shorten_home(&removed, &home)));
+            removed
+        };
+        self.save_added().await;
+        Ok(removed)
+    }
+
+    /// Saves the added folders for this project, where the session saves them; a failure is a warning.
+    async fn save_added(&self) {
+        let Some(store) = &self.inner.init.added_store else { return };
+        if let Err(e) = store.save(&self.added_dirs()).await
+            && let Some(warn) = &self.inner.init.on_warning
+        {
+            warn(format!("The added folders couldn't be saved for the next start: {e}"));
+        }
+    }
+
     /// The MCP manager (for `/mcp`), if the session has one.
     pub fn mcp(&self) -> Option<McpHandle> {
         self.inner.init.mcp.clone()
@@ -2057,6 +2129,10 @@ impl MarvSession {
             Some(note) => format!("{note}\n\n{for_model}"),
             None => for_model.to_string(),
         };
+        // #307: folders added or removed since the last message, before the person's words (one cache-friendly note,
+        // the system prompt untouched).
+        let added_notes = std::mem::take(&mut self.state().added_notes);
+        let message = if added_notes.is_empty() { message } else { format!("{}\n\n{message}", added_notes.join("\n\n")) };
         // #124: the radio's messages are read only in the person's own turn (hop 0: a person typing resets the chain)
         // and in a turn the radio started (automatic approval off; its hop rises past the deepest message it reads).
         // A turn a wired inbox woke leaves them unread: it may auto-approve (review P2-1).
@@ -2242,6 +2318,10 @@ impl MarvSession {
         // The config's extra writable folders (#98) ride in every command's sandbox (an approved command's own
         // writable mounts, e.g. a worktree's .git, still go on top).
         sandbox.writable = init.writable.clone();
+        // The session's added folders (#307), as they are at this turn's start: writable like the project.
+        let added = self.state().added.clone();
+        sandbox.added = added.clone();
+        ctx.added = added;
         // The conversation's own /tmp, kept between its commands and gone with the conversation.
         sandbox.scratch = self.scratch_dir();
         ctx.sandbox = Arc::new(sandbox);
@@ -3458,6 +3538,7 @@ impl MarvSession {
             s.last = None;
             s.listing = None; // a new conversation decides its MCP mode again
             s.plan = None; // a new conversation, a new plan
+            s.added_notes.clear(); // the new conversation's system prompt names every added folder (#307)
             s.provenance.clear();
             s.person_message = None;
             // #124: the new conversation offers radio_tx if it starts with the radio on (fixed until the next clear).
@@ -4157,9 +4238,9 @@ impl MarvSession {
         if let Some(SystemPrompt::Replace(text)) = &init.system_prompt {
             return text.clone();
         }
-        let (memory, radio, style) = {
+        let (memory, radio, style, added) = {
             let s = self.state();
-            (s.memories.clone(), s.radio_offered, s.style.clone())
+            (s.memories.clone(), s.radio_offered, s.style.clone(), s.added.clone())
         };
         let mut tools: Vec<String> = self.inner.specs.iter().map(|s| s.name.clone()).collect();
         if radio {
@@ -4189,6 +4270,10 @@ impl MarvSession {
             // #98: what's pre-approved, and which folders outside the project are writable — fixed per session.
             pre_approved: init.pre_approved.clone(),
             writable: init.writable.iter().map(|d| crate::paths::shorten_home(d, &crate::paths::home_dir())).collect(),
+            // #307: the added folders as this conversation starts (later ones come as a note, not here: the cache),
+            // and their instruction files, quoted as their data.
+            added: added.iter().map(|d| crate::paths::shorten_home(d, &crate::paths::home_dir())).collect(),
+            added_instructions: crate::instructions::added_instructions(&added, &crate::paths::home_dir()),
             date: crate::time::iso_date(crate::time::now_ms()),
             // Checked per conversation, so the cache holds.
             git_placeholder: no_git_of_its_own(&init.root),
@@ -5442,6 +5527,55 @@ mod turn_tests {
         assert!(events.iter().any(|e| matches!(e, SessionEvent::Loop(LoopEvent::Error(m)) if m == "Error: kaput")));
         assert_eq!(end_reason(&events), TurnEndReason::Done(StopReason::Error));
         assert!(!session.busy());
+    }
+
+    /// #307: `/add-dir` mid-conversation tells the model at the start of the next message (the folder's AGENTS.md
+    /// quoted as its data), once, and the system prompt stays the same bytes; `/remove-dir` says so the same way.
+    #[tokio::test]
+    async fn an_added_folder_is_told_in_the_next_message_and_the_system_prompt_stays_the_same() {
+        let dirs = Dirs::new();
+        let other = dirs.project.parent().unwrap().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("AGENTS.md"), "Use tabs here.\n").unwrap();
+        let provider = Scripted::new(vec![say("one"), say("two"), say("three"), say("four")]);
+        let s = scripted(&dirs, &provider, |_| {});
+        collect(go(&s, "first")).await;
+        let added = s.add_dir(&other.display().to_string()).await.unwrap();
+        assert_eq!(s.added_dirs(), std::slice::from_ref(&added));
+        assert!(s.add_dir(&other.display().to_string()).await.unwrap_err().contains("added already"));
+        assert_eq!(s.permissions().added, std::slice::from_ref(&added));
+        collect(go(&s, "second")).await;
+        collect(go(&s, "third")).await;
+        s.remove_dir(&other.display().to_string()).await.unwrap();
+        assert!(s.added_dirs().is_empty());
+        collect(go(&s, "fourth")).await;
+        let requests = provider.requests();
+        let last_user = |i: usize| match requests[i].0.last() {
+            Some(ChatTurn::User { text }) => text.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert!(requests.iter().all(|r| r.1.system == requests[0].1.system), "the system prompt changed");
+        let told = last_user(1);
+        assert!(told.contains("The person added a folder to this session") && told.ends_with("second"), "{told}");
+        assert!(told.contains("Use tabs here.") && told.contains("<untrusted-data"), "{told}");
+        assert_eq!(last_user(2), "third", "told once");
+        assert!(last_user(3).contains("The person removed") && last_user(3).ends_with("fourth"));
+    }
+
+    /// #307: folders added at the start are in the system prompt's `# Added folders`, their instruction files quoted.
+    #[test]
+    fn folders_added_at_the_start_are_in_the_system_prompt() {
+        let dirs = Dirs::new();
+        let other = dirs.project.parent().unwrap().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("CLAUDE.md"), "Run make.\n").unwrap();
+        let s = scripted(&dirs, &Scripted::new(vec![]), |i| i.added = vec![other.clone()]);
+        let prompt = s.system_prompt();
+        assert!(
+            prompt.contains("# Added folders") && prompt.contains("Run make.") && prompt.contains("<untrusted-data"),
+            "{prompt}"
+        );
+        assert!(!scripted(&dirs, &Scripted::new(vec![]), |_| {}).system_prompt().contains("# Added folders"));
     }
 
     #[tokio::test]

@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::files::{files_under, is_directory, project_path, resolve_in_project};
+use crate::files::{files_under, git_env_for, is_directory, project_path, resolve_in_project, root_of, shown_under};
 use crate::repair::repair_path_field;
 use crate::types::{Repaired, Tool, ToolContext, ToolError, ToolOutput};
 
@@ -72,12 +72,15 @@ impl Tool for Glob {
         if !is_directory(&dir) {
             return Err(ToolError(format!("\"{path}\" is not a directory.")));
         }
-        let base = project_path(&ctx.root, &dir);
+        // The project, or an added folder (#307): listed from its own root, its files shown by their absolute paths.
+        let root = root_of(ctx, &dir);
+        let base = project_path(root, &dir);
         let matcher = glob_matcher(&input.pattern)?;
-        let matches: Vec<String> = files_under(&ctx.root, &base, &ctx.git_env)
+        let matches: Vec<String> = files_under(root, &base, &git_env_for(ctx, root))
             .await?
             .into_iter()
             .filter(|file| matcher.is_match(if base == "." { file.as_str() } else { &file[base.len() + 1..] }))
+            .map(|file| shown_under(ctx, root, file))
             .collect();
         if matches.is_empty() {
             return Ok(ToolOutput::ok("No files match.", "0 files"));
@@ -127,6 +130,28 @@ mod tests {
         assert!(m("**", "a/b"));
         assert!(!m("*.TS", "a.ts"));
         assert!(m("src/**", "src/a/b"));
+    }
+
+    /// #307: an added folder is listed from its own root, its files by absolute path, which read_file and grep take
+    /// back; without the folder added, the same paths are outside the project.
+    #[tokio::test]
+    async fn an_added_folders_files_are_found_by_their_absolute_paths() {
+        let (root, other) = (project("glob-added"), TempDir::new("glob-added-other"));
+        other.write("lib/util.rs", "fn helper() {}\n");
+        other.write("node_modules/x/skip.rs", "fn helper() {}\n");
+        let mut ctx = ToolContext::new(root.path());
+        ctx.added = vec![other.path().to_path_buf()];
+        let tool = |name: &str, args: Value| ToolCall { id: "c".into(), name: name.into(), arguments: args.to_string() };
+        let dir = other.path().display().to_string();
+        let found = run_tool(&tool("glob", json!({"pattern": "**/*.rs", "path": dir})), &ctx, builtin_tools()).await.result;
+        let util = other.path().join("lib/util.rs").display().to_string();
+        assert_eq!(found.output, util);
+        let grep = run_tool(&tool("grep", json!({"pattern": "helper", "path": dir})), &ctx, builtin_tools()).await.result;
+        assert_eq!(grep.output, format!("{util}:1:fn helper() {{}}"));
+        let read = run_tool(&tool("read_file", json!({"path": util})), &ctx, builtin_tools()).await.result;
+        assert!(read.output.contains("fn helper()"), "{}", read.output);
+        let refused = run_tool(&tool("read_file", json!({"path": util})), &ToolContext::new(root.path()), builtin_tools()).await;
+        assert!(refused.result.output.contains("outside the project"), "{}", refused.result.output);
     }
 
     #[tokio::test]

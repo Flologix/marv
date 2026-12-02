@@ -1045,6 +1045,10 @@ pub struct Startup {
     pub pre_approved: Vec<String>,
     /// Extra writable sandbox folders (#98), resolved (canonical, refused ones left out).
     pub writable: Vec<PathBuf>,
+    /// The folders added to the session (#307): the project's saved ones and this run's `--add-dir`, checked.
+    pub added: Vec<PathBuf>,
+    /// Saved or `--add-dir` folders that were refused, for the startup notice.
+    pub added_problems: Vec<String>,
     /// Problems with those two (an unknown scope name, a refused writable folder), for the startup notice.
     pub approval_problems: Vec<String>,
     /// gh is there and logged in (checked once at startup): the session offers the github tool (#47).
@@ -1095,6 +1099,7 @@ pub struct Bridge {
     pre_approved: Vec<String>,
     writable: Vec<PathBuf>,
     approval_problems: Vec<String>,
+    added_problems: Vec<String>,
     sessions: Option<Arc<SessionStore>>,
     trajectories_dir: Option<PathBuf>,
     last_checks: Mutex<Option<ProjectCheckResult>>,
@@ -1243,11 +1248,15 @@ impl Bridge {
         // folders are resolved and checked already (refused ones are in approval_problems, not here).
         init.pre_approved = s.pre_approved.clone();
         init.writable = s.writable.clone();
+        // #307: the added folders, saved for this project as they change (/add-dir, /remove-dir).
+        init.added = s.added.clone();
+        init.added_store = Some(marv_session::added_dirs::AddedDirs::new(&s.config_dir, &s.root));
         // The person at this terminal approves each command on the host (#52); gh where it's logged in (#47).
         init.host_commands = true;
         init.github = s.github;
         // In a Herdr pane, the herdr tool (#74): reads, light actions, and commands and workers asked every time.
-        let outside: Vec<PathBuf> = std::iter::once(s.root.clone()).chain(s.writable.iter().cloned()).collect();
+        let outside: Vec<PathBuf> =
+            std::iter::once(s.root.clone()).chain(s.writable.iter().cloned()).chain(s.added.iter().cloned()).collect();
         init.herdr = marv_session::herdr_door::setup_from_env(&s.env, config.herdr_peers, &outside);
         // Spawned by a Marv whose conversation held untrusted text (MARV_TAINTED=1, #74): start tainted.
         init.tainted_at_start = marv_session::config::tainted_at_start(&s.env);
@@ -1315,6 +1324,7 @@ impl Bridge {
             pre_approved: s.pre_approved,
             writable: s.writable,
             approval_problems: s.approval_problems,
+            added_problems: s.added_problems,
             sessions: s.sessions,
             trajectories_dir,
             last_checks: Mutex::default(),
@@ -1485,6 +1495,26 @@ impl Bridge {
                     ),
                     detail: Some(vec!["Commands can write there without asking; nothing else outside the project.".into()]),
                 },
+            ));
+        }
+        // #307: the added folders, restored or from --add-dir, in one line; and any that were left out.
+        if let Some(line) = marv_session::added_dirs::startup_line(&self.session.added_dirs(), &self.home) {
+            notes.push((
+                NoticeTone::Info,
+                NoticeItem {
+                    text: line,
+                    detail: Some(vec![
+                        "Marv reads and changes files there, asked like the project's; sandboxed commands can write there."
+                            .into(),
+                        "/add-dir lists them and adds one; /remove-dir drops one.".into(),
+                    ]),
+                },
+            ));
+        }
+        if !self.added_problems.is_empty() {
+            notes.push((
+                NoticeTone::Warning,
+                NoticeItem { text: "A folder wasn't added".into(), detail: Some(self.added_problems.clone()) },
             ));
         }
         if let Some(cut) = cut {
@@ -2281,6 +2311,26 @@ impl Bridge {
             CommandAction::Plan { manage } => self.show_plan(manage).await,
             CommandAction::McpTrust => self.trust_mcp().await,
             CommandAction::TrustProject => self.trust_project().await,
+            CommandAction::AddDir { path: None } => {
+                self.emit(system(commands::added_dirs_text(&self.session.added_dirs(), &self.home), false))
+            }
+            CommandAction::AddDir { path: Some(path) } => match self.session.add_dir(&path).await {
+                Ok(dir) => self.emit(system(
+                    format!(
+                        "Added {}: Marv can read and change files there from your next message (asked like the project's), and sandboxed commands can write there. Saved for this project.",
+                        printable(&shorten_home(&dir, &self.home))
+                    ),
+                    false,
+                )),
+                Err(why) => self.emit(system(why, true)),
+            },
+            CommandAction::RemoveDir { path } => match self.session.remove_dir(&path).await {
+                Ok(dir) => self.emit(system(
+                    format!("Removed {} from this session and this project's saved folders.", printable(&shorten_home(&dir, &self.home))),
+                    false,
+                )),
+                Err(why) => self.emit(system(why, true)),
+            },
             CommandAction::McpAdd { args } => self.add_mcp(&args).await,
             CommandAction::McpSearch { words } => self.find_mcp(&words).await,
             CommandAction::McpRemove { name } => self.remove_mcp(&name).await,
@@ -3347,6 +3397,7 @@ pub fn resolve_writable(config: &[String], home: &Path, root: &Path, config_dir:
 pub async fn run(
     resume: Option<bool>,
     approve: Vec<String>,
+    add_dir: Vec<String>,
     model: Option<String>,
     local_model: Option<String>,
     quit: crate::signals::Quit,
@@ -3396,8 +3447,17 @@ pub async fn run(
     let (pre_approved, mut approval_problems) = merge_pre_approved(config.approve.clone(), &approve);
     let (writable, writable_problems) = resolve_writable(&config.writable, &home, &root, &config_dir);
     approval_problems.extend(writable_problems);
+    // #307: the folders this project's sessions work in besides it (saved in Marv's config folder, never a project
+    // file), then this run's --add-dir, each checked again; the list as it stands is saved back.
+    let added_store = marv_session::added_dirs::AddedDirs::new(&config_dir, &root);
+    let here = marv_sandbox::roots::HereRules::new(&root);
+    let (added, added_problems) = marv_session::added_dirs::restore(&added_store.read(), &add_dir, &root, &here.rules());
+    if added != added_store.read() {
+        let _ = added_store.save(&added).await;
+    }
     // Where a door's program (gh, herdr) is never taken from: the project and the sandbox's writable folders.
-    let door_outside: Vec<PathBuf> = std::iter::once(root.clone()).chain(writable.iter().cloned()).collect();
+    let door_outside: Vec<PathBuf> =
+        std::iter::once(root.clone()).chain(writable.iter().cloned()).chain(added.iter().cloned()).collect();
     // Whether to offer the github tool (#47): asked of gh once, alongside the rest of startup, since the tool list is
     // fixed for the session. At most 2 s (gh auth status asks GitHub; offline it falls back to gh's hosts.yml). gh is
     // never taken from the project or a sandbox-writable folder (only an absolute PATH entry outside them).
@@ -3471,6 +3531,8 @@ pub async fn run(
         sandbox_available: marv_sandbox::backend().available(),
         pre_approved,
         writable,
+        added,
+        added_problems,
         approval_problems,
         github,
         sessions: Some(Arc::new(SessionStore::new(config_dir.join("sessions")))),
@@ -3743,6 +3805,8 @@ mod tests {
             sandbox_available: false,
             pre_approved: Vec::new(),
             writable: Vec::new(),
+            added: Vec::new(),
+            added_problems: Vec::new(),
             approval_problems: Vec::new(),
             github: false,
             sessions: Some(Arc::new(SessionStore::new(dirs.config.join("sessions")))),
