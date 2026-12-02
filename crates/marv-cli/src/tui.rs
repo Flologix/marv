@@ -365,6 +365,14 @@ pub fn map_loop(event: &LoopEvent, totals: &dyn Fn() -> view::Totals) -> Option<
         L::Discarded { .. } => return None,
         // Marv #63: the session's compaction notice that follows says what was done about it.
         L::Overflow { .. } => return None,
+        // #319: a background subagent's report went in: one line says so (its first line, Marv's own, names it).
+        L::Note { kind: marv_agent::agent::NoteKind::BackgroundAgent, text } => {
+            let first = text.lines().next().unwrap_or("").trim_start_matches("[Marv: ").trim_end_matches(']');
+            let first = first.strip_suffix(" Its report:").unwrap_or(first);
+            let shown =
+                first.strip_prefix("background subagent ").map_or_else(|| first.to_string(), |rest| format!("Subagent {rest}"));
+            system(format!("✻ {} Its report went to Marv.", printable(&shown)), false)
+        }
         // marv-rs: Marv's notes to the model are for the logs (stream-json, the trajectory); the TUI shows what follows.
         L::Note { .. } => return None,
         L::TextDelta(text) => UiEvent::TextDelta(text.clone()),
@@ -1483,6 +1491,11 @@ impl Bridge {
         init.on_warning = Some(Arc::new(move |text: String| {
             let _ = on_warning.send(system(text, true));
         }));
+        // #319: a background subagent finished between turns (its label is the model's words).
+        let on_notice = tx.clone();
+        init.on_notice = Some(Arc::new(move |text: String| {
+            let _ = on_notice.send(system(format!("✻ {}", printable(&text)), false));
+        }));
         // #324: notifications, from the user's own config only. The bell is the App's to write (it owns the terminal):
         // OSC 777 where the terminal is known to take it (VTE's, foot), OSC 9 elsewhere.
         let notifier = config.notify.clone().map(|settings| {
@@ -1649,6 +1662,17 @@ impl Bridge {
             // #310: only a style other than default is worth the room.
             style: Some(self.session.style()).filter(|s| s != marv_session::styles::DEFAULT_STYLE),
             plan: self.session.mode() == marv_session::session::SessionMode::Plan,
+            // #319: one line per background subagent still running (the registry calls on_change as they go).
+            agents: self
+                .session
+                .subagents()
+                .into_iter()
+                .filter(|a| a.running && a.background)
+                .map(|a| {
+                    let line = if a.line.is_empty() { "starting…".to_string() } else { a.line };
+                    format!("{} · {} · {line}", a.id, a.label)
+                })
+                .collect(),
         }
     }
 
@@ -2653,6 +2677,11 @@ impl Bridge {
                     });
                 });
             }
+            CommandAction::StopSubagent { id } => self.emit(if self.session.stop_subagent(&id) {
+                system(format!("Stopping {}: its report says what it finished.", printable(&id)), false)
+            } else {
+                system(format!("No running subagent \"{}\". /agents lists them.", printable(&id)), true)
+            }),
             CommandAction::Peers { read, stop } => {
                 if !self.session.herdr_offered() {
                     return self.emit(system("No Herdr peers here: Marv isn't running in a Herdr pane.", true));
@@ -3384,6 +3413,7 @@ impl Bridge {
             }
         });
         let style = self.session.style();
+        let subagents = self.session.subagents();
         let ctx = CommandContext {
             config: &config,
             config_path: shorten_home(&self.store.path, &self.home),
@@ -3404,6 +3434,7 @@ impl Bridge {
             mesh: mesh.as_ref(),
             permissions: Some(&permissions),
             diagnostics: diagnostics.as_ref(),
+            subagents: &subagents,
         };
         commands::run_command(line, &ctx)
     }

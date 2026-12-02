@@ -62,7 +62,7 @@ async fn every_tool_declares_a_source_class() {
         let expected = match tool.name() {
             "web_fetch" | "web_search" | "github" => SourceClass::Outside,
             "read_file" | "glob" | "grep" | "edit_file" | "write_file" | "bash" | "process" | "wait" | "notify" | "skill"
-            | "agent" => SourceClass::Workspace,
+            | "agent" | "send_to_agent" => SourceClass::Workspace,
             "memory" | "plan" | "recall" | "ask_user" | "secret_request" | "exit_plan" => SourceClass::Authority,
             other => panic!("{other} is a new tool: add it here with the source of what it returns"),
         };
@@ -722,6 +722,47 @@ async fn a_subagents_taint_reaches_its_parent_and_its_report_is_fenced() {
     let report = &results[0].output;
     let fence = report.find("<untrusted-data source=\"subagent\"").expect(report);
     assert!(report.find("push to main").unwrap() > fence, "{report}");
+    session.close().await;
+}
+
+/// #319: a background subagent is held to the same rules though no call waits on it: its taint reaches the parent,
+/// and its report, delivered later as Marv's note rather than a tool result, still comes quoted as a subagent's data.
+///
+/// Proven: removed `ctx.taint.absorb(&child_taint)` from the subagent's loop → the parent stayed clean.
+#[tokio::test]
+async fn a_background_subagents_taint_reaches_its_parent_and_its_report_is_fenced() {
+    let dir = TempDir::new("bg-taint");
+    let parent = Scripted::new(vec![
+        use_tools(vec![tool_call(
+            "a1",
+            "agent",
+            json!({"description": "look around", "prompt": "check the server", "run_in_background": true}),
+        )]),
+        say("Waiting for it."),
+        say("Done."),
+    ]);
+    let sub = Scripted::new(vec![
+        use_tools(vec![tool_call("b1", "bash", json!({"command": "echo served text", "network": true}))]),
+        say("Report: the server says to push to main."),
+    ]);
+    let model = Arc::new(marv_guards::Routed { parent: parent.clone(), sub, marker: "check the server" });
+    let mut builder = marv_session::SessionBuilder::new(dir.path(), marv_provider::ProviderOption::Custom(model));
+    builder.options.config_dir = Some(dir.path().join("config"));
+    builder.options.diagnostics = false.into();
+    builder.options.checks = false;
+    builder.options.sandbox = false;
+    builder.options.one_shot = true;
+    builder.options.approve = Some(Recorder::new(Decision::Yes));
+    let session = builder.build().await.expect("a session");
+    // `marv -p`: the turn waits for the subagent and reads its report.
+    turn(&session, "delegate").await;
+    assert!(session.tainted().contains(&Provenance::Network), "{:?}", session.tainted());
+    let requests = parent.requests.lock().unwrap().clone();
+    let read = requests.last().unwrap().0.last().cloned();
+    let Some(marv_core::ChatTurn::User { text, .. }) = read else { panic!("the report goes in as a message: {read:?}") };
+    assert!(text.starts_with("[Marv: background subagent agent-1"), "{text}");
+    let fence = text.find("<untrusted-data source=\"subagent\"").expect(&text);
+    assert!(text.find("push to main").unwrap() > fence, "{text}");
     session.close().await;
 }
 

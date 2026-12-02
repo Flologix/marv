@@ -70,6 +70,10 @@
 //!   line; one a request already carried (an empty reply's retry resends it) is never rewritten, so they wait. Each
 //!   yields a `SentNow` once it's in the history. Nothing is stopped for one. Not during a cancel, and not after the
 //!   run ended: the session hands those back.
+//! - **Background subagents' reports** (`background`, [`crate::background`]; marv-rs #319): delivered with the
+//!   "send now" messages, at the same boundaries and by the same rules, as Marv's note after the person's words (a
+//!   `Note` of kind `BackgroundAgent` each). With `wait_for_background` (`marv -p`), a plain answer while some still
+//!   run doesn't end the run: it waits for the next report (or a stop, or the deadline) and reads it in one more step.
 //! - Marv #63 **overflow recovery**: a reply that failed because the request was longer than the window
 //!   (`marv_provider::errors::is_context_overflow`) goes to `on_overflow` when it's set: nothing of the failed reply
 //!   enters the history, an [`LoopEvent::Overflow`] replaces the `Error`, and `Recovered` sends the same step again
@@ -630,6 +634,8 @@ pub enum NoteKind {
     AfterStep,
     /// [`answer_checkpoint_note`] (#289).
     AnswerCheckpoint,
+    /// A background subagent's report (#319, [`crate::background`]).
+    BackgroundAgent,
 }
 
 impl NoteKind {
@@ -648,6 +654,7 @@ impl NoteKind {
             Self::SelfSummary => "self_summary",
             Self::AfterStep => "after_step",
             Self::AnswerCheckpoint => "answer_checkpoint",
+            Self::BackgroundAgent => "background_agent",
         }
     }
 }
@@ -829,6 +836,12 @@ pub struct AgentOptions {
     /// The person's "send now" messages, appended at the next step boundary ([`crate::send_now`]). The session sets
     /// it for the main agent only.
     pub send_now: Option<SendNow>,
+    /// #319: the session's background subagents' reports, appended at the next step boundary like `send_now`. The
+    /// session sets it for the main agent only.
+    pub background: Option<crate::background::BackgroundReports>,
+    /// #319: a plain answer while background subagents still run waits for them instead of ending the run
+    /// (`marv -p`: nobody would read their reports otherwise).
+    pub wait_for_background: bool,
     /// marv-rs: when the run must be done (`marv -p --time-limit`): the time-left footer, the wrap-up note, and the
     /// stop at the deadline (the module doc's "Run deadline"). None: no limit.
     pub deadline: Option<std::time::Instant>,
@@ -866,6 +879,8 @@ impl AgentOptions {
             wrap_up_at_limit: false,
             debug_raw: false,
             send_now: None,
+            background: None,
+            wait_for_background: false,
             deadline: None,
             answer_checkpoint: 0,
             retool: None,
@@ -1142,6 +1157,8 @@ enum Phase {
     /// message when it was the wrap-up request).
     Overflow(String, Option<String>),
     AfterStep(Vec<ToolRun>),
+    /// #319: a plain answer came while background subagents run (`wait_for_background`): wait for their next report.
+    WaitBackground,
 }
 
 /// The loop's state between pulls. A resumable state machine instead of Marv's generator:
@@ -1478,7 +1495,35 @@ impl LoopState {
                 self.answer_checkpoint();
                 self.next_step();
             }
+            Phase::WaitBackground => {
+                if let Some(background) = self.options.background.clone() {
+                    let cancel = self.options.cancel.clone();
+                    tokio::select! {
+                        () = background.wait() => {}
+                        () = cancel.cancelled() => {}
+                    }
+                }
+                if self.aborted() {
+                    return self.finish(StopReason::Aborted);
+                }
+                if self.can_deliver() {
+                    return self.next_step();
+                }
+                if self.waits_for_background() {
+                    self.phase = Phase::WaitBackground;
+                } else {
+                    self.finish(StopReason::End);
+                }
+            }
         }
+    }
+
+    /// #319: whether a run about to end on a plain answer waits for background subagents instead: some still run,
+    /// the run must wait for them (`wait_for_background`), and the step that reads their reports isn't at the limit.
+    fn waits_for_background(&self) -> bool {
+        self.options.wait_for_background
+            && self.options.background.as_ref().is_some_and(|b| b.running() > 0)
+            && !at_step_limit(self.step + 1, self.options.max_steps)
     }
 
     /// #289: the once-a-turn nudge to answer, after `answer_checkpoint` calls with no text to the user and no file
@@ -1785,6 +1830,11 @@ impl LoopState {
                     return self.next_step();
                 }
             }
+            // #319: `marv -p` doesn't end while its background subagents run: their reports are read first.
+            if !aborted && self.waits_for_background() {
+                self.phase = Phase::WaitBackground;
+                return;
+            }
             return self.finish(if aborted { StopReason::Aborted } else { StopReason::End });
         }
         let runner = &self.options.runner;
@@ -1825,15 +1875,17 @@ impl LoopState {
     /// "Send now": appends the person's waiting messages as user messages, if the history is at a step boundary
     /// (every call answered: never between a call and its result), and says so. True when any went in. Not while
     /// the run is being stopped: they stay waiting, and the session hands them back.
+    /// #319: background subagents' reports go in the same way, after the person's words (theirs come first: what the
+    /// person said is what the model should weigh first), each logged as a `BackgroundAgent` note.
     fn deliver_sent_now(&mut self) -> bool {
-        let Some(send_now) = self.options.send_now.clone() else { return false };
         if !self.can_deliver() {
             return false;
         }
-        let texts = {
+        let (texts, reports) = {
             let mut history = self.options.history.lock().unwrap_or_else(|e| e.into_inner());
-            let texts = send_now.take();
-            let joined = texts.join("\n\n");
+            let texts = self.options.send_now.as_ref().map(SendNow::take).unwrap_or_default();
+            let reports = self.options.background.as_ref().map(|b| b.take()).unwrap_or_default();
+            let joined = texts.iter().chain(&reports).cloned().collect::<Vec<_>>().join("\n\n");
             // Never two user turns in a row: a user turn that no request has carried yet (the turn's own message, a
             // check's note, a nudge) takes the person's words after a blank line. One already sent is never rewritten.
             match history.last_mut() {
@@ -1843,10 +1895,13 @@ impl LoopState {
                 }
                 _ => history.push(ChatTurn::user(joined)),
             }
-            texts
+            (texts, reports)
         };
         for text in texts {
             self.emit(LoopEvent::SentNow { text });
+        }
+        for text in reports {
+            self.emit(LoopEvent::Note { kind: NoteKind::BackgroundAgent, text });
         }
         true
     }
@@ -1856,8 +1911,9 @@ impl LoopState {
     /// same request again after an empty reply: appending would make two user turns in a row, rewriting it would
     /// break the cache). Then they wait for the next boundary.
     fn can_deliver(&self) -> bool {
-        let Some(send_now) = &self.options.send_now else { return false };
-        if send_now.is_empty() || self.aborted() {
+        let person = self.options.send_now.as_ref().is_some_and(|q| !q.is_empty());
+        let reports = self.options.background.as_ref().is_some_and(|b| !b.is_empty());
+        if !(person || reports) || self.aborted() {
             return false;
         }
         let history = self.options.history.lock().unwrap_or_else(|e| e.into_inner());
@@ -5081,6 +5137,119 @@ mod tests {
         // The retry is the same request (cached): "go" was sent, so it isn't rewritten and nothing follows it.
         assert_eq!(requests[1].0, requests[0].0);
         assert_eq!(requests[2].0, [user("go"), said("Ok."), user("and b")]);
+    }
+
+    // #319: background subagents' reports.
+
+    /// A runner whose calls each finish one background subagent with `report` while they run.
+    fn reporting(r: &crate::background::BackgroundReports, report: &'static str) -> FakeRunner {
+        let r = r.clone();
+        let run: RunFn = Arc::new(move |c, cancel| {
+            r.finished(report.to_string());
+            fake_tool()(c, cancel)
+        });
+        FakeRunner { run, parallel: |_| true }
+    }
+
+    #[tokio::test]
+    async fn a_background_report_goes_in_once_at_the_next_step_boundary_after_the_persons_words() {
+        let provider = Arc::new(ScriptedProvider::new(vec![use_tools(&[call("c1", "a.ts")]), say("Done."), say("Never.")]));
+        let r = crate::background::BackgroundReports::new();
+        r.started();
+        let q = SendNow::new();
+        let h = history(vec![user("go")]);
+        let mut runner = reporting(&r, "[Marv: agent-1 finished]");
+        let sending_q = q.clone();
+        let inner = runner.run.clone();
+        runner.run = Arc::new(move |c, cancel| {
+            let _ = sending_q.push("also b".into());
+            inner(c, cancel)
+        });
+        let events = collect(AgentOptions {
+            send_now: Some(q.clone()),
+            background: Some(r.clone()),
+            ..options(provider.clone(), &h, runner)
+        })
+        .await;
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2, "delivered once, and nothing more after the plain answer");
+        assert_eq!(requests[1].0.last(), Some(&ChatTurn::user("also b\n\n[Marv: agent-1 finished]")));
+        assert_eq!(
+            count(
+                &events,
+                |e| matches!(e, LoopEvent::Note { kind: NoteKind::BackgroundAgent, text } if text.contains("agent-1"))
+            ),
+            1
+        );
+        assert!(r.is_empty());
+        assert_eq!(end(&events), Some(StopReason::End));
+    }
+
+    #[tokio::test]
+    async fn without_waiting_a_plain_answer_ends_the_run_and_a_later_report_waits_for_the_next_one() {
+        let provider = Arc::new(ScriptedProvider::new(vec![say("Started it."), say("Read it.")]));
+        let r = crate::background::BackgroundReports::new();
+        r.started();
+        let h = history(vec![user("go")]);
+        let events = collect(AgentOptions { background: Some(r.clone()), ..options(provider.clone(), &h, plain()) }).await;
+        assert_eq!(end(&events), Some(StopReason::End));
+        assert_eq!(provider.requests().len(), 1);
+        // It finishes after the turn: the next turn's first request carries it, after the person's new message.
+        r.finished("[Marv: report]".into());
+        h.lock().unwrap().push(user("next"));
+        collect(AgentOptions { background: Some(r.clone()), ..options(provider.clone(), &h, plain()) }).await;
+        assert_eq!(provider.requests()[1].0.last(), Some(&ChatTurn::user("next\n\n[Marv: report]")));
+    }
+
+    #[tokio::test]
+    async fn waiting_for_background_holds_the_run_until_the_report_and_reads_it() {
+        let provider = Arc::new(ScriptedProvider::new(vec![say("Waiting on it."), say("Final, with the report.")]));
+        let r = crate::background::BackgroundReports::new();
+        r.started();
+        let h = history(vec![user("go")]);
+        let finisher = {
+            let r = r.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                r.finished("[Marv: late report]".into());
+            })
+        };
+        let events = collect(AgentOptions {
+            background: Some(r.clone()),
+            wait_for_background: true,
+            ..options(provider.clone(), &h, plain())
+        })
+        .await;
+        finisher.await.unwrap();
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].0.last(), Some(&ChatTurn::user("[Marv: late report]")));
+        assert_eq!(end(&events), Some(StopReason::End));
+    }
+
+    #[tokio::test]
+    async fn waiting_for_background_stops_with_a_stop() {
+        let provider = Arc::new(ScriptedProvider::new(vec![say("Waiting on it.")]));
+        let r = crate::background::BackgroundReports::new();
+        r.started();
+        let cancel = CancellationToken::new();
+        let stopper = {
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                cancel.cancel();
+            })
+        };
+        let events = collect(AgentOptions {
+            background: Some(r.clone()),
+            wait_for_background: true,
+            cancel,
+            ..options(provider.clone(), &history(vec![user("go")]), plain())
+        })
+        .await;
+        stopper.await.unwrap();
+        assert_eq!(end(&events), Some(StopReason::Aborted));
+        assert_eq!(r.running(), 1, "the subagent itself isn't the loop's to stop");
     }
 
     /// A run with `max_steps` 1 whose only step's call runs while the person sends "and b"; `on_limit` answers.

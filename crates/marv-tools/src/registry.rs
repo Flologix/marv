@@ -73,6 +73,7 @@ pub fn declined_because(reason: &str) -> String {
 /// marv-rs's `wait` (#323) follows process, which starts what it mostly waits for; `notify` (#324) follows ask_user,
 /// the other tool that reaches the person, and is offered only where the user configured a sink (the session drops
 /// it otherwise, as it drops process).
+/// marv-rs #319's `send_to_agent` comes after `recall`, last, for the same reason as `recall`.
 /// `github` is offered only where the session has it ([`tool_specs_for`]). `apply_patch` (#66) isn't registered until
 /// it's built.
 pub fn builtin_tools() -> &'static [ToolRef] {
@@ -100,6 +101,7 @@ pub fn builtin_tools() -> &'static [ToolRef] {
             Arc::new(crate::exit_plan::ExitPlan),
             Arc::new(crate::agent::Agent),
             Arc::new(crate::recall::Recall),
+            Arc::new(crate::send_to_agent::SendToAgent),
         ]
     })
 }
@@ -938,14 +940,16 @@ mod tests {
                 "exit_plan",
                 "agent",
                 // marv-rs, after Marv #63: last, always offered.
-                "recall"
+                "recall",
+                // marv-rs #319: after it, always offered.
+                "send_to_agent"
             ]
         );
         assert!(!tool_specs_for(false, true, true).iter().any(|s| s.name == "skill"));
-        assert_eq!(tool_specs_for(true, true, true).len(), 19);
+        assert_eq!(tool_specs_for(true, true, true).len(), 20);
         assert!(!tool_specs_for(true, true, true).iter().any(|s| s.name == "exit_plan"));
         assert!(!tool_specs_for(true, false, true).iter().any(|s| s.name == "plan"));
-        assert_eq!(tool_specs_for(true, false, true).len(), 18);
+        assert_eq!(tool_specs_for(true, false, true).len(), 19);
         // github only where it's offered (#47), the same values every time (cache).
         assert!(!tool_specs_for(true, true, false).iter().any(|s| s.name == "github"));
         assert_eq!(tool_specs_for(true, true, true), tool_specs_for(true, true, true));
@@ -1144,6 +1148,7 @@ mod tests {
             ("agent", json!({"description": "d", "prompt": "p"})),
             ("recall", json!({"query": "q"})),
             ("recall", json!({"page": 1})),
+            ("send_to_agent", json!({"id": "agent-1", "message": "m"})),
         ];
         for tool in builtin_tools() {
             assert!(calls.iter().any(|(name, _)| *name == tool.name()), "no minimal call for {}", tool.name());

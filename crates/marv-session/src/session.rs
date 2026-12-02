@@ -550,6 +550,9 @@ pub struct SessionInit {
     pub on_change: Option<Notify>,
     /// Something the user should hear about (a trajectory that can't be written).
     pub on_warning: Option<Warn>,
+    /// #319: a line for the person outside a turn, in Marv's words (a background subagent finished after the turn
+    /// ended: its report goes with the next message).
+    pub on_notice: Option<Warn>,
     /// Config files that couldn't be read, for the client to show.
     pub problems: Vec<String>,
     /// Offer the process tool (Marv #51): servers and watchers that keep running in their own sandbox, their ports
@@ -662,6 +665,7 @@ impl SessionInit {
             transcript: None,
             on_change: None,
             on_warning: None,
+            on_notice: None,
             problems: Vec::new(),
             processes: true,
             process_manager: None,
@@ -1050,6 +1054,10 @@ struct Inner {
     nested: Arc<crate::instructions::NestedInstructions>,
     /// The running turn's radio hop (#124): what `radio_tx` sends carries it.
     radio_hop: Arc<crate::radio::TurnHop>,
+    /// #319: the main agent's subagents (ids, background runs, kept conversations). Background ones outlive turns but
+    /// not their conversation: `clear()`, `resume()`, a rewind of the conversation and `fork()` stop them and drop
+    /// their reports; `close()` stops them all.
+    subagents: crate::background::Subagents,
     state: Mutex<State>,
 }
 
@@ -1566,6 +1574,7 @@ impl MarvSession {
             peers: Arc::default(),
             start_taint_marked: AtomicBool::new(false),
             radio_hop: Arc::default(),
+            subagents: crate::background::Subagents::new(init.on_change.clone(), init.on_notice.clone()),
             state: Mutex::new(state),
             tool_output_hold: Mutex::default(),
             swap_hold: Mutex::default(),
@@ -1913,6 +1922,7 @@ impl MarvSession {
             s.current = Some(stop.clone());
             s.working = Some(done.clone());
             s.send_now = Some(marv_agent::agent::SendNow::new());
+            self.inner.subagents.set_turn_open(true);
         }
         if let Some(outer) = options.cancel.clone() {
             let stop = stop.clone();
@@ -2018,8 +2028,14 @@ impl MarvSession {
             s.current = None;
             s.running = false;
             s.turn_open = None;
+            self.inner.subagents.set_turn_open(false);
             s.send_now.take().map(|q| q.close()).unwrap_or_default()
         };
+        // #319: a background subagent that finished after the turn's last step boundary: its report waits for the
+        // next message (one finishing from now on says so itself, through `on_notice`).
+        if !self.inner.subagents.reports.is_empty() {
+            emit(SessionEvent::Notice { text: "A background subagent finished: its report goes with your next message.".into() });
+        }
         // At once (#212 review): a quit just after the turn ended mustn't resume it as cut off, without its reply.
         self.save_at_once();
         if !not_sent.is_empty() {
@@ -2658,6 +2674,7 @@ impl MarvSession {
             always: always.clone(),
             sink: sink.clone(),
             mesh: init.mesh.clone().map(|mesh| MeshAccess { mesh, approver: self.wire_approver() }),
+            subagents: self.inner.subagents.clone(),
             hooks: event_hooks.clone(),
         });
         let mut ctx = ToolContext::new(&init.root);
@@ -2874,6 +2891,10 @@ impl MarvSession {
         options.deadline = init.deadline;
         // The person's "send now" messages: the main agent's alone, at its step boundaries.
         options.send_now = self.state().send_now.clone();
+        // #319: background subagents' reports, at the same boundaries. `marv -p` waits for them before it ends: no
+        // one would read them after.
+        options.background = Some(self.inner.subagents.reports.clone());
+        options.wait_for_background = init.one_shot;
         // #289: a once-a-turn nudge to answer an open-ended question, appended to the history like every note. Not in
         // plan mode (#303): its exploration is read-only by design and ends in exit_plan, so "answer now" would only
         // cut the plan short; a plan approved mid-turn goes on with this turn's (off) setting.
@@ -3458,7 +3479,7 @@ impl MarvSession {
                 fenced(text).unwrap_or(match name.as_str() {
                     // As `SavedSession::taint_sources` reads an old file: GitHub's text is GitHub's (a networked
                     // command's output carries its own `network` fence, read above).
-                    "web_fetch" | "web_search" | "agent" => Provenance::Web,
+                    "web_fetch" | "web_search" | "agent" | "send_to_agent" => Provenance::Web,
                     "github" => Provenance::Github,
                     n if n.starts_with("mcp") => Provenance::Mcp,
                     n if n.starts_with("mesh") || n.starts_with("radio") => Provenance::Mesh,
@@ -3950,6 +3971,8 @@ impl MarvSession {
             s.radio_offered = self.radio_on_now();
         }
         self.hold_tool_output(); // the new id's folder (#61)
+        // #319: the cleared conversation's subagents go with it (stopped, their reports dropped).
+        self.inner.subagents.new_conversation();
         lock(&self.inner.loaded).clear();
         self.inner.file_versions.forget_all(); // the new conversation has read nothing yet
         self.inner.nested.reset();
@@ -3989,6 +4012,9 @@ impl MarvSession {
             ResumeTarget::Id(id) => store.load(root, id).await,
         };
         let Some(saved) = saved else { return Ok(None) };
+        // #319: the subagents of the conversation being left go with it (stopped, their reports dropped). Not under
+        // the state lock: it tells the UI, which reads the session back.
+        self.inner.subagents.new_conversation();
         let (resumed, id) = {
             let transcript = self.transcript();
             let mut s = self.state();
@@ -4552,6 +4578,17 @@ impl MarvSession {
         if let Some(notifier) = &self.inner.init.notify {
             notifier.settle(std::time::Duration::from_millis(1500)).await;
         }
+        self.inner.subagents.stop_all();
+    }
+
+    /// #319: the main agent's subagents this session keeps (running ones, and the last finished ones), oldest first.
+    pub fn subagents(&self) -> Vec<crate::background::SubagentInfo> {
+        self.inner.subagents.list()
+    }
+
+    /// #319: stops a running subagent by id (`/agents stop`). False: none running has that id.
+    pub fn stop_subagent(&self, id: &str) -> bool {
+        self.inner.subagents.stop(id)
     }
 
     /// The project's root files as this session loaded them, and where they stood, for `/trust`.
@@ -9084,6 +9121,246 @@ mod turn_tests {
         assert!(!tool_names(&sub_requests[0].1).contains(&"plan".to_string()));
         assert!(text_of(sub_requests[1].0.last().unwrap()).starts_with("Unknown tool \"plan\""));
         assert_eq!(session.plan(), None);
+    }
+
+    // #319: background subagents and follow-ups, through whole turns.
+
+    /// A parent and a subagent model, told apart by the subagent's prompt ("sub-task") in the history. `gate`: the
+    /// subagent's first reply waits for it (so a test decides when it finishes).
+    fn routed(parent: &Scripted, sub: &Scripted, gate: Option<Arc<tokio::sync::Notify>>) -> TestFactory {
+        let (p, s) = (parent.clone(), sub.clone());
+        let first = Arc::new(AtomicBool::new(true));
+        fixed(Arc::new(Hook(move |history: &[ChatTurn], options: &StreamOptions| {
+            let is_sub = history.iter().any(|t| matches!(t, ChatTurn::User { text, .. } if text.contains("sub-task")));
+            if !is_sub {
+                return p.stream(history, options.clone());
+            }
+            let stream = s.stream(history, options.clone());
+            match gate.clone().filter(|_| first.swap(false, Ordering::SeqCst)) {
+                Some(gate) => Box::pin(
+                    futures::stream::once(async move {
+                        gate.notified().await;
+                        stream
+                    })
+                    .flatten(),
+                ),
+                None => stream,
+            }
+        })))
+    }
+
+    fn background_call(id: &str) -> ToolCall {
+        call(
+            id,
+            "agent",
+            serde_json::json!({ "type": "explore", "description": "side question", "prompt": "sub-task: where is milk?", "run_in_background": true }),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_background_subagent_returns_at_once_and_its_report_goes_with_the_next_message_once() {
+        let dirs = Dirs::new();
+        let parent = Scripted::new(vec![use_tools(vec![background_call("a1")]), say("Started it."), say("Thanks.")]);
+        let sub = Scripted::new(vec![say("In notes.txt.")]);
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let notices = Arc::new(Mutex::new(Vec::<String>::new()));
+        let heard = notices.clone();
+        let session = make(&dirs, routed(&parent, &sub, Some(gate.clone())), |i| {
+            i.on_notice = Some(Arc::new(move |t: String| lock(&heard).push(t)));
+        });
+        let events = collect(go(&session, "do the main thing")).await;
+        // The call came back at once, with the id, while the subagent still waited on its model.
+        let started = events.iter().find_map(|e| match e {
+            SessionEvent::Loop(LoopEvent::ToolEnd { run, .. }) => Some(run.result.output.clone()),
+            _ => None,
+        });
+        assert!(started.unwrap().starts_with("Started agent-1 (explore · side question) in the background."));
+        assert!(session.subagents()[0].running);
+        assert_eq!(parent.requests().len(), 2);
+        // It finishes after the turn: the person hears so, and the report waits.
+        gate.notify_one();
+        for _ in 0..200 {
+            if !session.subagents()[0].running {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(!session.subagents()[0].running);
+        assert_eq!(
+            *lock(&notices),
+            ["Subagent agent-1 (explore · side question) finished: its report goes with your next message."]
+        );
+        collect(go(&session, "and now?")).await;
+        let third = &parent.requests()[2].0;
+        let last = user_texts(third).pop().unwrap();
+        assert!(
+            last.starts_with(
+                "and now?\n\n[Marv: background subagent agent-1 (explore · side question) finished. Its report:]\nIn notes.txt."
+            ),
+            "{last}"
+        );
+        // Exactly once: not again in a later turn.
+        collect(go(&session, "more")).await;
+        let fourth = user_texts(&parent.requests()[3].0).pop().unwrap();
+        assert_eq!(fourth, "more");
+    }
+
+    #[tokio::test]
+    async fn a_report_that_comes_in_mid_turn_goes_in_at_the_next_step() {
+        let dirs = Dirs::new();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let parent = Scripted::new(vec![use_tools(vec![background_call("a1")]), use_tools(vec![read("r1")]), say("Done.")]);
+        let sub = Scripted::new(vec![say("In notes.txt.")]);
+        let session = make(&dirs, routed(&parent, &sub, Some(gate.clone())), |_| {});
+        // The subagent can answer as soon as it's asked; the parent's read gives it time to.
+        gate.notify_one();
+        let p = parent.clone();
+        let turn = go(&session, "go");
+        let events = collect(turn).await;
+        let requests = p.requests();
+        let notes = events
+            .iter()
+            .filter(|e| {
+                matches!(e, SessionEvent::Loop(LoopEvent::Note { kind: marv_agent::agent::NoteKind::BackgroundAgent, .. }))
+            })
+            .count();
+        // Delivered at a step boundary of this turn (after the read's result, or after the start), exactly once.
+        assert_eq!(notes, 1, "{:?}", requests.iter().map(|r| user_texts(&r.0)).collect::<Vec<_>>());
+        let carried =
+            requests.iter().filter(|r| user_texts(&r.0).iter().any(|t| t.contains("Its report:]\nIn notes.txt."))).count();
+        assert!(carried >= 1);
+        assert!(unanswered(&requests.last().unwrap().0).is_empty());
+    }
+
+    #[tokio::test]
+    async fn headless_waits_for_its_background_subagents_and_reads_their_reports() {
+        let dirs = Dirs::new();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let parent =
+            Scripted::new(vec![use_tools(vec![background_call("a1")]), say("Waiting for it."), say("Milk is in notes.txt.")]);
+        let sub = Scripted::new(vec![say("In notes.txt.")]);
+        let session = make(&dirs, routed(&parent, &sub, Some(gate.clone())), |i| i.one_shot = true);
+        let turn = go(&session, "go");
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            gate.notify_one();
+        });
+        let events = collect(turn).await;
+        release.await.unwrap();
+        let requests = parent.requests();
+        assert_eq!(requests.len(), 3, "the run waited for the report and read it");
+        assert!(user_texts(&requests[2].0).pop().unwrap().contains("Its report:]\nIn notes.txt."));
+        let replies: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                SessionEvent::Loop(LoopEvent::Assistant { text }) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(replies.last(), Some(&"Milk is in notes.txt."));
+    }
+
+    #[tokio::test]
+    async fn send_to_agent_continues_a_subagent_with_its_own_conversation() {
+        let dirs = Dirs::new();
+        let first =
+            call("a1", "agent", serde_json::json!({ "type": "explore", "description": "look", "prompt": "sub-task: find milk" }));
+        let follow = call("s1", "send_to_agent", serde_json::json!({ "id": "agent-1", "message": "And eggs?" }));
+        let gone = call("s2", "send_to_agent", serde_json::json!({ "id": "agent-9", "message": "hi" }));
+        let parent = Scripted::new(vec![use_tools(vec![first]), use_tools(vec![follow]), use_tools(vec![gone]), say("Done.")]);
+        let sub = Scripted::new(vec![say("Milk: notes.txt."), say("No eggs.")]);
+        let session = make(&dirs, routed(&parent, &sub, None), |_| {});
+        let events = collect(go(&session, "go")).await;
+        let outputs: Vec<String> = events
+            .iter()
+            .filter_map(|e| match e {
+                SessionEvent::Loop(LoopEvent::ToolEnd { run, .. }) => Some(run.result.output.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(outputs[0].starts_with("Milk: notes.txt.") && outputs[0].contains("this was subagent agent-1"), "{}", outputs[0]);
+        assert!(outputs[1].starts_with("No eggs."), "{}", outputs[1]);
+        assert!(outputs[2].contains("no subagent agent-9 any more"), "{}", outputs[2]);
+        // The follow-up's request is the first conversation, appended to: same prompt, its reply, then the message.
+        let second = &sub.requests()[1].0;
+        assert_eq!(
+            second[..2],
+            sub.requests()[0]
+                .0
+                .iter()
+                .cloned()
+                .chain([ChatTurn::Assistant { text: "Milk: notes.txt.".into(), tool_calls: vec![], reasoning: None }])
+                .collect::<Vec<_>>()[..2]
+        );
+        assert_eq!(text_of(second.last().unwrap()), "And eggs?");
+    }
+
+    #[tokio::test]
+    async fn esc_stops_the_turn_but_not_a_background_subagent_and_close_stops_it() {
+        let dirs = Dirs::new();
+        let hanging = Arc::new(Hanging::default());
+        let h = hanging.clone();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // The parent starts the subagent, then works until Esc; the subagent works until it's stopped.
+        let factory = fixed(Arc::new(Hook(move |history: &[ChatTurn], options: &StreamOptions| -> EventStream {
+            let is_sub = history.iter().any(|t| matches!(t, ChatTurn::User { text, .. } if text.contains("sub-task")));
+            if is_sub {
+                return Hanging::default().stream(history, options.clone());
+            }
+            if asked.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Box::pin(futures::stream::iter(use_tools(vec![background_call("a1")])));
+            }
+            h.stream(history, options.clone())
+        })));
+        let session = make(&dirs, factory, |_| {});
+        let turn = go(&session, "go");
+        let stop = turn.stop.clone();
+        let waiter = tokio::spawn(collect(turn));
+        for _ in 0..200 {
+            if hanging.requests.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        stop.cancel();
+        waiter.await.unwrap();
+        assert!(session.subagents()[0].running, "Esc stopped the main turn only");
+        session.close().await;
+        for _ in 0..200 {
+            if !session.subagents()[0].running {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(!session.subagents()[0].running, "closing the session stops it");
+    }
+
+    /// #319: a fork doesn't carry a running background subagent into the copy: it's stopped, and the copy reads no
+    /// report from it.
+    #[tokio::test]
+    async fn a_fork_stops_background_subagents_and_drops_their_reports() {
+        let dirs = Dirs::new();
+        let sessions = Arc::new(SessionStore::new(dirs.dir.join("sessions")));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let parent = Scripted::new(vec![use_tools(vec![background_call("a1")]), say("Started it."), say("Next.")]);
+        let sub = Scripted::new(vec![say("In notes.txt.")]);
+        let session = make(&dirs, routed(&parent, &sub, Some(gate.clone())), |i| i.sessions = Some(sessions.clone()));
+        collect(go(&session, "go")).await;
+        assert!(session.subagents()[0].running);
+        session.fork(None).await.unwrap();
+        // Stopped, and forgotten once its run lets go.
+        gate.notify_one();
+        for _ in 0..200 {
+            if session.subagents().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(session.subagents().is_empty(), "{:?}", session.subagents());
+        collect(go(&session, "and now?")).await;
+        let last = user_texts(&parent.requests()[2].0).pop().unwrap();
+        assert_eq!(last, "and now?", "no report from the original's subagent");
+        session.close().await;
     }
 
     #[tokio::test]

@@ -167,6 +167,10 @@ pub enum CommandAction {
     Processes {
         stop: String,
     },
+    /// #319: stop one of the main agent's running subagents (`/agents stop <id>`).
+    StopSubagent {
+        id: String,
+    },
     /// marv-rs #74: the panes the Herdr door opened. Neither set: list them; `read`: a peer's last lines; `stop`: ask
     /// it to leave and close its pane (its worktree stays).
     Peers {
@@ -236,6 +240,8 @@ pub struct CommandContext<'a> {
     pub permissions: Option<&'a crate::permissions::Permissions>,
     /// The diagnostics checkers' states and this project's check cache, for `/diagnostics` (#187).
     pub diagnostics: Option<&'a DiagnosticsInfo>,
+    /// #319: the subagents the session keeps (running and recently finished), for `/agents`.
+    pub subagents: &'a [crate::background::SubagentInfo],
 }
 
 pub struct Command {
@@ -360,8 +366,15 @@ pub fn commands() -> &'static [Command] {
         Command {
             name: "agents",
             while_busy: true,
-            description: "List the subagent types Marv can start",
-            run: |_, ctx| markdown(agents_text(ctx.agents, ctx.agent_problems)),
+            description: "The subagent types Marv can start, and the subagents running now (/agents stop <id>)",
+            run: |args, ctx| {
+                let words: Vec<&str> = args.split_whitespace().collect();
+                match words[..] {
+                    [] => markdown(agents_text(ctx.agents, ctx.agent_problems, ctx.subagents)),
+                    ["stop", id] => CommandAction::StopSubagent { id: id.to_string() },
+                    _ => error("Usage: /agents, or /agents stop <id>"),
+                }
+            },
         },
         Command {
             name: "skills",
@@ -1424,7 +1437,7 @@ fn skills_text(skills: &[LoadedSkill], problems: &[String]) -> String {
     parts.join("\n\n")
 }
 
-fn agents_text(agents: &[AgentType], problems: &[String]) -> String {
+fn agents_text(agents: &[AgentType], problems: &[String], subagents: &[crate::background::SubagentInfo]) -> String {
     let list = agents
         .iter()
         .map(|a| {
@@ -1445,6 +1458,27 @@ fn agents_text(agents: &[AgentType], problems: &[String]) -> String {
     if !problems.is_empty() {
         parts.push("**Couldn't load:**".into());
         parts.push(problems.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n"));
+    }
+    // #319: what runs now, and the finished ones the model can still send a follow-up to.
+    if !subagents.is_empty() {
+        parts.push("**This session's subagents** (`/agents stop <id>` stops a running one):".into());
+        parts.push(
+            subagents
+                .iter()
+                .rev()
+                .map(|a| {
+                    let state = match (a.running, a.background) {
+                        (true, true) => "running in the background",
+                        (true, false) => "running",
+                        (false, _) => "finished",
+                    };
+                    let line =
+                        if a.running && !a.line.is_empty() { format!(" · {}", printable(&a.line)) } else { String::new() };
+                    format!("- `{}` {} *({state})*{line}", a.id, printable(&a.label))
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
     }
     parts.join("\n\n")
 }
@@ -1487,6 +1521,7 @@ mod tests {
             mesh: None,
             permissions: None,
             diagnostics: None,
+            subagents: &[],
         };
         f(&ctx)
     }

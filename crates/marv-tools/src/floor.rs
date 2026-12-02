@@ -23,9 +23,20 @@ use crate::types::{DynTool, ToolContext};
 /// changes it, with the user's approval); the plan and the background processes are the main agent's; `ask_user`
 /// (#305) reaches the person, whom a subagent can't, and so do `exit_plan` (#303), `secret_request` (#328) and
 /// `notify` (#324). `wait` (#323) waits on the main agent's processes and CI: a subagent's task is bounded, and it has
-/// neither.
-pub const MAIN_AGENT_ONLY: [&str; 10] =
-    ["process", "wait", "memory", "plan", "ask_user", "secret_request", "notify", "exit_plan", "agent", "recall"];
+/// neither. `send_to_agent` (#319) talks to the main agent's subagents, as `agent` starts them.
+pub const MAIN_AGENT_ONLY: [&str; 11] = [
+    "process",
+    "wait",
+    "memory",
+    "plan",
+    "ask_user",
+    "secret_request",
+    "notify",
+    "exit_plan",
+    "agent",
+    "recall",
+    "send_to_agent",
+];
 
 /// Who started the turn a call runs in. Set by the session; nothing a tool or the model sends changes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

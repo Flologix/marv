@@ -498,7 +498,7 @@ pub fn system_prompt(input: &PromptInput) -> String {
         String::new()
     } else {
         format!(
-            "\n\n# Agents\n\nThe agent tool hands a self-contained task to a subagent: a fresh agent that sees only the prompt you give it, works with its own tools, and returns a report. Use one for research across many files, implementing one well-specified task, or an independent review, and keep your own context for coordinating. Put everything it needs in the prompt. Several agent calls in a row run in parallel (up to 4 at once); give parallel agents that change files isolation: \"worktree\" so they don't collide, then review and merge their branches with git. A worktree starts from the last commit (HEAD): commit first if the agents need your uncommitted changes. Types:\n\n{}",
+            "\n\n# Agents\n\nThe agent tool hands a self-contained task to a subagent: a fresh agent that sees only the prompt you give it, works with its own tools, and returns a report. Use one for research across many files, implementing one well-specified task, or an independent review, and keep your own context for coordinating.{AGENTS_DIVERGENCE} Put everything it needs in the prompt. Several agent calls in a row run in parallel (up to 4 at once); give parallel agents that change files isolation: \"worktree\" so they don't collide, then review and merge their branches with git. A worktree starts from the last commit (HEAD): commit first if the agents need your uncommitted changes. Types:\n\n{}",
             listed(&input.agents)
         )
     };
@@ -527,6 +527,10 @@ pub fn system_prompt(input: &PromptInput) -> String {
         project_section(input.instructions.as_deref())
     )
 }
+
+/// #319: when to reach for a subagent without being asked (the request branches off), when not to, and how background
+/// agents and follow-ups work. In the main prompt's Agents section; the oracle drops it (`marv_oracle::runner`).
+pub const AGENTS_DIVERGENCE: &str = " Reach for one on your own, unasked, when the work branches off. A side question while you're mid-task: an explore agent with run_in_background, while you keep working. Several independent asks in one message: one agent each, in parallel. \"Try A and B\": two worktree agents, then compare. A search expected to touch many files: explore, rather than reading them all yourself. Not for a single file, a quick lookup, or anything that needs this conversation's context. A background agent's report arrives as a message at a later step (or with the user's next message): don't wait or poll for it. Each report names the agent's id: send_to_agent asks it a follow-up with its context intact.";
 
 #[derive(Debug, Clone, Default)]
 pub struct SubagentPromptInput {
@@ -1212,7 +1216,7 @@ mod tests {
 
     /// #310: the `default` style is Marv's prompt byte for byte, as it was before styles: the same text with no style
     /// at all, and the same bytes as recorded (Linux's sandbox text; update the hash only for a deliberate change: the
-    /// last was #289's answer-first sentence).
+    /// last was #319's delegation cues in the Agents section).
     #[test]
     fn the_default_style_keeps_the_prompt_bytes_unchanged() {
         let none = system_prompt(&full_input());
@@ -1222,7 +1226,7 @@ mod tests {
         if cfg!(target_os = "linux") {
             assert_eq!(
                 marv_tools::skill::content_hash(&none),
-                "c1ee6891695b45a4c983575dfc9314bb3e79f15ea8a4a5ff9b155f254757e00d",
+                "85d9e6abde689ab37df01e74e19f44033351d868cf789ac1cf7c292bd994422c",
                 "the default system prompt changed:\n{none}"
             );
         }

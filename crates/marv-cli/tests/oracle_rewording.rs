@@ -63,4 +63,14 @@ fn the_oracles_reworded_text_matches_what_marv_rs_sends() {
     let asks = unworded;
     let (ask_listed, _) = MARV_RS_TEXT[MARV_RS_TEXT.len() - 1];
     assert!(asks.contains(ask_listed), "the last MARV_RS_TEXT isn't how the prompt names ask_user:\n{asks}");
+    // #319: send_to_agent named last, and the delegation cues in the Agents section and the agent tool's description.
+    let n = MARV_RS_TEXT.len();
+    // Before #323/#324's and #305's pairs at the end.
+    let (send_listed, _) = MARV_RS_TEXT[n - 6];
+    assert!(asks.contains(send_listed), "MARV_RS_TEXT[n - 6] isn't how the prompt names send_to_agent last:\n{asks}");
+    let (cues, nothing) = MARV_RS_TEXT[n - 5];
+    assert!(cues == marv_session::prompt::AGENTS_DIVERGENCE && nothing.is_empty() && agents.contains(cues));
+    let (sentence, nothing) = MARV_RS_TEXT[n - 4];
+    assert!(sentence == marv_tools::agent::DIVERGENCE_SENTENCE && nothing.is_empty());
+    assert!(marv_tools::agent::AGENT_DESCRIPTION.contains(sentence));
 }

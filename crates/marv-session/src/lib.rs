@@ -19,6 +19,7 @@
 pub mod added_dirs;
 pub mod agents;
 pub mod approvals;
+pub mod background;
 pub mod bundled_skills;
 pub mod checkpoints;
 pub mod checks;

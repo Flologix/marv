@@ -19,6 +19,9 @@
 //! - `/fork` saves the conversation as it is, then carries on in a copy with a new id (`forkedFrom`, a title); the
 //!   original stays resumable. Both share the checkpoint chain: there's one working tree, and `/undo` in either takes
 //!   back its newest change.
+//! - **Background subagents** (#319) belong to the conversation they were started in: a rewind of the conversation
+//!   and a fork stop the running ones and drop their reports (`Subagents::new_conversation`), as `/clear` and
+//!   `/resume` do. A files-only rewind leaves them running.
 
 use std::collections::HashSet;
 
@@ -313,6 +316,8 @@ impl MarvSession {
             }
         }
         if let Some(at) = cut {
+            // #319: background subagents were started for messages that are now cut: stopped, their reports dropped.
+            self.inner.subagents.new_conversation();
             let files_note = match (&files, kind) {
                 (RewindFiles::Unchanged, _) => None,
                 (_, RewindKind::Conversation) => Some(FILES_CHANGED_NOTE.to_string()),
@@ -451,6 +456,9 @@ impl MarvSession {
             s.saved.title = Some(title.clone());
             s.cut_off_notice = None;
         }
+        // #319: running background subagents aren't carried into the copy: their reports were for the original, which
+        // is saved and can't receive them. Stopped, their reports dropped (the copy starts with none).
+        self.inner.subagents.new_conversation();
         store.copy_pages(root, &from, &fresh.id);
         // #175: the copy's turns name the original's images: its own copies, so either can be deleted alone.
         store.copy_images(root, &from, &fresh.id);

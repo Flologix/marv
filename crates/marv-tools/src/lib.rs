@@ -43,6 +43,7 @@ pub mod repair;
 pub mod schema_repair;
 pub mod secret_request;
 pub mod secrets;
+pub mod send_to_agent;
 pub mod serve;
 pub mod shown;
 pub mod skill;
