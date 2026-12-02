@@ -1459,6 +1459,14 @@ impl App {
             return;
         }
 
+        // shift+tab (#303): plan mode and the default mode, in turn, from the prompt (idle or busy: a running turn keeps
+        // its tools, the next one switches). Never over an approval, the session picker or setup.
+        if key.code == KeyCode::BackTab && self.approval.is_none() && self.picker.is_none() && self.viewing.is_none() {
+            let next = if self.status.plan { "/mode default" } else { "/mode plan" };
+            self.status.plan = !self.status.plan;
+            self.port.run_command(next.into());
+            return;
+        }
         // ctrl+p: the processes view (what "N running" is), from the prompt; again closes it. Never over an approval,
         // the session picker or setup, which keep the keyboard.
         if key.code == KeyCode::Char('p') && ctrl && self.approval.is_none() && self.picker.is_none() {
@@ -2346,6 +2354,7 @@ mod tests {
                 yolo: false,
                 context_length: None,
                 processes: 0,
+                plan: false,
             },
             splash_ms,
             render: Default::default(),
@@ -3247,6 +3256,20 @@ mod tests {
         assert!(!h.calls().iter().any(|c| matches!(c, Call::Answer(2, _))));
         h.key(ESC);
         assert!(h.calls().contains(&Call::Answer(2, Decision::No)), "{:?}", h.calls());
+    }
+
+    /// #303: shift+tab switches plan mode on and off through `/mode`; the bar says "plan mode" while it's on.
+    #[test]
+    fn shift_tab_switches_plan_mode() {
+        let mut h = harness();
+        h.key(KeyCode::BackTab);
+        assert_eq!(h.calls().last(), Some(&Call::Command("/mode plan".into())));
+        h.events([UiEvent::StatusInfo(StatusInfo { plan: true, ..options(0).status })]);
+        assert!(h.frame().contains("plan mode ·"));
+        h.key(KeyCode::BackTab);
+        assert_eq!(h.calls().last(), Some(&Call::Command("/mode default".into())));
+        h.events([UiEvent::StatusInfo(options(0).status)]);
+        assert!(!h.frame().contains("plan mode"));
     }
 
     #[test]

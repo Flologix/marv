@@ -19,6 +19,7 @@ pub mod bash;
 pub mod diff;
 pub mod edit_file;
 pub mod edit_match;
+pub mod exit_plan;
 pub mod file_lock;
 pub mod file_versions;
 pub mod files;
@@ -49,6 +50,7 @@ pub mod web;
 pub mod web_fetch;
 pub mod write_file;
 
+pub use exit_plan::{PlanModeHost, plan_items};
 pub use file_versions::FileVersions;
 pub use floor::{CallMode, Floor, MAIN_AGENT_ONLY, approval_floor, offered_in_mode};
 pub use formatter::{FormatOutcome, Formatter, FormatterSetting, ProjectFormatter};

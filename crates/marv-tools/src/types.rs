@@ -467,6 +467,8 @@ pub struct ToolContext {
     pub plan: Option<Arc<dyn PlanHost>>,
     /// Who `ask_user` asks (#305): the main agent's, in a turn the person started. None: there's no one to ask.
     pub asker: Option<Arc<dyn Asker>>,
+    /// Plan mode (#303): set by the session for the main agent while the session is in plan mode, for `exit_plan`.
+    pub plan_mode: Option<Arc<dyn crate::exit_plan::PlanModeHost>>,
     /// Pins where git looks for this agent's file listing (a worktree subagent).
     pub git_env: Vec<(String, String)>,
     pub before_change: Option<Arc<dyn BeforeChange>>,
@@ -558,6 +560,7 @@ impl ToolContext {
             agent_host: None,
             plan: None,
             asker: None,
+            plan_mode: None,
             git_env: Vec::new(),
             before_change: None,
             checkpoint: None,

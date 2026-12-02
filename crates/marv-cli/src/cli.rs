@@ -118,6 +118,11 @@ pub struct Cli {
     #[arg(long = "answers", value_name = "FILE")]
     pub answers: Option<std::path::PathBuf>,
 
+    /// In -p: `plan` explores read-only and hands in a plan (the JSON result's "plan") without changing anything;
+    /// `default` is the usual run. In the TUI, /mode plan or shift+tab.
+    #[arg(long = "mode", value_name = "MODE", value_parser = ["default", "plan"])]
+    pub mode: Option<String>,
+
     /// Steps before the turn stops (0 never stops; default: your config's maxSteps).
     #[arg(long = "max-steps", value_name = "N")]
     pub max_steps: Option<u32>,

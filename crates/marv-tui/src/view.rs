@@ -281,6 +281,8 @@ pub struct StatusInfo {
     pub context_length: Option<u64>,
     /// Background processes running (Marv #51): shown whenever there are any, since they keep running between turns.
     pub processes: usize,
+    /// #303: the session is in plan mode (shown, like yolo; shift+tab switches).
+    pub plan: bool,
 }
 
 /// One background process for the processes view (ctrl+p, or a click on "N running"). The command and output are the

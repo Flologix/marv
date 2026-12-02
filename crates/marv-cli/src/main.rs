@@ -137,6 +137,7 @@ async fn run_mode(cli: Cli, mode: Mode, quit: signals::Quit) -> i32 {
                 trust_project: cli.trust_project,
                 time_limit: cli.time_limit,
                 answers: cli.answers,
+                plan: cli.mode.as_deref() == Some("plan"),
             };
             headless::run_headless(options, quit).await as i32
         }
@@ -153,6 +154,10 @@ async fn run_mode(cli: Cli, mode: Mode, quit: signals::Quit) -> i32 {
             1
         }
         // In the TUI the person answers the questions themselves.
+        _ if cli.mode.is_some() => {
+            eprintln!("marv: --mode works only with -p; in marv, /mode plan or shift+tab switches plan mode.");
+            1
+        }
         _ if cli.answers.is_some() => {
             eprintln!("marv: --answers works only with -p (marv -p \"<prompt>\").");
             1

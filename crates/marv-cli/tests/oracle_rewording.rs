@@ -49,7 +49,7 @@ fn the_oracles_reworded_text_matches_what_marv_rs_sends() {
     let bash = system_prompt(&PromptInput { tools: vec!["read_file".into(), "bash".into()], ..Default::default() });
     assert!(bash.contains(&format!("\n\n{}\n", marv_session::prompt::ACCESS_HEADING)), "{bash}");
     // #305: `ask_user`, named between plan and agent (the built-in order).
-    let names: Vec<String> = marv_tools::tool_specs().iter().map(|s| s.name.clone()).collect();
+    let names: Vec<String> = marv_tools::tool_specs_for(true, true, true).into_iter().map(|s| s.name).collect();
     let asks = system_prompt(&PromptInput { tools: names, ..Default::default() });
     let (ask_listed, _) = MARV_RS_TEXT[MARV_RS_TEXT.len() - 1];
     assert!(asks.contains(ask_listed), "the last MARV_RS_TEXT isn't how the prompt names ask_user:\n{asks}");

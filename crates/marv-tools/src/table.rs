@@ -69,6 +69,7 @@ pub fn examples() -> Vec<Example> {
             json!({"questions": [{"question": "Which database?", "header": "Database", "options": [
                 {"label": "Postgres", "description": "the server"}, {"label": "SQLite", "description": "a file"}]}]}),
         ),
+        ex("exit_plan", json!({"plan": "Add a cache.\n\n1. Read src/db.rs\n2. Add src/cache.rs"})),
         ex("agent", json!({"description": "find the bug", "prompt": "Find it."})),
         ex("agent", json!({"description": "fix the bug", "prompt": "Fix it.", "isolation": "worktree"})),
         ex("recall", json!({"page": 1})),

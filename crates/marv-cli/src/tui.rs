@@ -366,8 +366,9 @@ pub fn map_event(
             }
             let mut out: Vec<UiEvent> = map_loop(&event, totals).into_iter().collect();
             // The main agent's plan call: its new list, pinned above the prompt (#15). Subagents have no plan tool.
+            // #303: an approved exit_plan seeds it too.
             if let LoopEvent::ToolEnd { call, run } = &event
-                && call.name == "plan"
+                && (call.name == "plan" || call.name == marv_tools::exit_plan::EXIT_PLAN)
                 && let Some(items) = plan_of(run)
             {
                 out.push(UiEvent::Plan(items));
@@ -921,6 +922,17 @@ impl marv_tools::Approver for TuiApprover {
     }
 }
 
+/// What `/mode` (and shift+tab) says it did (#303).
+fn mode_notice(mode: marv_session::session::SessionMode, busy: bool) -> String {
+    let when = if busy { " from the next message" } else { "" };
+    match mode {
+        marv_session::session::SessionMode::Plan => format!(
+            "Plan mode{when}: Marv reads and searches but changes nothing, then shows you a plan to approve. (Switching modes changes the tools Marv sends, so the next request isn't cached.)"
+        ),
+        marv_session::session::SessionMode::Default => format!("Default mode{when}: every tool is back."),
+    }
+}
+
 /// The session's asker (#305): the model's questions go to the App's approval queue (as a request with `questions`,
 /// shown as a picker) and wait for the person's answers. `exit_plan`'s plan goes into the transcript first, whole.
 pub struct TuiAsker(pub Arc<Activity>);
@@ -1340,6 +1352,7 @@ impl Bridge {
             context_length: self.session.context_length(),
             // The process manager calls the session's on_change when one starts or ends: the bar is asked again.
             processes: self.session.processes().iter().filter(|p| p.state == marv_tools::ProcessState::Running).count(),
+            plan: self.session.mode() == marv_session::session::SessionMode::Plan,
         }
     }
 
@@ -1927,6 +1940,8 @@ impl Bridge {
             checkpoints: Some(config.checkpoints),
             max_steps: Some(config.max_steps),
             mcp_tools: Some(config.mcp_tools),
+            // The mode is the session's, not the config's: a config change keeps it.
+            mode: None,
         });
         if let Err(e) = configured {
             self.emit(system(e.to_string(), true));
@@ -2101,6 +2116,15 @@ impl Bridge {
                 if marv_session::config::yolo_held_off(self.env.get("MARV_YOLO").map(String::as_str)) =>
             {
                 self.emit(system(YOLO_HELD_OFF, true));
+            }
+            CommandAction::Mode { mode: None } => {
+                let mode = self.session.mode();
+                self.emit(system(format!("Mode: {} (/mode plan, /mode default; shift+tab switches)", mode.as_str()), false));
+            }
+            CommandAction::Mode { mode: Some(mode) } => {
+                let _ = self.session.configure(marv_session::Configure { mode: Some(mode), ..Default::default() });
+                self.emit(system(mode_notice(mode, self.session.busy()), false));
+                self.emit(UiEvent::StatusInfo(self.status_info()));
             }
             CommandAction::Yolo { on } => {
                 // What's in effect afterwards: `yolo: false` in the file also stops `approveSandboxed` defaulting to auto.

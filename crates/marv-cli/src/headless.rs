@@ -30,6 +30,9 @@
 //! refused with a readable error (the model decides itself and says what it assumed); `--answers <file.json>` answers
 //! them from a JSON object keyed by each question's text ([`HeadlessAsker`]), and a question the file doesn't cover is
 //! refused the same way. Nothing ever waits for a person.
+//! marv-rs (#303): `--mode plan` starts the session in plan mode (only reading tools, and `exit_plan`); the plan the
+//! model hands in is the result's `plan` (JSON and stream-json), the model is told nothing will run, and the exit code
+//! is the turn's as usual (0 when it ends normally).
 //! A mesh message never starts a turn here (`mesh.wake`, #78, is the TUI's): the one turn reads what's in the inbox
 //! when it starts and between steps, and anything later waits for whoever runs the next one.
 //!
@@ -301,6 +304,9 @@ pub struct HeadlessResult {
     /// Calls refused because no one could approve them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refused: Option<Vec<Refused>>,
+    /// `--mode plan` (#303): the plan the model handed in with `exit_plan` (Markdown), the last one if several.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
 }
 
 /// The output a refused call's result contains (marv-tools' `run_tool`).
@@ -313,6 +319,8 @@ pub struct Collector {
     pub reason: String,
     pub errors: Vec<String>,
     pub refused: Vec<Refused>,
+    /// The last plan `exit_plan` handed in (#303).
+    pub plan: Option<String>,
     steps: u32,
     counted: bool,
 }
@@ -365,6 +373,13 @@ impl Collector {
                     }
                     L::ToolStart { call, label } => Some(json!({"type": "tool_start", "tool": call.name, "label": label})),
                     L::ToolEnd { call, run } => {
+                        // The main agent's own exit_plan (subagents have none): its plan, as the model wrote it.
+                        if call.name == marv_tools::exit_plan::EXIT_PLAN && !run.result.is_error {
+                            let args: serde_json::Value = serde_json::from_str(&call.arguments).unwrap_or_default();
+                            if let Some(plan) = args.get("plan").and_then(|p| p.as_str()) {
+                                self.plan = Some(plan.to_string());
+                            }
+                        }
                         let mut line =
                             json!({"type": "tool_end", "tool": call.name, "label": run.label, "result": run.result.output});
                         // Marv's result has no isError when it isn't one and no approval when none was needed, and
@@ -433,6 +448,7 @@ impl Collector {
             steps: self.steps,
             usage,
             refused: (!self.refused.is_empty()).then(|| self.refused.clone()),
+            plan: self.plan.clone(),
         }
     }
 }
@@ -504,6 +520,8 @@ pub struct HeadlessOptions {
     pub time_limit: Option<u64>,
     /// `--answers`: a JSON file of answers to the model's questions (#305).
     pub answers: Option<std::path::PathBuf>,
+    /// `--mode plan` (#303): the run explores read-only and its result carries the plan; nothing is carried out.
+    pub plan: bool,
 }
 
 /// Runs one headless turn and writes the result to stdout. Returns the exit code.
@@ -673,6 +691,9 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
     }
     // Always one: without --answers it refuses each question with why, so the model doesn't stop to wait.
     builder.options.ask = Some(Arc::new(asker));
+    if options.plan {
+        builder.options.mode = marv_session::session::SessionMode::Plan;
+    }
     // gh with the user's login, when it's there (MARV_GITHUB=off hides it): reads run, writes need --approve github.
     // Asked here, before the mesh starts: another Marv lists this one once its main agent's plug is bound, and gh
     // auth status can take up to 2 s. No host_commands: nobody approves each command here (#52).

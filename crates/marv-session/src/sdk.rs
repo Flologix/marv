@@ -74,6 +74,8 @@ pub struct SessionOptions {
     pub approve: Option<Arc<dyn Approver>>,
     /// Who `ask_user` asks (#305); None: the tool tells the model there's no one to ask.
     pub ask: Option<Arc<dyn marv_tools::Asker>>,
+    /// The mode it starts in (#303): `Plan` offers only reading tools and `exit_plan`. Default: `Default`.
+    pub mode: crate::session::SessionMode,
     pub max_steps: Option<u32>,
     /// Offer the plan tool: a checklist the model keeps for a long task (`session.plan()` reads it, each change also
     /// arrives as a tool end's `result.plan`). Default true. Fixed for the session, since it changes the tool list.
@@ -180,6 +182,7 @@ impl SessionBuilder {
                 mcp_skip: Vec::new(),
                 approve: None,
                 ask: None,
+                mode: crate::session::SessionMode::Default,
                 max_steps: None,
                 plan: true,
                 diagnostics: crate::config::Diagnostics::ON,
@@ -407,6 +410,7 @@ pub async fn create_session(options: SessionOptions) -> Result<MarvSession, Sess
     init.secrets.extend(given_key);
     init.approve = options.approve;
     init.ask = options.ask;
+    init.mode = options.mode;
     init.mesh = options.mesh;
     init.wire_approver = options.wire_approver;
     init.max_steps = options.max_steps;

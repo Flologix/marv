@@ -28,6 +28,9 @@ use unicode_width::UnicodeWidthStr;
 use super::theme;
 use crate::view::{StatusInfo, Totals};
 
+/// #303: what the bar says while the session is in plan mode.
+pub const PLAN_MODE: &str = "plan mode";
+
 /// "12.3k" style token counts (Marv `tokens` in usage.ts).
 pub fn tokens(n: u64) -> String {
     /// `tenths` as "12.3", or "12" when the tenth is 0 (Marv strips ".0").
@@ -173,6 +176,10 @@ impl StatusBar<'_> {
         let show_yolo = self.info.is_some_and(|i| i.yolo) && !self.confirm_exit && self.flash.is_none();
         let color = if self.confirm_exit { theme::WARNING } else { theme::DIM };
         let mut spans = Vec::new();
+        if self.show_plan() {
+            spans.push(Span::styled(PLAN_MODE, Style::new().fg(theme::WARNING)));
+            spans.push(Span::styled(" · ", Style::new().fg(color)));
+        }
         if show_yolo {
             spans.push(Span::styled("yolo", Style::new().fg(theme::ACCENT)));
             spans.push(Span::styled(" · ", Style::new().fg(color)));
@@ -183,6 +190,11 @@ impl StatusBar<'_> {
         }
         spans.push(Span::styled(hint, Style::new().fg(color)));
         Line::from(spans)
+    }
+
+    /// #303: "plan mode" first on the left while the session is in it (never cut off, like yolo).
+    fn show_plan(&self) -> bool {
+        self.info.is_some_and(|i| i.plan) && !self.confirm_exit && self.flash.is_none()
     }
 
     /// "1 running" while background processes run (and nothing hides it): clickable, like ctrl+p.
@@ -198,7 +210,8 @@ impl StatusBar<'_> {
             return None;
         }
         let show_yolo = self.info.is_some_and(|i| i.yolo) && !self.confirm_exit && self.flash.is_none();
-        let from = area.x + 1 + if show_yolo { "yolo · ".width() as u16 } else { 0 };
+        let plan = if self.show_plan() { format!("{PLAN_MODE} · ").width() as u16 } else { 0 };
+        let from = area.x + 1 + plan + if show_yolo { "yolo · ".width() as u16 } else { 0 };
         let to = (from + text.width() as u16).min(area.right().saturating_sub(1));
         (from < to).then_some((area.y, from, to))
     }
@@ -289,7 +302,14 @@ mod tests {
 
     #[test]
     fn the_hint_follows_the_state() {
-        let info = StatusInfo { model: "ollama/qwen".into(), cwd: "~/x".into(), yolo: true, context_length: None, processes: 0 };
+        let info = StatusInfo {
+            model: "ollama/qwen".into(),
+            cwd: "~/x".into(),
+            yolo: true,
+            context_length: None,
+            processes: 0,
+            plan: false,
+        };
         let idle = StatusBar { info: Some(&info), ..Default::default() };
         assert_eq!(idle.left().to_string(), "yolo · /help · PgUp/PgDn · ctrl+c exit");
         let busy = StatusBar { busy: true, agents: 2, ..idle.clone() };
