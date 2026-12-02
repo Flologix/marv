@@ -65,9 +65,10 @@ pub use registry::{
 pub use schema_repair::RepairMode;
 pub use types::{
     AgentHost, AgentProgress, Approval, ApprovalRequest, Approver, AskAnswer, AskRequest, Asker, BeforeChange, Checkpoint,
-    Decision, DiffKind, DiffLine, DiffShown, DynTool, MemoryPaths, NetworkFailures, PlanHost, PlanItem, PlanStatus, Preview,
-    PreviewFile, ProcessForward, ProcessForwards, ProcessHost, ProcessInfo, ProcessState, Question, QuestionOption, Repaired,
-    Scope, SecretAnswer, SecretAsk, SecretValue, Skill, StartResult, Tool, ToolContext, ToolError, ToolOutput, ToolProgress,
+    Decision, DiffKind, DiffLine, DiffShown, DynTool, HookPermission, MemoryPaths, NetworkFailures, PlanHost, PlanItem,
+    PlanStatus, Preview, PreviewFile, ProcessForward, ProcessForwards, ProcessHost, ProcessInfo, ProcessState, Question,
+    QuestionOption, Repaired, Scope, SecretAnswer, SecretAsk, SecretValue, Skill, StartResult, Tool, ToolContext, ToolError,
+    ToolOutput, ToolProgress,
 };
 
 #[cfg(test)]

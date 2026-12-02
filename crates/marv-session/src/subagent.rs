@@ -28,6 +28,7 @@ use marv_tools::output::cut_for_call;
 use marv_tools::{AgentProgress, ApprovalRequest, Approver, Decision, Preview, ToolContext, ToolError, ToolOutput, ToolRef};
 
 use crate::agents::{AgentType, SUBAGENT_TOOLS, find_agent};
+use crate::hooks::HookEvent;
 use crate::paths::{home_dir, shorten_home};
 use crate::prompt::{Listed, SubagentPromptInput, subagent_prompt};
 use crate::runner::{SessionAgentHost, SessionApprover, SessionToolRunner};
@@ -451,6 +452,8 @@ async fn drive(
     if host.nested_instructions {
         runner.nested = Some(Arc::new(crate::instructions::NestedInstructions::new(host.nested_trust.clone())));
     }
+    // #304: its calls go past the user's preToolUse and postToolUse hooks like the main agent's.
+    runner.hooks = host.hooks.clone();
     let runner = Arc::new(runner);
     let history: History = Arc::new(Mutex::new(vec![ChatTurn::User { text: input.prompt.clone() }]));
     let mut options =
@@ -466,49 +469,80 @@ async fn drive(
     options.after_step = plug.as_ref().map(|p| p.after_step(None, taint));
 
     tally.report();
-    let events = run_agent(options);
-    futures::pin_mut!(events);
-    while let Some(event) = events.next().await {
-        if let Some(id) = &tally.call_id {
-            host.sink.event(id, &event);
-        }
-        match event {
-            LoopEvent::Usage(usage, _) => {
-                tally.used += usage.prompt_tokens + usage.completion_tokens;
-                host.sink.usage(&usage, agent_type.model.as_deref());
+    let mut continues = 0;
+    loop {
+        let mut finished = None;
+        let events = run_agent(options.clone());
+        futures::pin_mut!(events);
+        while let Some(event) = events.next().await {
+            if let Some(id) = &tally.call_id {
+                host.sink.event(id, &event);
             }
-            LoopEvent::Assistant { text } => run.text = text,
-            LoopEvent::ToolStart { call, label } => {
-                tally.tool_count += 1;
-                tally.current = Some(format!("{} {label}", call.name));
-                tally.report();
-            }
-            LoopEvent::ToolEnd { call, run: result } => {
-                let summary =
-                    if result.result.is_error { "error".to_string() } else { result.result.summary.clone().unwrap_or_default() };
-                tally.steps.push(format!("{} {} · {summary}", call.name, result.label));
-                if result.declined && run.declined_step.is_none() {
-                    run.declined_step = Some(format!("{} {}", call.name, result.label));
+            match event {
+                LoopEvent::Usage(usage, _) => {
+                    tally.used += usage.prompt_tokens + usage.completion_tokens;
+                    host.sink.usage(&usage, agent_type.model.as_deref());
                 }
-                tally.current = None;
-                tally.report();
-            }
-            LoopEvent::Error(message) => run.error = Some(message),
-            LoopEvent::Done(reason) => {
-                run.reason = reason_text(reason);
-                // The loop's step-limit message is written for the main agent ("say continue"); stopped_text has
-                // the right one.
-                if reason == StopReason::MaxSteps {
-                    run.error = None;
+                LoopEvent::Assistant { text } => run.text = text,
+                LoopEvent::ToolStart { call, label } => {
+                    tally.tool_count += 1;
+                    tally.current = Some(format!("{} {label}", call.name));
+                    tally.report();
                 }
+                LoopEvent::ToolEnd { call, run: result } => {
+                    let summary = if result.result.is_error {
+                        "error".to_string()
+                    } else {
+                        result.result.summary.clone().unwrap_or_default()
+                    };
+                    tally.steps.push(format!("{} {} · {summary}", call.name, result.label));
+                    if result.declined && run.declined_step.is_none() {
+                        run.declined_step = Some(format!("{} {}", call.name, result.label));
+                    }
+                    tally.current = None;
+                    tally.report();
+                }
+                LoopEvent::Error(message) => run.error = Some(message),
+                LoopEvent::Done(reason) => {
+                    finished = Some(reason);
+                    run.reason = reason_text(reason);
+                    // The loop's step-limit message is written for the main agent ("say continue"); stopped_text has
+                    // the right one.
+                    if reason == StopReason::MaxSteps {
+                        run.error = None;
+                    }
+                }
+                _ => {}
             }
-            _ => {}
+            // marv-rs: what tainted the subagent taints its parent too: its report can carry that text (or instructions
+            // from it) back, and the parent's egress must ask from then on (docs/SECURITY.md). Each step, so a parent
+            // that's stopped mid-run is marked too.
+            ctx.taint.absorb(&child_taint);
+            run.tainted = child_taint.is_tainted();
         }
-        // marv-rs: what tainted the subagent taints its parent too: its report can carry that text (or instructions
-        // from it) back, and the parent's egress must ask from then on (docs/SECURITY.md). Each step, so a parent
-        // that's stopped mid-run is marked too.
-        ctx.taint.absorb(&child_taint);
-        run.tainted = child_taint.is_tainted();
+        // #304: it ended with its answer: the user's subagentStop hooks may send it back to work, like the main agent's
+        // stop hooks, at most `MAX_STOP_CONTINUES` times.
+        if finished != Some(StopReason::End) || ctx.cancel.is_cancelled() {
+            break;
+        }
+        let Some(hooks) = host.hooks.as_ref().filter(|h| h.has(HookEvent::SubagentStop, None)) else { break };
+        let input = crate::event_hooks::fields([("stop_hook_active", (continues > 0).into())]);
+        let outcome = hooks.run(HookEvent::SubagentStop, None, input, &ctx.cancel).await;
+        hooks.tell(&outcome.notes);
+        let Some(block) = &outcome.block else { break };
+        if continues >= crate::hooks::MAX_STOP_CONTINUES || ctx.cancel.is_cancelled() {
+            break;
+        }
+        continues += 1;
+        if outcome.taints() {
+            child_taint.mark(marv_core::Provenance::Hook);
+            ctx.taint.absorb(&child_taint);
+            run.tainted = true;
+        }
+        marv_agent::compact::push_user(
+            &mut options.history.lock().unwrap_or_else(|e| e.into_inner()),
+            &crate::event_hooks::keep_going(block),
+        );
     }
 }
 
@@ -804,6 +838,7 @@ mod run_tests {
                 sink: Arc::new(Sink(seen.clone())),
                 mesh: None,
                 web: true,
+                hooks: None,
             };
             (Arc::new(host), seen)
         }
