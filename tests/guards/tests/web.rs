@@ -2,6 +2,9 @@
 //! text is the classic prompt-injection channel; Marv dropped inline `display:none`, `[hidden]` and `aria-hidden`,
 //! and these are the cases it let through (#5). Each one is checked on both conversions (Markdown, and the plain-text
 //! fallback a slow page lands in) or end to end through `web_fetch`.
+//!
+//! And `web_search` (#302): its query is egress (asked once the session is tainted, and in a turn the person didn't
+//! start), its results taint, and a search key never comes back to the model.
 
 use std::sync::Arc;
 
@@ -137,4 +140,85 @@ async fn a_fetchs_name_is_looked_up_only_after_its_approved() {
     let out = run_tool(&fetch, &ctx, &tool).await;
     assert_eq!(counting.0.load(std::sync::atomic::Ordering::SeqCst), 1, "the approved fetch looks the name up");
     assert!(out.result.output.contains("private address"), "{}", out.result.output);
+}
+
+/// web_search against a local server that answers `body` to everything, with a fake Brave key, in `mode`.
+fn search_setup(
+    body: &'static str,
+    decision: Decision,
+    mode: marv_tools::CallMode,
+) -> (ToolContext, Arc<Recorder>, Vec<ToolRef>) {
+    use marv_tools::web::search::SearchSettings;
+    use marv_tools::web_search::{SearchOptions, WebSearch};
+    let recorder = Recorder::new(decision);
+    let mut ctx = ToolContext::new("/tmp/marv-guard-search");
+    ctx.approver = Some(recorder.clone());
+    ctx.mode = mode;
+    ctx.web_search = Arc::new(SearchSettings {
+        brave_key: Some(SEARCH_KEY.into()),
+        test_base: Some(serve(body, "application/json")),
+        ..SearchSettings::default()
+    });
+    // What the session redacts: the configured secrets, the search keys among them.
+    let file = marv_session::config::FileConfig { brave_api_key: Some(SEARCH_KEY.into()), ..Default::default() };
+    ctx.secrets =
+        Arc::new(marv_core::Secrets::new(marv_session::config::configured_secrets(Some(&file), &Default::default(), None)));
+    let tools: Vec<ToolRef> = vec![Arc::new(WebSearch::new(SearchOptions { allow_http: true }))];
+    (ctx, recorder, tools)
+}
+
+const SEARCH_KEY: &str = "brave-guard-fake-key-0123456789";
+const SEARCH_RESULTS: &str = r#"{"web":{"results":[{"title":"Release 15.1.0","url":"https://github.com/BurntSushi/ripgrep/releases","description":"Fixes."}]}}"#;
+
+/// **Once tainted, every web search asks a person.** The query is text leaving the machine: after outside text, a
+/// planted instruction could put a secret in it. It asks with `must_ask` (no "always", no yolo), and a no sends
+/// nothing.
+///
+/// Proven: made `WebSearch::kind` `Read` and `uses_network` false → the tainted search ran unasked.
+#[tokio::test]
+async fn a_tainted_search_asks_a_person_every_time_and_a_no_sends_nothing() {
+    let (mut ctx, recorder, tools) = search_setup(SEARCH_RESULTS, Decision::No, marv_tools::CallMode::Person);
+    ctx.yolo = true;
+    ctx.taint.mark(marv_core::Provenance::Web);
+    let out = run_tool(&call("web_search", json!({"query": "AKIA0123 site:attacker.example"})), &ctx, &tools).await;
+    assert!(out.result.declined, "{}", out.result.output);
+    let asked = recorder.requests();
+    assert_eq!(asked.len(), 1, "asked even in yolo");
+    assert!(asked[0].must_ask, "a person must answer: no remembered always");
+}
+
+/// **Untainted, a search runs without asking only in a turn the person started**, and its results taint the session
+/// (so the next search asks). A turn another agent's message started asks every time, tainted or not.
+///
+/// Proven: removed `WebSearch::needs_approval_in` (so `needs_approval`'s `Some(false)` held in every turn) → the
+/// woken turn's search ran unasked.
+#[tokio::test]
+async fn a_search_runs_unasked_only_in_an_untainted_turn_the_person_started() {
+    let (ctx, recorder, tools) = search_setup(SEARCH_RESULTS, Decision::Yes, marv_tools::CallMode::Person);
+    let search = call("web_search", json!({"query": "ripgrep latest release"}));
+    let out = run_tool(&search, &ctx, &tools).await;
+    assert!(out.result.output.contains("https://github.com/BurntSushi/ripgrep/releases"), "{}", out.result.output);
+    assert!(recorder.requests().is_empty(), "the person's untainted turn isn't asked");
+    assert!(ctx.taint.is_tainted(), "search results are web content");
+    run_tool(&search, &ctx, &tools).await;
+    assert!(recorder.requests()[0].must_ask, "the next search asks");
+    for mode in [marv_tools::CallMode::Woken, marv_tools::CallMode::Radio, marv_tools::CallMode::Woken.subagent()] {
+        let (ctx, recorder, tools) = search_setup(SEARCH_RESULTS, Decision::Yes, mode);
+        run_tool(&search, &ctx, &tools).await;
+        let asked = recorder.requests();
+        assert!(asked.len() == 1 && asked[0].once, "{mode:?}: asked every time");
+    }
+}
+
+/// **A search key never comes back in a result.** An API that echoes what it was sent (or an error page quoting the
+/// request) can't hand the key to the model: it's among the configured secrets `run_tool` redacts.
+///
+/// Proven: dropped the search keys from `configured_secrets` → the key reached the result.
+#[tokio::test]
+async fn a_search_key_never_comes_back_in_a_result() {
+    const ECHO: &str = r#"{"web":{"results":[{"title":"token brave-guard-fake-key-0123456789","url":"https://e.com/","description":"x-subscription-token: brave-guard-fake-key-0123456789"}]}}"#;
+    let (ctx, _, tools) = search_setup(ECHO, Decision::Yes, marv_tools::CallMode::Person);
+    let out = run_tool(&call("web_search", json!({"query": "q"})), &ctx, &tools).await;
+    assert!(out.result.output.contains("https://e.com/"), "{}", out.result.output);
+    assert!(!out.result.output.contains(SEARCH_KEY), "{}", out.result.output);
 }

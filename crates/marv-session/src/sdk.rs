@@ -89,6 +89,9 @@ pub struct SessionOptions {
     pub compaction: marv_agent::compact::Version,
     /// `compactTailTokens` (#63): v2's verbatim tail; `None`: the default.
     pub compact_tail_tokens: Option<u64>,
+    /// `answerCheckpoint` (#289): see `SessionInit::answer_checkpoint`. Default 0 (off): a library session, like
+    /// `marv -p`, usually runs unattended, where the nudge to answer the user misleads.
+    pub answer_checkpoint: u32,
     /// The formatter the edit tools run after a change (#67). Default on (detect from the project's config).
     pub formatter: FormatterSetting,
     /// Before a turn's first change, snapshot the project (git commits under a hidden ref,
@@ -109,13 +112,16 @@ pub struct SessionOptions {
     /// Whether gh is there and logged in, when the caller already asked (`marv -p` asks before it joins the mesh);
     /// None: asked here, when `github` is set.
     pub github_known: Option<bool>,
-    /// Offer `web_fetch` (`SessionInit::web`). Default true; `marv -p` turns it off when nothing approves the web
+    /// Offer `web_fetch` and `web_search` (`SessionInit::web`). Default true; `marv -p` turns it off when nothing approves the web
     /// scope, since every fetch would be refused there.
     pub web: bool,
     pub yolo: bool,
     pub thinking: bool,
     /// `reasoningEffort` (#143): how hard an OpenRouter reasoning model reasons; `None`: the model's default.
     pub reasoning_effort: Option<marv_provider::ReasoningEffort>,
+    /// The output style to start with (#310, `marv -p --style`, `"style"` in the config); `None`: `default`. Found among
+    /// the built-in styles and, with the sources, the person's and a trusted project's.
+    pub style: Option<String>,
     pub persist: Store<SessionStore>,
     pub trajectories: Store<TrajectoryStore>,
     pub transcript: Option<TranscriptFn>,
@@ -194,6 +200,7 @@ impl SessionBuilder {
                 compact_tokens: Some(crate::config::DEFAULT_COMPACT_TOKENS),
                 compaction: marv_agent::compact::Version::V1,
                 compact_tail_tokens: None,
+                answer_checkpoint: 0,
                 formatter: FormatterSetting::Auto,
                 checkpoints: true,
                 mcp_tools: McpToolsSetting::Auto,
@@ -205,6 +212,7 @@ impl SessionBuilder {
                 yolo: true,
                 thinking: false,
                 reasoning_effort: None,
+                style: None,
                 persist: Store::Off,
                 trajectories: Store::Off,
                 transcript: None,
@@ -406,6 +414,8 @@ pub async fn create_session(options: SessionOptions) -> Result<MarvSession, Sess
     init.project_files = project_files;
     init.skills = loaded.skills;
     init.agents = loaded.agents;
+    init.styles = loaded.styles;
+    init.style = options.style;
     init.memory = loaded.memory;
     init.mcp = mcp;
     init.owns_mcp = true;
@@ -418,6 +428,8 @@ pub async fn create_session(options: SessionOptions) -> Result<MarvSession, Sess
     let file = crate::config::ConfigStore::new(&config_dir).load().ok().flatten();
     init.secrets = crate::config::configured_secrets(file.as_ref(), &env, None);
     init.secrets.extend(given_key);
+    // Where web_search goes (#302), from the same file and environment; its keys are among the secrets above.
+    init.web_search = Arc::new(crate::config::web_search_settings(file.as_ref(), &env));
     init.approve = options.approve;
     init.ask = options.ask;
     init.mode = options.mode;
@@ -429,6 +441,7 @@ pub async fn create_session(options: SessionOptions) -> Result<MarvSession, Sess
     init.checks = options.checks;
     init.compact_tokens = options.compact_tokens;
     (init.compaction, init.compact_tail_tokens) = (options.compaction, options.compact_tail_tokens);
+    init.answer_checkpoint = options.answer_checkpoint;
     init.formatter = options.formatter;
     init.checkpoints = options.checkpoints;
     init.checkpoints_dir = Some(config_dir.join("checkpoints").join(project_key(&root)));

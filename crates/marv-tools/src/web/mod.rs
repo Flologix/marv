@@ -11,6 +11,7 @@
 //! - [`plain`]: the linear, quote-aware plain-text fallback.
 //!
 //! - [`hidden`] (marv-rs): hiding classes, invisible characters, Markdown comments.
+//! - [`search`] (marv-rs, #302): `web_search`'s backends (Brave, Tavily, SearXNG, DuckDuckGo's page).
 //!
 //! marv-rs closes two of Marv's known limits: the connection is pinned to the checked address (DNS rebinding), and
 //! the common frameworks' hiding classes are detected (stylesheets still aren't evaluated). Still as in Marv: the
@@ -27,5 +28,6 @@ pub mod hidden;
 pub mod html;
 pub mod html_convert_cli;
 pub mod plain;
+pub mod search;
 #[cfg(test)]
 pub(crate) mod test_server;

@@ -133,6 +133,8 @@ pub fn subagent_context(
     }
     // Marv's own secrets are redacted from its results as from the parent's (docs/SECURITY.md).
     ctx.secrets = parent.secrets.clone();
+    // Its web searches go where the parent's do (#302).
+    ctx.web_search = parent.web_search.clone();
     // A shared-folder subagent edits the same files in the same turn: the turn's one checkpoint covers it (#16). A
     // worktree's changes land on its branch, which is already the way back.
     ctx.checkpoint = if worktree.is_some() { None } else { parent.checkpoint.clone() };
@@ -390,7 +392,7 @@ async fn drive(
 ) {
     // Only subagent tools (never agent or memory, whatever the type lists), skill only when there are skills,
     // github only where the session offers it (its main agent has the door; the subagent only reads, #47), and
-    // web_fetch only where the session offers it (`marv -p` without the web scope doesn't).
+    // web_fetch and web_search only where the session offers them (`marv -p` without the web scope doesn't).
     let has_skills = !ctx.skills.is_empty();
     let available: Vec<ToolRef> = marv_tools::builtin_tools()
         .iter()
@@ -401,7 +403,7 @@ async fn drive(
                 && agent_type.tools.iter().any(|n| n == name)
                 && (name != "skill" || has_skills)
                 && (name != "github" || ctx.doors.github)
-                && (name != "web_fetch" || host.web)
+                && (!crate::session::WEB_TOOLS.contains(&name) || host.web)
         })
         .cloned()
         .collect();
@@ -865,7 +867,10 @@ mod run_tests {
         run(agent_call(serde_json::json!({"description": "x", "prompt": "p"}), "a1"), &ctx).await;
         run(agent_call(serde_json::json!({"type": "superpowers:reviewer", "description": "x", "prompt": "p"}), "a2"), &ctx).await;
 
-        assert_eq!(provider.tool_names(0), ["read_file", "glob", "grep", "web_fetch", "edit_file", "write_file", "bash"]);
+        assert_eq!(
+            provider.tool_names(0),
+            ["read_file", "glob", "grep", "web_fetch", "web_search", "edit_file", "write_file", "bash"]
+        );
         assert_eq!(provider.tool_names(1), ["read_file", "grep"]);
         assert!(provider.system(1).starts_with("You review code."));
     }
@@ -1082,7 +1087,7 @@ mod run_tests {
         let out =
             run(agent_call(serde_json::json!({"type": "explore", "description": "find milk", "prompt": "p"}), "a1"), &ctx).await;
         assert!(out.result.output.contains("The milk."), "{}", out.result.output);
-        assert_eq!(provider.tool_names(0), ["read_file", "glob", "grep", "web_fetch"]);
+        assert_eq!(provider.tool_names(0), ["read_file", "glob", "grep", "web_fetch", "web_search"]);
         assert!(!provider.system(0).contains("write_file"), "{}", provider.system(0));
         let results = provider.results(4);
         assert!(results[0].contains("remember the milk"), "{results:?}");

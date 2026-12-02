@@ -1,0 +1,11 @@
+cheat_mode = 1
+max_framerate = 200
+vertical_sync = 0
+display_mode = 1
+resolution = 1920x1080
+refresh_rate = 60
+monitor_count = 2
+texture_quality = 2
+shadowmap_quality = 3
+max_simultaneous_ragdolls = -1
+sound_volume = 0.8

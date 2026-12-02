@@ -519,6 +519,9 @@ pub struct ToolContext {
     /// Marv's own configured secrets (the provider keys, MCP servers' tokens): `run_tool` takes them out of every result
     /// (docs/SECURITY.md). The session fills it; empty: nothing is redacted.
     pub secrets: Arc<marv_core::Secrets>,
+    /// Where `web_search` sends a query (#302): the user's search settings and keys, from their config and
+    /// environment. Default: none configured (DuckDuckGo's page).
+    pub web_search: Arc<crate::web::search::SearchSettings>,
 }
 
 /// A running call's one-line status on its card (the session sends it the way it sends a subagent's progress).
@@ -583,6 +586,7 @@ impl ToolContext {
             files_anywhere: false,
             added: Vec::new(),
             secrets: Arc::default(),
+            web_search: Arc::default(),
         }
     }
 
@@ -704,6 +708,11 @@ pub trait Tool: Send + Sync + 'static {
     fn needs_approval(&self, _input: &Self::Input) -> Option<bool> {
         None
     }
+    /// `needs_approval` for a call in `ctx` (web_search runs unasked only in a turn the person started). Default:
+    /// `needs_approval`.
+    fn needs_approval_in(&self, input: &Self::Input, _ctx: &ToolContext) -> Option<bool> {
+        self.needs_approval(input)
+    }
     /// Whether this call can reach the network (worktree approvals still ask; tainted sessions always ask).
     fn uses_network(&self, _input: &Self::Input) -> bool {
         false
@@ -803,7 +812,7 @@ pub trait DynTool: Send + Sync {
     /// Deserialize and check; the error is the text after "Invalid input for <tool>:".
     fn parse(&self, raw: Value) -> Result<ParsedInput, String>;
     fn label(&self, input: In<'_>) -> String;
-    fn needs_approval(&self, input: In<'_>) -> Option<bool>;
+    fn needs_approval(&self, input: In<'_>, ctx: &ToolContext) -> Option<bool>;
     fn uses_network(&self, input: In<'_>, ctx: &ToolContext) -> bool;
     async fn preview(&self, input: In<'_>, ctx: &ToolContext) -> Result<Preview, ToolError>;
     fn scope(&self, input: In<'_>, ctx: &ToolContext) -> Option<Scope>;
@@ -859,8 +868,8 @@ impl<T: Tool> DynTool for T {
     fn label(&self, input: In<'_>) -> String {
         Tool::label(self, typed::<T>(input))
     }
-    fn needs_approval(&self, input: In<'_>) -> Option<bool> {
-        Tool::needs_approval(self, typed::<T>(input))
+    fn needs_approval(&self, input: In<'_>, ctx: &ToolContext) -> Option<bool> {
+        Tool::needs_approval_in(self, typed::<T>(input), ctx)
     }
     fn uses_network(&self, input: In<'_>, ctx: &ToolContext) -> bool {
         Tool::uses_network_in(self, typed::<T>(input), ctx)

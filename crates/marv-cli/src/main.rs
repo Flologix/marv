@@ -137,6 +137,8 @@ async fn run_mode(cli: Cli, mode: Mode, quit: signals::Quit) -> i32 {
                 trust_project: cli.trust_project,
                 time_limit: cli.time_limit,
                 add_dir: cli.add_dir,
+                style: cli.style,
+                answer_checkpoint: cli.answer_checkpoint,
                 answers: cli.answers,
                 plan: cli.mode.as_deref() == Some("plan"),
             };
