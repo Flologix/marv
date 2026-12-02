@@ -190,8 +190,8 @@ impl marv_tools::DynTool for Probe {
     fn label(&self, input: Input<'_>) -> String {
         self.0.label(input)
     }
-    fn needs_approval(&self, input: Input<'_>) -> Option<bool> {
-        self.0.needs_approval(input)
+    fn needs_approval(&self, input: Input<'_>, ctx: &marv_tools::ToolContext) -> Option<bool> {
+        self.0.needs_approval(input, ctx)
     }
     fn uses_network(&self, input: Input<'_>, ctx: &marv_tools::ToolContext) -> bool {
         self.0.uses_network(input, ctx)

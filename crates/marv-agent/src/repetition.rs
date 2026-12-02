@@ -291,7 +291,7 @@ pub const FAILURE_REPEATS: usize = 2;
 /// Tools that only read: a call to one keeps the failures. Any other tool besides bash (`edit_file`, `write_file`, a
 /// subagent that edits, `process` starting the server a test needed, an MCP tool) may have changed what the command
 /// fails on, so a call to it forgets every failure (the next try may fare differently).
-pub const READ_ONLY_TOOLS: [&str; 6] = ["read_file", "glob", "grep", "web_fetch", "plan", "skill"];
+pub const READ_ONLY_TOOLS: [&str; 7] = ["read_file", "glob", "grep", "web_fetch", "web_search", "plan", "skill"];
 /// A signature is cut to this many characters.
 const SIGNATURE_CHARS: usize = 160;
 

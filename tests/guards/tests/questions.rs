@@ -61,14 +61,14 @@ async fn the_answer_is_the_persons_own_words() {
     assert!(run.result.output.starts_with("The user answered:"), "{}", run.result.output);
 }
 
-/// Plan mode (#303) keeps only tools that change nothing: every built-in it keeps reads (or, web_fetch, only fetches,
-/// still asked where the session is tainted), and `exit_plan` is offered nowhere else. Proven: added "bash" to
+/// Plan mode (#303) keeps only tools that change nothing: every built-in it keeps reads (or, web_fetch and
+/// web_search, only fetch, still asked where the session is tainted), and `exit_plan` is offered nowhere else. Proven: added "bash" to
 /// `PLAN_MODE_TOOLS` → this failed; let `tool_specs_for` keep `exit_plan` → this failed.
 #[test]
 fn plan_mode_keeps_only_tools_that_change_nothing() {
     for name in marv_session::session::PLAN_MODE_TOOLS {
         let tool = builtin_tools().iter().find(|t| t.name() == name).expect("a built-in tool");
-        let reads = tool.kind() == marv_core::ToolKind::Read || name == "web_fetch";
+        let reads = tool.kind() == marv_core::ToolKind::Read || name == "web_fetch" || name == "web_search";
         assert!(reads, "{name} is kept in plan mode but its kind is {:?}", tool.kind());
     }
     assert!(!marv_tools::tool_specs_for(true, true, true).iter().any(|s| s.name == marv_tools::exit_plan::EXIT_PLAN));
