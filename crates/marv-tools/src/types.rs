@@ -369,6 +369,60 @@ pub trait PlanHost: Send + Sync {
     fn set(&self, items: Vec<PlanItem>);
 }
 
+/// One choice of an [`ask_user`](crate::ask_user) question (#305).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionOption {
+    /// What the person picks, a few words.
+    pub label: String,
+    /// What picking it means, one short sentence.
+    #[serde(default)]
+    pub description: String,
+}
+
+/// One question of an [`ask_user`](crate::ask_user) call (#305). The picker adds its own "Other" row, where the person
+/// types an answer of their own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Question {
+    /// The whole question, ending in a question mark.
+    pub question: String,
+    /// A short tag shown above it ("Database", "Scope").
+    pub header: String,
+    pub options: Vec<QuestionOption>,
+    /// Several options may be picked.
+    #[serde(default)]
+    pub multi_select: bool,
+}
+
+/// What [`Asker::ask`] puts to the person: questions, and (`exit_plan`, #303) the plan they're about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskRequest {
+    pub questions: Vec<Question>,
+    /// The plan in Markdown, shown with the question (`exit_plan`); None for `ask_user`.
+    pub plan: Option<String>,
+}
+
+/// The person's answer to an [`AskRequest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AskAnswer {
+    /// One entry per question, in order: the labels picked and/or the text typed in "Other". The person's own words.
+    Answered(Vec<Vec<String>>),
+    /// Nobody can answer here (`marv -p` without `--answers`, or a question its file doesn't answer): why, for the model.
+    Unavailable(String),
+    /// The person dismissed it (Esc), or the turn was stopped: the run stops, as after a "no", so they can say what they
+    /// want instead.
+    Dismissed,
+}
+
+/// Puts questions to the person (#305): the TUI's picker, or `marv -p --answers`. Only the main agent's context has
+/// one, and only in a turn the person started (the session leaves it out of a woken or radio turn's): a subagent or
+/// another agent's message never reaches the person this way.
+#[async_trait]
+pub trait Asker: Send + Sync {
+    async fn ask(&self, request: AskRequest) -> AskAnswer;
+}
+
 /// Everything a tool call may use. Cheap to clone (paths and `Arc`s); `run_tool` clones it per call to set
 /// `call_id` and `confined`.
 #[derive(Clone)]
@@ -411,6 +465,10 @@ pub struct ToolContext {
     pub agent_host: Option<Arc<dyn AgentHost>>,
     /// Where the plan tool keeps its list (#15). Only the main agent has one, so subagents have no plan.
     pub plan: Option<Arc<dyn PlanHost>>,
+    /// Who `ask_user` asks (#305): the main agent's, in a turn the person started. None: there's no one to ask.
+    pub asker: Option<Arc<dyn Asker>>,
+    /// Plan mode (#303): set by the session for the main agent while the session is in plan mode, for `exit_plan`.
+    pub plan_mode: Option<Arc<dyn crate::exit_plan::PlanModeHost>>,
     /// Pins where git looks for this agent's file listing (a worktree subagent).
     pub git_env: Vec<(String, String)>,
     pub before_change: Option<Arc<dyn BeforeChange>>,
@@ -501,6 +559,8 @@ impl ToolContext {
             read_only: Vec::new(),
             agent_host: None,
             plan: None,
+            asker: None,
+            plan_mode: None,
             git_env: Vec::new(),
             before_change: None,
             checkpoint: None,

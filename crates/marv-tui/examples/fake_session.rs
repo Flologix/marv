@@ -118,8 +118,13 @@ impl Handle {
         totals.cached_tokens += prompt * 4 / 5;
         totals.completion_tokens += completion;
         totals.cost = Some(totals.cost.unwrap_or(0.0) + 0.0042);
-        let last =
-            Usage { prompt_tokens: prompt, completion_tokens: completion, cached_tokens: Some(prompt * 4 / 5), cost: None };
+        let last = Usage {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            cached_tokens: Some(prompt * 4 / 5),
+            cost: None,
+            cache_write_tokens: None,
+        };
         let totals = *totals;
         self.emit(UiEvent::Usage { last, totals })
     }
@@ -138,6 +143,7 @@ fn write_request(path: &str, agent: Option<String>) -> ApprovalRequest {
         .map(|i| DiffLine { kind: DiffKind::Add, text: format!("line {i} of {path}"), old_line: None, new_line: Some(i) })
         .collect();
     ApprovalRequest {
+        questions: None,
         reason: true,
         tool: "write_file".into(),
         label: path.into(),
@@ -373,6 +379,7 @@ impl SessionPort for Fake {
                 ProviderId::Kimi => vec![m("kimi-for-coding", None, false, true)],
                 ProviderId::DeepSeek => vec![m("deepseek-flash", None, false, true)],
                 ProviderId::Qwen => vec![m("qwen3.7-plus", None, false, true)],
+                ProviderId::Anthropic => vec![m("claude-opus-5-5", Some((4.0, 20.0)), false, true)],
                 ProviderId::LlamaCpp => vec![m("/models/qwen3.5-9b-q4_k_m.gguf", None, true, true)],
                 ProviderId::Custom(_) => vec![m("acme-large", None, false, true)],
             };
@@ -389,6 +396,7 @@ impl SessionPort for Fake {
             ProviderId::Kimi => "Kimi",
             ProviderId::DeepSeek => "DeepSeek",
             ProviderId::Qwen => "Qwen",
+            ProviderId::Anthropic => "Anthropic",
             ProviderId::LlamaCpp => "llama.cpp",
             ProviderId::Custom(name) => name.as_str(),
         };
@@ -455,6 +463,7 @@ fn status(model: &str) -> StatusInfo {
         context_length: Some(32_768),
         processes: 0,
         style: None,
+        plan: false,
     }
 }
 

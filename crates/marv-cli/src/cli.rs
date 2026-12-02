@@ -36,6 +36,7 @@ pub const AFTER_HELP: &str = "Config:
   KIMI_API_KEY          overrides the saved Kimi Code key
   DEEPSEEK_API_KEY      overrides the saved DeepSeek key
   QWEN_API_KEY          overrides the saved Qwen Coding Plan key
+  ANTHROPIC_API_KEY     overrides the saved Anthropic key
   OLLAMA_HOST           where Ollama runs (default localhost:11434)
   MARV_LOCAL_MODEL      a GGUF file to run with llama.cpp (as --local-model)
   MARV_MODEL            overrides the saved model
@@ -121,6 +122,16 @@ pub struct Cli {
     /// answer if it can (0: never). Default: your config's answerCheckpoint, else off in -p.
     #[arg(long = "answer-checkpoint", value_name = "N")]
     pub answer_checkpoint: Option<u32>,
+    /// In -p: answers for the model's questions (ask_user), as a JSON object keyed by each question's text, e.g.
+    /// {"Which database?": "SQLite"} (a list for several picks). Without it, -p refuses the questions and the model
+    /// decides itself.
+    #[arg(long = "answers", value_name = "FILE")]
+    pub answers: Option<std::path::PathBuf>,
+
+    /// In -p: `plan` explores read-only and hands in a plan (the JSON result's "plan") without changing anything;
+    /// `default` is the usual run. In the TUI, /mode plan or shift+tab.
+    #[arg(long = "mode", value_name = "MODE", value_parser = ["default", "plan"])]
+    pub mode: Option<String>,
 
     /// Steps before the turn stops (0 never stops; default: your config's maxSteps).
     #[arg(long = "max-steps", value_name = "N")]

@@ -21,6 +21,9 @@ pub struct Totals {
     pub requests: u64,
     pub prompt_tokens: u64,
     pub cached_tokens: u64,
+    /// #276: prompt tokens written to the provider's cache (Anthropic reports them; 0 elsewhere).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_write_tokens: u64,
     pub completion_tokens: u64,
     /// USD; `None` when neither reported nor estimable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -36,6 +39,10 @@ pub struct Totals {
     /// still load, and the breakdown starts from the next request.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<String, ModelTotals>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// One model's share of [`Totals`].
@@ -60,20 +67,32 @@ pub struct Prices {
     pub price_in: Option<f64>,
     pub price_out: Option<f64>,
     pub price_cache_read: Option<f64>,
+    /// #276: for input written to the cache; the input price when unknown.
+    pub price_cache_write: Option<f64>,
 }
 
 impl From<&marv_provider::ModelInfo> for Prices {
     fn from(info: &marv_provider::ModelInfo) -> Self {
-        Self { price_in: info.price_in, price_out: info.price_out, price_cache_read: info.price_cache_read }
+        Self {
+            price_in: info.price_in,
+            price_out: info.price_out,
+            price_cache_read: info.price_cache_read,
+            price_cache_write: info.price_cache_write,
+        }
     }
 }
 
 pub fn estimate_cost(usage: &Usage, prices: &Prices) -> Option<f64> {
     let (price_in, price_out) = (prices.price_in?, prices.price_out?);
     let cache_rate = prices.price_cache_read.unwrap_or(price_in);
+    let write_rate = prices.price_cache_write.unwrap_or(price_in);
     let cached = usage.cached_tokens.unwrap_or(0) as f64;
+    let written = usage.cache_write_tokens.unwrap_or(0) as f64;
     Some(
-        ((usage.prompt_tokens as f64 - cached) * price_in + cached * cache_rate + usage.completion_tokens as f64 * price_out)
+        ((usage.prompt_tokens as f64 - cached - written) * price_in
+            + cached * cache_rate
+            + written * write_rate
+            + usage.completion_tokens as f64 * price_out)
             / 1_000_000.0,
     )
 }
@@ -85,6 +104,7 @@ pub fn add_usage(totals: &Totals, usage: &Usage, prices: &Prices) -> Totals {
         requests: totals.requests + 1,
         prompt_tokens: totals.prompt_tokens + usage.prompt_tokens,
         cached_tokens: totals.cached_tokens + usage.cached_tokens.unwrap_or(0),
+        cache_write_tokens: totals.cache_write_tokens + usage.cache_write_tokens.unwrap_or(0),
         completion_tokens: totals.completion_tokens + usage.completion_tokens,
         cost: match cost {
             None => totals.cost,
@@ -181,10 +201,16 @@ pub fn usage_report(totals: &Totals, last: Option<&Usage>, context_length: Optio
     let mut lines = vec![
         format!("This session: {} request{}", totals.requests, if totals.requests == 1 { "" } else { "s" }),
         format!(
-            "  {} input tokens ({} from the cache, {}%)",
+            "  {} input tokens ({} from the cache, {}%{})",
             tokens(totals.prompt_tokens),
             tokens(totals.cached_tokens),
-            percent(totals.cached_tokens, totals.prompt_tokens)
+            percent(totals.cached_tokens, totals.prompt_tokens),
+            // #276: Anthropic bills cache writes above the input price, so they're worth seeing.
+            if totals.cache_write_tokens > 0 {
+                format!("; {} written to the cache", tokens(totals.cache_write_tokens))
+            } else {
+                String::new()
+            }
         ),
         format!("  {} output tokens", tokens(totals.completion_tokens)),
         cost,
@@ -251,7 +277,7 @@ mod tests {
     use super::*;
 
     fn usage(p: u64, c: u64, cached: Option<u64>, cost: Option<f64>) -> Usage {
-        Usage { prompt_tokens: p, completion_tokens: c, cached_tokens: cached, cost }
+        Usage { prompt_tokens: p, completion_tokens: c, cached_tokens: cached, cost, cache_write_tokens: None }
     }
 
     #[test]
@@ -266,11 +292,29 @@ mod tests {
 
     #[test]
     fn estimates_from_prices_when_no_cost_is_reported() {
-        let prices = Prices { price_in: Some(2.0), price_out: Some(10.0), price_cache_read: Some(0.2) };
+        let prices = Prices { price_in: Some(2.0), price_out: Some(10.0), price_cache_read: Some(0.2), ..Prices::default() };
         let est = estimate_cost(&usage(1000, 100, Some(800), None), &prices).unwrap();
         assert!((est - (0.0004 + 0.00016 + 0.001)).abs() < 1e-12);
         assert_eq!(add_usage(&Totals::default(), &usage(1000, 100, Some(800), None), &prices).estimated, Some(true));
         assert_eq!(add_usage(&Totals::default(), &usage(1000, 100, None, None), &Prices::default()).cost, None);
+    }
+
+    /// #276: Anthropic's cache writes cost their own price (1.25x the input), and /cost shows them.
+    #[test]
+    fn cache_writes_are_priced_and_reported() {
+        let prices =
+            Prices { price_in: Some(4.0), price_out: Some(20.0), price_cache_read: Some(0.2), price_cache_write: Some(5.0) };
+        let u = Usage { cache_write_tokens: Some(1000), ..usage(3000, 100, Some(1500), None) };
+        let est = estimate_cost(&u, &prices).unwrap();
+        assert!((est - (500.0 * 4.0 + 1500.0 * 0.2 + 1000.0 * 5.0 + 100.0 * 20.0) / 1e6).abs() < 1e-12, "{est}");
+        let t = add_usage(&Totals::default(), &u, &prices);
+        assert_eq!((t.cache_write_tokens, t.estimated), (1000, Some(true)));
+        let report = usage_report(&t, None, None);
+        assert!(report.contains("3k input tokens (1.5k from the cache, 50%; 1k written to the cache)"), "{report}");
+        assert!(report.contains("~$"), "an estimate: {report}");
+        // A session without writes saves and reads as before.
+        let plain = add_usage(&Totals::default(), &usage(10, 1, None, None), &Prices::default());
+        assert!(!serde_json::to_string(&plain).unwrap().contains("cacheWrite"));
     }
 
     #[test]

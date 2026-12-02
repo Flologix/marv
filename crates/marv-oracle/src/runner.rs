@@ -306,7 +306,7 @@ pub fn canonical_request(body: &str) -> String {
         }
     }
     if let Some(tools) = value.get_mut("tools").and_then(Value::as_array_mut) {
-        // Tools marv-rs offers and Marv doesn't (`recall`, after Marv #63): left out of the comparison.
+        // Tools marv-rs offers and Marv doesn't (`recall`, after Marv #63; `ask_user`, #305): left out of the comparison.
         tools.retain(|t| !t.pointer("/function/name").and_then(Value::as_str).is_some_and(|n| MARV_RS_TOOLS.contains(&n)));
         // marv-rs leaves web_fetch out of a `marv -p` run nothing approves the web scope for: compared without it.
         tools.retain(|t| t.pointer("/function/name").and_then(Value::as_str) != Some("web_fetch"));
@@ -372,7 +372,7 @@ fn drop_web(content: &mut Value) {
 }
 
 /// Built-in tools marv-rs offers and Marv doesn't: left out of both sides' tool lists before comparing.
-pub const MARV_RS_TOOLS: &[&str] = &["recall"];
+pub const MARV_RS_TOOLS: &[&str] = &["ask_user", "recall"];
 
 /// System-prompt sections marv-rs adds and Marv doesn't (deliberate differences, one place for all scenarios): the
 /// oracle drops them from both sides before comparing, so the rest of the prompt is still checked byte for byte. The
@@ -422,6 +422,8 @@ pub const MARV_RS_TEXT: &[(&str, &str)] = &[
     (" (and /tmp, which is private to this chat and keeps its files from one command to the next)", ""),
     // The process tool's `serve` action (`marv_tools::process::SERVE_SENTENCE`); its schema is taken back by `unserve`.
     (" serve (with path, and optionally port) serves a project folder such as dist as a static website, no command needed.", ""),
+    // `ask_user` (#305), between plan and agent in the tool list the prompt names.
+    (", ask_user, agent,", ", agent,"),
 ];
 
 /// marv-rs quotes MCP tool descriptions as the servers' data (in the deferred-tools note and in `tool_search`'s answer;

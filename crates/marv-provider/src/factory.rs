@@ -82,6 +82,11 @@ pub enum ProviderOption {
         model: Option<String>,
         base_url: Option<String>,
     },
+    /// #276: Anthropic's API with the person's own key. No `base_url`: the key goes only to Anthropic.
+    Anthropic {
+        api_key: String,
+        model: Option<String>,
+    },
     /// #159: Sign in with ChatGPT, with the sign-in's token file (`<config dir>/chatgpt.json`).
     ChatGpt {
         model: String,
@@ -140,6 +145,11 @@ impl ProviderFactory for ConfigFactory {
             let found =
                 ModelInfo { id: self.config.model.clone(), context: Some(context), tools: Some(true), ..Default::default() };
             return Some(Box::pin(async move { Some(found) }));
+        }
+        // #276: Marv's price table (the session's cost estimate); the live list needs the key and adds no prices.
+        if self.config.provider == ProviderKind::Anthropic {
+            let found = crate::anthropic::model_info(&self.config.model);
+            return Some(Box::pin(async move { found }));
         }
         if let Some(table) = crate::models::table_for(self.config.provider) {
             let found = table.into_iter().find(|m| m.id == self.config.model);
