@@ -151,6 +151,9 @@ pub struct SessionOptions {
     /// once at the start of its first message. Pass only commands the user wrote into their own config
     /// (`crate::hooks::session_start_hooks`), never a repository's. Default none.
     pub hooks: Vec<crate::hooks::HookCommand>,
+    /// Lifecycle hooks (#304: preToolUse, postToolUse, userPromptSubmit, stop, …), run outside the sandbox like
+    /// `hooks`, so likewise only from the user's own config (`crate::hooks::event_hooks`). Default none.
+    pub event_hooks: crate::hooks::Hooks,
     /// A one-shot run, like `marv -p`: the process tool tells the model its processes end when the run does (#86).
     /// Default false.
     pub one_shot: bool,
@@ -226,6 +229,7 @@ impl SessionBuilder {
                 writable: Vec::new(),
                 added: Vec::new(),
                 hooks: Vec::new(),
+                event_hooks: crate::hooks::Hooks::default(),
                 one_shot: false,
                 herdr: None,
                 tainted_at_start: false,
@@ -465,6 +469,7 @@ pub async fn create_session(options: SessionOptions) -> Result<MarvSession, Sess
     init.writable = options.writable;
     init.added = options.added;
     init.hooks = options.hooks;
+    init.event_hooks = Arc::new(options.event_hooks);
     init.one_shot = options.one_shot;
     init.herdr = options.herdr;
     init.tainted_at_start = options.tainted_at_start;

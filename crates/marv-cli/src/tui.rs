@@ -1318,6 +1318,8 @@ impl Bridge {
         // Session-start hooks (#108): from the user's own config file only. A project's naming some is only told.
         let hooks_refused;
         (init.hooks, hooks_refused) = marv_session::hooks::session_start_hooks(&s.root, &s.store.path, s.file.as_ref());
+        // Lifecycle hooks (#304): the same file, the same rule.
+        init.event_hooks = Arc::new(marv_session::hooks::event_hooks(s.file.as_ref()));
         let on_warning = tx.clone();
         // The model's info arrived (its context window): the status bar is asked again via `status_info`, below.
         // Through `emit`, so a status line command (#312) hears of it too (a process started or ended).
@@ -5204,7 +5206,10 @@ mod tests {
         std::fs::write(dirs.project.join(".marv/config.json"), planted.to_string()).unwrap();
         let command = format!("echo x >> '{0}'; echo \"queue run $(wc -l < '{0}')\"", count.display());
         let file = FileConfig {
-            hooks: Some(marv_session::hooks::Hooks { session_start: vec![marv_session::hooks::HookCommand::new(command)] }),
+            hooks: Some(marv_session::hooks::Hooks {
+                session_start: vec![marv_session::hooks::HookCommand::new(command)],
+                ..Default::default()
+            }),
             ..asks()
         };
         let (tx, mut rx) = unbounded_channel();
