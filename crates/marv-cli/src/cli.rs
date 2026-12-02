@@ -188,6 +188,9 @@ pub enum Command {
     },
     /// Sign out of the Marv plan on this machine.
     Logout,
+    /// Skills built into Marv: `marv skills add docs` adds skills for Word, Excel, PowerPoint and PDF files.
+    #[command(subcommand)]
+    Skills(SkillsCommand),
     /// Show your Marv plan: its status, and the model allowance used and left.
     Plan {
         /// Open the billing page to change or cancel the plan, or see invoices.
@@ -212,6 +215,18 @@ pub enum Command {
         parent: u32,
         #[arg(last = true, required = true)]
         command: Vec<std::ffi::OsString>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SkillsCommand {
+    /// Add a skill set to ~/.marv/skills (no name: list the sets).
+    Add {
+        /// The set's name, e.g. `docs`.
+        name: Option<String>,
+        /// Replace files you changed since adding them.
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -262,6 +277,11 @@ pub enum Mode {
     Plan {
         manage: bool,
     },
+    /// `marv skills add [<name>] [--force]`.
+    SkillsAdd {
+        name: Option<String>,
+        force: bool,
+    },
     MeshWire {
         spec: String,
     },
@@ -298,6 +318,7 @@ impl Cli {
             Some(Command::Login { email }) => Mode::Login { email: email.clone() },
             Some(Command::Logout) => Mode::Logout,
             Some(Command::Plan { manage }) => Mode::Plan { manage: *manage },
+            Some(Command::Skills(SkillsCommand::Add { name, force })) => Mode::SkillsAdd { name: name.clone(), force: *force },
             Some(Command::Mesh(MeshCommand::Wire { spec })) => Mode::MeshWire { spec: spec.join(" ") },
             Some(Command::Mesh(MeshCommand::Plug { session, name })) => {
                 Mode::MeshPlug { session: session.clone(), name: name.clone() }
@@ -361,6 +382,11 @@ mod tests {
         assert_eq!(parse(&["logout"]).mode(), Mode::Logout);
         assert_eq!(parse(&["plan"]).mode(), Mode::Plan { manage: false });
         assert_eq!(parse(&["plan", "--manage"]).mode(), Mode::Plan { manage: true });
+        assert_eq!(parse(&["skills", "add"]).mode(), Mode::SkillsAdd { name: None, force: false });
+        assert_eq!(
+            parse(&["skills", "add", "docs", "--force"]).mode(),
+            Mode::SkillsAdd { name: Some("docs".into()), force: true }
+        );
         assert_eq!(parse(&["__html-convert"]).mode(), Mode::HtmlConvert);
         assert_eq!(parse(&["__run-checks", "{}"]).mode(), Mode::RunChecks { spec: "{}".into() });
         assert_eq!(parse(&["__relay", "{}"]).mode(), Mode::Relay { spec: "{}".into() });

@@ -17,6 +17,7 @@ pub mod apply_patch;
 pub mod ask_user;
 pub mod bash;
 pub mod diff;
+pub mod documents;
 pub mod edit_file;
 pub mod edit_match;
 pub mod exit_plan;

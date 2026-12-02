@@ -16,11 +16,15 @@
 //! - marv-rs: a read (any page: a partial read counts, the hash being the whole file's; a binary file too) records the
 //!   file's version for the session
 //!   ([`crate::file_versions`]): `edit_file` and `write_file` write over an existing file only as last read or written.
+//! - marv-rs (#309): a document (PDF, .docx, .xlsx, .pptx, OpenDocument, .ipynb) comes back as its text
+//!   ([`crate::documents`]): a PDF's pages and a deck's slides with `pages: "1-5"`, the rest numbered and paged with
+//!   offset/limit like a text file. The old binary Office formats get a pointer to a converter.
 
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::documents::{self, Extracted, Kind};
 use crate::files::{is_directory, looks_binary, project_path, require_regular_file, resolve_readable, with_saved_source};
 use crate::repair::repair_path_field;
 use crate::types::{Repaired, Tool, ToolContext, ToolError, ToolOutput};
@@ -42,6 +46,24 @@ pub struct ReadFileInput {
     pub path: String,
     pub offset: Option<usize>,
     pub limit: Option<usize>,
+    /// A PDF's pages or a deck's slides: `"1-5"`, `"3"`, `"1-3,7"`. A bare number is taken too.
+    pub pages: Option<Pages>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum Pages {
+    Text(String),
+    Number(u64),
+}
+
+impl Pages {
+    pub fn text(&self) -> String {
+        match self {
+            Pages::Text(s) => s.clone(),
+            Pages::Number(n) => n.to_string(),
+        }
+    }
 }
 
 pub struct ReadFile;
@@ -96,7 +118,7 @@ impl Tool for ReadFile {
         "read_file"
     }
     fn description(&self) -> &str {
-        "Read a text file from the project. Returns each line as its line number, →, then the line exactly as in the file (what to copy into edit_file's old_string starts after the →). Reads up to 400 lines at a time; use offset and limit to page through longer files. A line longer than 500 characters is cut short in a long read; limit=1 shows it whole."
+        "Read a file from the project. Returns each line as its line number, →, then the line exactly as in the file (what to copy into edit_file's old_string starts after the →). Reads up to 400 lines at a time; use offset and limit to page through longer files. A line longer than 500 characters is cut short in a long read; limit=1 shows it whole. PDF, Office, OpenDocument and notebook files come back as text; pages picks PDF pages or slides."
     }
     fn schema(&self) -> Value {
         json!({
@@ -104,7 +126,8 @@ impl Tool for ReadFile {
             "properties": {
                 "path": {"type": "string", "description": "File path, relative to the project root (e.g. src/app.ts)."},
                 "offset": {"type": "integer", "minimum": 1, "maximum": 1_000_000, "description": "First line to read (1-based). Default 1."},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "description": format!("How many lines to read. Default {DEFAULT_LIMIT}.")}
+                "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "description": format!("How many lines to read. Default {DEFAULT_LIMIT}.")},
+                "pages": {"type": "string", "description": "PDF pages or slides to read: \"3\", \"1-5\", \"1-3,7\"."}
             },
             "required": ["path"],
             "additionalProperties": false
@@ -116,6 +139,9 @@ impl Tool for ReadFile {
         }
         if input.limit.is_some_and(|l| !(1..=2000).contains(&l)) {
             return Err("limit: must be between 1 and 2000".into());
+        }
+        if let Some(pages) = &input.pages {
+            documents::parse_pages(&pages.text()).map_err(|e| format!("pages: {e}"))?;
         }
         Ok(())
     }
@@ -144,10 +170,21 @@ impl Tool for ReadFile {
             return Err(ToolError(format!("File not found: {}", input.path)));
         }
         require_regular_file(&absolute, &shown)?;
+        if let Some(kind) = Kind::of(&absolute) {
+            return read_document(kind, input, ctx, &absolute, &shown).await;
+        }
+        if input.pages.is_some() {
+            return Err(ToolError(format!(
+                "pages works only for PDFs and slide decks (.pptx, .odp); use offset and limit for {shown}."
+            )));
+        }
         let bytes = tokio::fs::read(&absolute).await.map_err(|e| ToolError(format!("Couldn't read {shown}: {e}")))?;
         if looks_binary(&bytes) {
             ctx.file_versions.saw(&absolute, &bytes);
-            return Ok(ToolOutput::ok(format!("Binary file ({} bytes), not shown.", bytes.len()), "binary file"));
+            let hint = documents::legacy_office_hint(&absolute).map_or(String::new(), |to| {
+                format!(" It's an old binary Office file, which Marv can't read; converted to .{to} it can (`libreoffice --headless --convert-to {to} <file>`, if LibreOffice is installed).")
+            });
+            return Ok(ToolOutput::ok(format!("Binary file ({} bytes), not shown.{hint}", bytes.len()), "binary file"));
         }
         let out =
             render(&String::from_utf8_lossy(&bytes), input.offset.unwrap_or(1), input.limit.unwrap_or(DEFAULT_LIMIT), &shown)?;
@@ -156,6 +193,47 @@ impl Tool for ReadFile {
         // A saved MCP output is still the server's text (#61).
         Ok(with_saved_source(ctx, &absolute, out))
     }
+}
+
+/// A document's text (`documents`): within its size cap, read on a bounded thread.
+async fn read_document(
+    kind: Kind,
+    input: &ReadFileInput,
+    ctx: &ToolContext,
+    absolute: &std::path::Path,
+    shown: &str,
+) -> Result<ToolOutput, ToolError> {
+    if kind.is_paged() && (input.offset.is_some() || input.limit.is_some()) {
+        return Err(ToolError(format!("{shown} is read by page: use pages (like \"1-5\"), not offset and limit.")));
+    }
+    if !kind.is_paged() && input.pages.is_some() {
+        return Err(ToolError(format!(
+            "pages works only for PDFs and slide decks (.pptx, .odp); {shown}'s text is read with offset and limit."
+        )));
+    }
+    let size = tokio::fs::metadata(absolute).await.map_err(|e| ToolError(format!("Couldn't read {shown}: {e}")))?.len();
+    if size > documents::MAX_DOCUMENT_BYTES {
+        return Err(ToolError(format!(
+            "{shown} is {} MB; Marv reads documents up to {} MB.",
+            size >> 20,
+            documents::MAX_DOCUMENT_BYTES >> 20
+        )));
+    }
+    let bytes = tokio::fs::read(absolute).await.map_err(|e| ToolError(format!("Couldn't read {shown}: {e}")))?;
+    ctx.file_versions.saw(absolute, &bytes);
+    let pages = input.pages.as_ref().map(Pages::text);
+    let extracted = documents::run_bounded(move |deadline| documents::extract(kind, &bytes, pages.as_deref(), deadline))
+        .await
+        .map_err(|e| ToolError(format!("Couldn't read {shown}: {e}")))?;
+    let out = match extracted {
+        Extracted::Paged(paged) => {
+            let (text, summary) = documents::render_paged(&paged, shown);
+            ToolOutput::ok(text, summary)
+        }
+        Extracted::Flowing(text) if text.trim().is_empty() => ToolOutput::ok(format!("No text found in {shown}."), "no text"),
+        Extracted::Flowing(text) => render(&text, input.offset.unwrap_or(1), input.limit.unwrap_or(DEFAULT_LIMIT), shown)?,
+    };
+    Ok(with_saved_source(ctx, absolute, out))
 }
 
 #[cfg(test)]
@@ -281,5 +359,76 @@ mod tests {
         let out = run(&root, json!({"path": "/src/pagination.js"})).await;
         assert!(!out.result.is_error);
         assert!(out.result.output.contains("Marv: the path was written with a leading slash"));
+    }
+
+    #[tokio::test]
+    async fn reads_a_pdf_by_pages() {
+        let root = TempDir::new("read-pdf");
+        root.write("docs/contract.pdf", crate::documents::pdf::tests::pdf_of(&["Terms of service", "Signed by both"]));
+        let out = run(&root, json!({"path": "docs/contract.pdf"})).await.result;
+        assert_eq!(out.output, "--- page 1 ---\nTerms of service\n\n--- page 2 ---\nSigned by both");
+        assert_eq!(out.summary, "2 pages");
+        let two = run(&root, json!({"path": "docs/contract.pdf", "pages": "2"})).await.result;
+        assert!(two.output.starts_with("--- page 2 ---\nSigned by both") && !two.output.contains("page 1"), "{}", two.output);
+        assert_eq!(run(&root, json!({"path": "docs/contract.pdf", "pages": 1})).await.result.summary, "page 1 of 2");
+
+        for (args, message) in [
+            (json!({"path": "docs/contract.pdf", "pages": "2-1"}), "pages: \"2-1\" isn't a page range"),
+            (json!({"path": "docs/contract.pdf", "pages": "5"}), "Couldn't read docs/contract.pdf: it has only 2 pages."),
+            (json!({"path": "docs/contract.pdf", "offset": 3}), "is read by page: use pages"),
+        ] {
+            let out = run(&root, args.clone()).await.result;
+            assert!(out.is_error && out.output.contains(message), "{args}: {}", out.output);
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_office_files_and_notebooks_as_numbered_text() {
+        use crate::documents::office::tests::{docx, pptx, xlsx};
+        let root = TempDir::new("read-office");
+        root.write("notes.docx", docx());
+        root.write("budget.xlsx", xlsx());
+        root.write("deck.pptx", pptx());
+        root.write("nb.ipynb", r#"{"cells": [{"cell_type": "code", "source": "1+1", "outputs": [{"output_type": "execute_result", "data": {"text/plain": "2"}}]}]}"#);
+        let docx = run(&root, json!({"path": "notes.docx"})).await.result;
+        assert!(
+            docx.output.starts_with("    1→# Quarterly report & plan\n    2→Name\tValue\n    3→- A point"),
+            "{}",
+            docx.output
+        );
+        assert_eq!(docx.summary, "6 lines");
+        let page = run(&root, json!({"path": "notes.docx", "offset": 5, "limit": 1})).await.result;
+        assert!(page.output.starts_with("    5→North East\t42\n\n(Showing lines 5-5 of 6."), "{}", page.output);
+        let xlsx = run(&root, json!({"path": "budget.xlsx"})).await.result.output;
+        assert!(xlsx.contains("    1→--- sheet Budget ---\n    2→1: Item\tCost"), "{xlsx}");
+        let deck = run(&root, json!({"path": "deck.pptx", "pages": "2"})).await.result.output;
+        assert!(deck.starts_with("--- slide 2 ---\nSecond in order"), "{deck}");
+        let nb = run(&root, json!({"path": "nb.ipynb"})).await.result.output;
+        assert_eq!(nb, "    1→--- cell 1 (code) ---\n    2→1+1\n    3→--- output ---\n    4→2");
+        let pages = run(&root, json!({"path": "notes.docx", "pages": "1"})).await.result;
+        assert!(pages.is_error && pages.output.contains("text is read with offset and limit"), "{}", pages.output);
+        let text_pages = run(&root, json!({"path": "nb.ipynb", "pages": "1"})).await.result;
+        assert!(text_pages.is_error, "{}", text_pages.output);
+    }
+
+    #[tokio::test]
+    async fn a_damaged_or_oversized_document_is_a_readable_error() {
+        let root = TempDir::new("read-damaged");
+        root.write("broken.docx", b"PK\x03\x04 this is not a real zip");
+        root.write("broken.pdf", b"%PDF-1.7\n1 0 obj << /Type /Catalog");
+        root.write("old.doc", b"\xd0\xcf\x11\xe0\0\0\0");
+        std::fs::File::create(root.path().join("huge.pdf")).unwrap().set_len(crate::documents::MAX_DOCUMENT_BYTES + 1).unwrap();
+        for (path, message) in [
+            ("broken.docx", "Couldn't read broken.docx: it isn't a .docx file Marv can open"),
+            ("broken.pdf", "Couldn't read broken.pdf: it isn't a PDF Marv can read"),
+            ("huge.pdf", "huge.pdf is 50 MB; Marv reads documents up to 50 MB."),
+        ] {
+            let out = run(&root, json!({ "path": path })).await.result;
+            assert!(out.is_error && out.output.starts_with(message), "{path}: {}", out.output);
+        }
+        let old = run(&root, json!({"path": "old.doc"})).await.result;
+        assert!(!old.is_error && old.output.contains("old binary Office file") && old.output.contains("--convert-to docx"));
+        let text = run(&root, json!({"path": "old.doc", "pages": "1"})).await.result;
+        assert!(text.is_error && text.output.contains("pages works only for PDFs"), "{}", text.output);
     }
 }

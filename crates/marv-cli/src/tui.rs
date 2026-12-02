@@ -2244,6 +2244,13 @@ impl Bridge {
                 self.emit(UiEvent::Message(view::Message { is_error, markdown, ..message(Role::System, text) }))
             }
             CommandAction::Clear => self.clear().await,
+            CommandAction::AddSkills { set, force } => {
+                let (text, is_error) = match marv_session::bundled_skills::add(set.as_deref(), &self.home, force) {
+                    Ok(text) => (text, false),
+                    Err(text) => (text, true),
+                };
+                self.emit(system(text, is_error));
+            }
             CommandAction::Setup => {
                 let file = self.file();
                 self.emit(UiEvent::OpenSetup(setup_context(SetupStart::Reconfigure, file.as_ref(), &config, &self.env)));
