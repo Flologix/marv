@@ -462,6 +462,7 @@ fn status(model: &str) -> StatusInfo {
         yolo: true,
         context_length: Some(32_768),
         processes: 0,
+        style: None,
         plan: false,
     }
 }

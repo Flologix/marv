@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserData>
+  <GameType>Singleplayer</GameType>
+  <SingleplayerData>
+    <ModDatas>
+      <UserModData><Id>Native</Id><IsSelected>true</IsSelected></UserModData>
+      <UserModData><Id>SandBoxCore</Id><IsSelected>true</IsSelected></UserModData>
+      <UserModData><Id>Sandbox</Id><IsSelected>true</IsSelected></UserModData>
+      <UserModData><Id>StoryMode</Id><IsSelected>true</IsSelected></UserModData>
+    </ModDatas>
+  </SingleplayerData>
+  <GameVersion>v1.4.8</GameVersion>
+</UserData>

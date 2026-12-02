@@ -1,6 +1,6 @@
 //! Whether the person has trusted a project's instructions: its `AGENTS.md`/`CLAUDE.md` (and the parent folders' up to
-//! the git root), the `AGENTS.md`/`CLAUDE.md` files in its subfolders, its skills (`.marv/skills`) and its agent types
-//! (`.marv/agents`). New in marv-rs.
+//! the git root), the `AGENTS.md`/`CLAUDE.md` files in its subfolders, its skills (`.marv/skills`), its agent types
+//! (`.marv/agents`) and its output styles (`.marv/styles`, #310). New in marv-rs.
 //!
 //! These files steer the model as the person's own words would, so a repository someone else wrote (a clone, a
 //! dependency's checkout) must not get that by being opened. Trust is asked once per project, like a project's MCP
@@ -16,7 +16,7 @@
 //!   A trusted project skill's other files, read later by the skill tool, are checked against the hashes they were
 //!   trusted with (`marv_tools::skill::checked_skill_file`), and quoted when they differ.
 //! - Not trusted: the instruction files are quoted to the model as the project's data under Marv's fixed note
-//!   (`crate::prompt::render_instructions`), and the project's skills and agent types aren't offered.
+//!   (`crate::prompt::render_instructions`), and the project's skills, agent types and styles aren't offered.
 //! - A subfolder's instruction file is read when a tool first touches its folder (`crate::instructions::
 //!   NestedInstructions`), and counts as the person's only when its exact contents were trusted ([`NestedTrust`]),
 //!   whatever the project's root files say: one that isn't is quoted, and a notice names it; `/trust` records it.
@@ -34,6 +34,7 @@ use crate::instructions::instruction_files;
 use crate::prompt::{InstructionFile, InstructionKind, Instructions, render_instructions};
 use crate::session::Warn;
 use crate::skills::{LoadedSkill, SkillSource, load_skills, skills_dir};
+use crate::styles::{OutputStyle, StyleSource, merge_styles, read_styles, styles_dir};
 
 /// The trust file's name, in the config folder (beside `mcp-trust.json`).
 pub const TRUST_FILE: &str = "project-trust.json";
@@ -54,6 +55,7 @@ pub struct ProjectFiles {
     pub instructions: usize,
     pub skills: usize,
     pub agents: usize,
+    pub styles: usize,
 }
 
 impl ProjectFiles {
@@ -67,7 +69,7 @@ impl ProjectFiles {
         let names: Vec<String> = self
             .files
             .keys()
-            .filter(|f| !f.starts_with(".marv/skills/") && !f.starts_with(".marv/agents/"))
+            .filter(|f| ![".marv/skills/", ".marv/agents/", ".marv/styles/"].iter().any(|d| f.starts_with(d)))
             .map(|f| marv_core::printable(f))
             .collect();
         if !names.is_empty() {
@@ -79,6 +81,9 @@ impl ProjectFiles {
         }
         if self.agents > 0 {
             parts.push(count(self.agents, "agent type"));
+        }
+        if self.styles > 0 {
+            parts.push(count(self.styles, "output style"));
         }
         match parts.len() {
             0 => String::new(),
@@ -115,6 +120,7 @@ fn hash_loaded(
     instructions: &[InstructionFile],
     skills: &[LoadedSkill],
     agents: &[AgentType],
+    styles: &[OutputStyle],
 ) -> (ProjectFiles, Vec<BTreeMap<String, String>>) {
     let mut out = ProjectFiles::default();
     let mut skill_files = Vec::new();
@@ -139,6 +145,12 @@ fn hash_loaded(
         out.files.insert(format!(".marv/agents/{}.md", agent.name), content_hash(&text));
         out.agents += 1;
     }
+    // #310: a style replaces part of the system prompt, so it steers the model as much as an instruction file.
+    for style in styles {
+        let text = serde_json::json!([style.name, style.description, style.body, style.keep_coding_instructions]).to_string();
+        out.files.insert(format!(".marv/styles/{}.md", style.name), content_hash(&text));
+        out.styles += 1;
+    }
     (out, skill_files)
 }
 
@@ -156,6 +168,9 @@ struct Gathered {
     personal_agents: Vec<AgentType>,
     project_agents: Vec<AgentType>,
     agent_problems: Vec<String>,
+    personal_styles: Vec<OutputStyle>,
+    project_styles: Vec<OutputStyle>,
+    style_problems: Vec<String>,
 }
 
 fn gather(root: &Path, home: &Path, personal: bool, project: bool) -> Gathered {
@@ -177,6 +192,15 @@ fn gather(root: &Path, home: &Path, personal: bool, project: bool) -> Gathered {
     } else {
         Vec::new()
     };
+    let (personal_styles, mut style_problems) =
+        if personal { read_styles(home, StyleSource::Personal, "~/") } else { (Vec::new(), Vec::new()) };
+    let project_styles = if project && !(personal && same_dir(&styles_dir(root), &styles_dir(home))) {
+        let (styles, problems) = read_styles(root, StyleSource::Project, "");
+        style_problems.extend(problems);
+        styles
+    } else {
+        Vec::new()
+    };
     Gathered {
         instructions,
         instruction_problems,
@@ -186,13 +210,16 @@ fn gather(root: &Path, home: &Path, personal: bool, project: bool) -> Gathered {
         personal_agents,
         project_agents,
         agent_problems,
+        personal_styles,
+        project_styles,
+        style_problems,
     }
 }
 
 /// The project's instruction files, skills and agent types, each hashed as loaded.
 pub fn project_files(root: &Path, home: &Path) -> ProjectFiles {
     let g = gather(root, home, false, true);
-    hash_loaded(&g.instructions, &g.project_skills, &g.project_agents).0
+    hash_loaded(&g.instructions, &g.project_skills, &g.project_agents, &g.project_styles).0
 }
 
 /// Where a project stands.
@@ -348,6 +375,9 @@ pub struct ProjectLoad {
     /// The built-in and the person's agent types, and the project's when trusted.
     pub agents: Vec<AgentType>,
     pub agent_problems: Vec<String>,
+    /// The built-in and the person's output styles, and the project's when trusted (#310; `crate::styles`).
+    pub styles: Vec<OutputStyle>,
+    pub style_problems: Vec<String>,
     /// The root's files as loaded, and where they stand.
     pub files: ProjectFiles,
     pub status: TrustStatus,
@@ -368,7 +398,7 @@ pub fn load_project(
     trust: Option<bool>,
 ) -> ProjectLoad {
     let g = gather(root, home, personal, project);
-    let (files, skill_files) = hash_loaded(&g.instructions, &g.project_skills, &g.project_agents);
+    let (files, skill_files) = hash_loaded(&g.instructions, &g.project_skills, &g.project_agents, &g.project_styles);
     let stored = ProjectTrust::in_config(config_dir).read().remove(&crate::paths::project_key(root));
     let status = status_of(stored.as_ref(), &files);
     let trusted = project && trust.unwrap_or_else(|| status.trusted());
@@ -382,6 +412,7 @@ pub fn load_project(
         file.quoted = !trusted;
     }
     let (mut skills, mut agents) = (g.personal_skills, g.personal_agents);
+    let styles = merge_styles(g.personal_styles, if trusted { g.project_styles } else { Vec::new() });
     if trusted {
         let mut by_name: BTreeMap<String, LoadedSkill> = skills.into_iter().map(|s| (s.skill.name.clone(), s)).collect();
         // Their files as hashed above (one read): the skill tool checks a later read against these.
@@ -401,6 +432,8 @@ pub fn load_project(
         skill_problems: g.skill_problems,
         agents,
         agent_problems: g.agent_problems,
+        styles,
+        style_problems: g.style_problems,
         files,
         status,
         trusted,
@@ -446,10 +479,10 @@ pub fn untrusted_notice(status: &TrustStatus, files: &ProjectFiles, command: &st
     match status {
         TrustStatus::Nothing | TrustStatus::Trusted => None,
         TrustStatus::New => Some(format!(
-            "This project's instructions ({what}) aren't trusted yet: the model reads them as the project's data, not as yours, and its skills and agent types aren't offered. {command} uses them as yours from the next start."
+            "This project's instructions ({what}) aren't trusted yet: the model reads them as the project's data, not as yours, and its skills, agent types and styles aren't offered. {command} uses them as yours from the next start."
         )),
         TrustStatus::Changed(changed) => Some(format!(
-            "This project's instructions changed since you trusted them ({}): until you trust them again, the model reads them as the project's data, and its skills and agent types aren't offered. {command} uses them as yours from the next start.",
+            "This project's instructions changed since you trusted them ({}): until you trust them again, the model reads them as the project's data, and its skills, agent types and styles aren't offered. {command} uses them as yours from the next start.",
             changed.join(", ")
         )),
     }

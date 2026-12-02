@@ -1026,6 +1026,9 @@ pub struct Startup {
     pub skill_problems: Vec<String>,
     pub agents: Vec<marv_session::agents::AgentType>,
     pub agent_problems: Vec<String>,
+    /// The output styles `/style` picks from (#310): the built-in ones, the person's and a trusted project's.
+    pub styles: Vec<marv_session::styles::OutputStyle>,
+    pub style_problems: Vec<String>,
     /// The project's instruction files, skills and agent types as startup found them, and whether the person trusted
     /// them (`marv_session::project_trust`): `instructions`, `skills` and `agents` were loaded to match.
     pub project_files: ProjectFiles,
@@ -1079,6 +1082,8 @@ pub struct Bridge {
     skill_problems: Vec<String>,
     agents: Vec<marv_session::agents::AgentType>,
     agent_problems: Vec<String>,
+    /// Style files that couldn't be loaded, and a `"style"` in the config that isn't there (#310).
+    style_problems: Vec<String>,
     /// What `/trust` trusts: the files as startup showed them (a file changed since asks again at the next start).
     project_files: ProjectFiles,
     project_trust: TrustStatus,
@@ -1209,6 +1214,8 @@ impl Bridge {
         init.nested_trust = s.nested_trust.clone();
         init.skills = s.skills.clone();
         init.agents = s.agents.clone();
+        init.styles = s.styles.clone();
+        init.style = config.style.clone();
         init.memory = s.memory.clone();
         init.mcp = s.mcp.clone();
         // Marv's own keys, redacted from every tool result (docs/SECURITY.md; the MCP servers' tokens are added per turn).
@@ -1228,6 +1235,8 @@ impl Bridge {
         init.formatter = config.formatter;
         init.compact_tokens = config.compact_tokens;
         (init.compaction, init.compact_tail_tokens) = (config.compaction, config.compact_tail_tokens);
+        // #289: a person is waiting for the answer: on unless the config says otherwise.
+        init.answer_checkpoint = config.answer_checkpoint.unwrap_or(marv_agent::agent::DEFAULT_ANSWER_CHECKPOINT);
         // #98: the config's "approve" and this run's --approve seed the session's "always" scopes; the writable
         // folders are resolved and checked already (refused ones are in approval_problems, not here).
         init.pre_approved = s.pre_approved.clone();
@@ -1268,6 +1277,15 @@ impl Bridge {
             let _ = on_warning.send(system(text, true));
         }));
         let session = MarvSession::new(init)?;
+        let mut style_problems = s.style_problems;
+        if let Some(name) = &config.style
+            && session.style() != marv_session::styles::style_key(name)
+        {
+            style_problems.push(format!(
+                "\"style\": \"{}\" in your config isn't an output style here, so Marv starts with default (/style lists them).",
+                printable(name)
+            ));
+        }
         let trajectories_dir = s.trajectories.as_ref().map(|t| t.dir.join(project_key(&s.root)));
         let bridge = Arc::new(Self {
             session,
@@ -1284,6 +1302,7 @@ impl Bridge {
             skill_problems: s.skill_problems,
             agents: s.agents,
             agent_problems: s.agent_problems,
+            style_problems,
             project_files: s.project_files,
             project_trust: s.project_trust,
             memory: s.memory.map(|(paths, _)| paths),
@@ -1354,6 +1373,8 @@ impl Bridge {
             context_length: self.session.context_length(),
             // The process manager calls the session's on_change when one starts or ends: the bar is asked again.
             processes: self.session.processes().iter().filter(|p| p.state == marv_tools::ProcessState::Running).count(),
+            // #310: only a style other than default is worth the room.
+            style: Some(self.session.style()).filter(|s| s != marv_session::styles::DEFAULT_STYLE),
             plan: self.session.mode() == marv_session::session::SessionMode::Plan,
         }
     }
@@ -1490,6 +1511,16 @@ impl Bridge {
                 NoticeItem {
                     text: format!("{} couldn't be loaded (see /agents)", counted(n, "agent file", "agent files")),
                     detail: Some(self.agent_problems.clone()),
+                },
+            ));
+        }
+        if !self.style_problems.is_empty() {
+            let n = self.style_problems.len();
+            notes.push((
+                NoticeTone::Error,
+                NoticeItem {
+                    text: format!("{} (see /style)", counted(n, "output style problem", "output style problems")),
+                    detail: Some(self.style_problems.clone()),
                 },
             ));
         }
@@ -2198,6 +2229,16 @@ impl Bridge {
                     )
                 };
                 self.save_config(saved, notice);
+            }
+            CommandAction::Style { name } => {
+                let during_turn = self.activity.busy.load(Ordering::SeqCst);
+                match self.session.set_style(&name) {
+                    Ok(name) => {
+                        self.emit(UiEvent::StatusInfo(self.status_info()));
+                        self.emit(system(commands::style_switched(&name, during_turn), false));
+                    }
+                    Err(e) => self.emit(system(e.to_string(), true)),
+                }
             }
             CommandAction::Feedback { score, note, labels } => self.rate(score, note, labels),
             CommandAction::Resume => {
@@ -2930,6 +2971,7 @@ impl Bridge {
                     .collect(),
             }
         });
+        let style = self.session.style();
         let ctx = CommandContext {
             config: &config,
             config_path: shorten_home(&self.store.path, &self.home),
@@ -2937,6 +2979,8 @@ impl Bridge {
             agents: &self.agents,
             agent_problems: &self.agent_problems,
             skill_problems: &self.skill_problems,
+            styles: self.session.styles(),
+            style: &style,
             mcp: Some((&mcp_status, &self.mcp_problems)),
             trajectories_path,
             usage: Some((&usage.totals, usage.last.as_ref(), usage.context_length)),
@@ -3327,6 +3371,7 @@ pub async fn run(
     let instruction_problems = read.instruction_problems;
     let (skills, skill_problems) = (read.skills, read.skill_problems);
     let (agents, agent_problems) = (read.agents, read.agent_problems);
+    let (styles, style_problems) = (read.styles, read.style_problems);
     // MCP servers start now, in the background; the first request waits for them.
     let (mcp, mcp_problems) = start_mcp(&root, &home, &config_dir, &env);
     let paths = memory_paths(&config_dir, &root);
@@ -3412,6 +3457,8 @@ pub async fn run(
         skill_problems,
         agents,
         agent_problems,
+        styles,
+        style_problems,
         project_files,
         project_trust,
         nested_trust,
@@ -3682,6 +3729,8 @@ mod tests {
             skill_problems: Vec::new(),
             agents: vec![marv_session::agents::general_purpose()],
             agent_problems: Vec::new(),
+            styles: marv_session::styles::builtin_styles(),
+            style_problems: Vec::new(),
             project_files: ProjectFiles::default(),
             project_trust: TrustStatus::Nothing,
             nested_trust: Arc::default(),

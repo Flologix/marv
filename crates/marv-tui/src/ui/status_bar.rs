@@ -216,9 +216,12 @@ impl StatusBar<'_> {
         (from < to).then_some((area.y, from, to))
     }
 
-    /// The right side, before truncation: usage · model · cwd.
+    /// The right side, before truncation: usage · model · style (#310, when not default) · cwd.
     pub fn right(&self) -> String {
-        let (model, cwd) = self.info.map_or((String::new(), String::new()), |i| (printable(&i.model), printable(&i.cwd)));
+        let (mut model, cwd) = self.info.map_or((String::new(), String::new()), |i| (printable(&i.model), printable(&i.cwd)));
+        if let Some(style) = self.info.and_then(|i| i.style.as_deref()) {
+            model.push_str(&format!(" · {} style", printable(style)));
+        }
         match &self.usage {
             Some(usage) => format!("{usage} · {model} · {cwd}"),
             None => format!("{model} · {cwd}"),
@@ -314,6 +317,7 @@ mod tests {
             yolo: true,
             context_length: None,
             processes: 0,
+            style: None,
             plan: false,
         };
         let idle = StatusBar { info: Some(&info), ..Default::default() };
@@ -375,6 +379,14 @@ mod tests {
         let narrow = line(&bar, 50);
         assert!(narrow.starts_with(" /help · PgUp/PgDn · ctrl+c exit"));
         assert!(narrow.trim_end().ends_with(" …~/Projects/app"), "{narrow}");
+        // #310: a style other than default is named; default never is (the session leaves it out).
+        let styled = StatusInfo { style: Some("general".into()), ..info.clone() };
+        let bar = StatusBar { info: Some(&styled), ..Default::default() };
+        assert!(line(&bar, 100).trim_end().ends_with("openrouter/some-model · general style · ~/Projects/app"));
+        // With plan mode (#303) too: plan mode on the left, the style on the right.
+        let both = StatusInfo { plan: true, ..styled.clone() };
+        let shown = line(&StatusBar { info: Some(&both), ..Default::default() }, 120);
+        assert!(shown.trim_start().starts_with(PLAN_MODE) && shown.contains("· general style ·"), "{shown}");
         assert_eq!(truncate_start("abcdef", 4), "…def");
         assert_eq!(truncate_start("abc", 4), "abc");
     }
