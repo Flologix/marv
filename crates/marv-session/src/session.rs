@@ -4673,8 +4673,9 @@ impl MarvSession {
         if crate::mentions::parse_mentions(text).is_empty() {
             return None;
         }
-        // #307's added folders go in `extra` when they land.
-        let roots = crate::mentions::MentionRoots::new(&self.inner.init.root, crate::paths::home_dir());
+        // The session's added folders (#307) too, read under the same rules.
+        let mut roots = crate::mentions::MentionRoots::new(&self.inner.init.root, crate::paths::home_dir());
+        roots.extra = self.added_dirs();
         let text = text.to_string();
         tokio::task::spawn_blocking(move || crate::mentions::attach(&text, &roots)).await.ok().flatten()
     }
@@ -8825,6 +8826,24 @@ mod turn_tests {
     }
 
     // ---- @-mentions (#306) ----
+
+    /// #307: a file in an added folder is attached by its absolute path; outside every root it isn't.
+    #[tokio::test]
+    async fn at_mentions_reach_an_added_folder() {
+        let dirs = Dirs::new();
+        let other = dirs.project.parent().unwrap().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("spec.md"), "the spec\n").unwrap();
+        let provider = Scripted::new(vec![say("one"), say("two")]);
+        let s = scripted(&dirs, &provider, |_| {});
+        let path = other.join("spec.md").display().to_string();
+        collect(go(&s, &format!("read @{path}"))).await;
+        assert!(!text_of(provider.requests()[0].0.last().unwrap()).contains("the spec"));
+        s.add_dir(&other.display().to_string()).await.unwrap();
+        collect(go(&s, &format!("read @{path}"))).await;
+        let sent = text_of(provider.requests()[1].0.last().unwrap()).to_string();
+        assert!(sent.contains("    1→the spec"), "{sent}");
+    }
 
     #[tokio::test]
     async fn at_mentions_attach_the_file_after_the_message_fenced_and_the_transcript_keeps_what_was_typed() {
