@@ -9,6 +9,7 @@
 //! marv mesh plug alpha --as claude   (an MCP server command: another agent plugs into alpha's switchboard)
 //! marv update       update this install to the newest release (`--check`: only say whether there is one)
 //! marv login        sign in to a paid Marv plan (`marv logout` signs out, `marv plan` shows it)
+//! marv acp          an Agent Client Protocol agent on stdin/stdout, for editors (Zed, JetBrains)
 //! marv plugin add <folder | git URL | owner/repo | plugin@marketplace>   (list, rm, enable, disable, marketplace)
 //! ```
 //!
@@ -199,6 +200,8 @@ pub enum Command {
     /// Skills built into Marv: `marv skills add docs` adds skills for Word, Excel, PowerPoint and PDF files.
     #[command(subcommand)]
     Skills(SkillsCommand),
+    /// Run as an Agent Client Protocol agent on stdin/stdout, for an editor (Zed, JetBrains, VS Code) to start.
+    Acp,
     /// Plugins: skills, commands, agent types, hooks and MCP servers in one package (Claude Code's plugins work).
     #[command(subcommand)]
     Plugin(PluginCommand),
@@ -313,6 +316,8 @@ pub enum Mode {
         prompt: String,
     },
     MeshLs,
+    /// `marv acp` (#316).
+    Acp,
     /// `marv update [--check]`.
     Update {
         check: bool,
@@ -368,6 +373,7 @@ impl Cli {
             Some(Command::Update { check }) => Mode::Update { check: *check },
             Some(Command::Login { email }) => Mode::Login { email: email.clone() },
             Some(Command::Logout) => Mode::Logout,
+            Some(Command::Acp) => Mode::Acp,
             Some(Command::Plan { manage }) => Mode::Plan { manage: *manage },
             Some(Command::Skills(SkillsCommand::Add { name, force })) => Mode::SkillsAdd { name: name.clone(), force: *force },
             Some(Command::Plugin(command)) => {
@@ -446,6 +452,7 @@ mod tests {
         assert_eq!(parse(&["login"]).mode(), Mode::Login { email: None });
         assert_eq!(parse(&["login", "--email", "a@b.c"]).mode(), Mode::Login { email: Some("a@b.c".into()) });
         assert_eq!(parse(&["logout"]).mode(), Mode::Logout);
+        assert_eq!(parse(&["acp"]).mode(), Mode::Acp);
         assert_eq!(parse(&["plan"]).mode(), Mode::Plan { manage: false });
         assert_eq!(parse(&["plan", "--manage"]).mode(), Mode::Plan { manage: true });
         assert_eq!(parse(&["skills", "add"]).mode(), Mode::SkillsAdd { name: None, force: false });

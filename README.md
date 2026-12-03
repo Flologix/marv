@@ -31,6 +31,7 @@ Marv is written in Rust and ships as one static binary. Nothing else runs it: no
 - **Subagents.** Marv can hand a task to a fresh agent with its own context, which reports back when it's done, so the files it read don't fill up the conversation. Several can run in parallel, each in its own git worktree if they change files. Marv starts them on its own when a request branches off (a side question mid-task, several separate asks), and can run one in the background and keep working: its report arrives at Marv's next step, or with your next message, and a line above the prompt shows each one running. Marv can ask a finished one a follow-up (`send_to_agent`) without starting over. Click one to watch its own transcript live. Agent types are Markdown files, compatible with Claude Code's.
 - **The mesh.** Sandboxed agents can talk to each other, to other Marvs on your machine, to agents in [Herdr](https://herdr.dev) panes, and to Claude Code or opencode, over wires you approve. Nothing is wired by default. The opt-in [radio](#the-radio-who-else-is-up) shows your other Marvs above the prompt, passes short messages between them, and lets one ask another to do something (`/ask`) and report back. See [The mesh](#the-mesh-talking-to-other-agents).
 - **Memory.** Marv remembers your preferences and project facts across sessions. Every change it makes to its memory needs your approval.
+- **In your editor.** `marv acp` speaks the [Agent Client Protocol](https://agentclientprotocol.com), so Zed and JetBrains IDEs (and VS Code through community extensions) can run Marv in their agent panel, with edits as diffs and approvals in the editor ([setup](#using-marv-in-your-editor)).
 - **Sessions.** Every conversation is saved; `marv -c` continues the last one, `/resume` picks an earlier one.
 - **Long conversations.** When the conversation passes 100k tokens, or 85% of the model's context window if that comes first, Marv summarizes it and carries on (`/compact` does it on demand; `compactTokens` in the config file sets the size). Requests reuse the provider's prompt cache wherever possible.
 - **Trajectories and feedback.** Every turn is logged step by step (requests, replies, tool calls, subagents, timings, tokens) to `~/.marv/trajectories/`, with your ratings: `/good`, `/bad`, `/label`, and what your next message implies ("thanks, perfect" or "that's wrong").
@@ -593,6 +594,35 @@ The radio is a live channel between your Marvs on this machine. It's **off unles
 **llama.cpp (experimental).** Marv can run a GGUF model with [llama.cpp](https://github.com/ggml-org/llama.cpp) instead of Ollama: `marv --local-model ~/models/qwen3.5-9b-q4_k_m.gguf` (the TUI or `-p`, for that run only), or pick **llama.cpp (local)** in `/setup` and give the file's path in `/model` (it lists the `.gguf` files in `~/.cache/llama.cpp` and `~/models`). That saves `"provider": "llamacpp"` with the path as the model. Marv starts the `llama-server` on your `PATH` (or `"llamaCpp": {"server": "/path/to/llama-server"}`) with the model, `contextLength` as its window (default 32k), `--jinja` for the model's tool-call format and your `"args"` after them (`"llamaCpp": {"args": ["-ngl", "99"]}` for the GPU), and stops it when Marv exits. Requests wait while the model loads; if the server exits instead, Marv shows its last lines, and its whole log is in `~/.cache/marv/llama-server-<port>.log`. It listens on 127.0.0.1 only, with a random API key, so other programs on the machine (sandboxed commands included) can't use it. Setup lists llama.cpp once it finds a `llama-server`. Ollama keeps working as before.
 
 Ollama's context window defaults to 32k tokens (`contextLength` in the config file). That is large enough for an agent to read code, and fits in 12 GB of VRAM for 9-12B models. Marv never sets it past what the model was trained for (`/api/show`'s context length), so a model trained on 8k isn't run at 32k; the config value is only ever the upper bound.
+
+## Using Marv in your editor
+
+`marv acp` runs Marv as an [Agent Client Protocol](https://agentclientprotocol.com) agent: the editor starts it and talks to it over stdin and stdout. Zed and JetBrains IDEs speak ACP, and VS Code does through community extensions. Run `marv` in a terminal once first, to pick a provider and model: the editor's sessions use the same `~/.marv/config.json`.
+
+In Zed, add Marv to `settings.json` and pick it in the agent panel's menu:
+
+```json
+{
+  "agent_servers": {
+    "Marv": {
+      "type": "custom",
+      "command": "marv",
+      "args": ["acp"]
+    }
+  }
+}
+```
+
+JetBrains IDEs read the same `agent_servers` block from `~/.jetbrains/acp.json`. Use the full path to `marv` (`which marv`) if the editor doesn't find it on its `PATH`.
+
+What you get:
+- Each chat is a Marv session in the editor's project folder, with your config, the project's instructions, skills and MCP servers, and the MCP servers the editor passes. Sessions are saved like the TUI's (`marv -c` continues one in a terminal).
+- Replies, reasoning, tool calls and the plan stream into the agent panel; an edit shows as a diff on its file.
+- Approvals appear in the editor with the same choices as in the TUI (yes, yes and don't ask again for that scope, no). Your answer there counts as your answer at the TUI: the sandbox, yolo, and the rules for protected paths and untrusted content are exactly the same.
+- Files and selections you add to a message go with it: a file as an `@`-mention, an open buffer or a selection as its text in the editor (unsaved changes included), quoted as project data. Text from outside the project (a fetched page, another tool) is left out, and the panel says so.
+- Stopping the turn in the editor stops Marv.
+
+Marv reads and writes files itself, not through the editor, so its file rules, checkpoints and the sandbox's view of the files stay one and the same; the editor picks up the changes from disk. Not there yet: reopening a saved session from the editor, plan mode, slash commands, and the editor's own terminals. Logs go to stderr (Zed shows them in its ACP logs).
 
 ## Using Marv from scripts and other agents
 
