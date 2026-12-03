@@ -62,14 +62,43 @@ async fn the_answer_is_the_persons_own_words() {
 }
 
 /// Plan mode (#303) keeps only tools that change nothing: every built-in it keeps reads (or, web_fetch and
-/// web_search, only fetch, still asked where the session is tainted), and `exit_plan` is offered nowhere else. Proven: added "bash" to
-/// `PLAN_MODE_TOOLS` → this failed; let `tool_specs_for` keep `exit_plan` → this failed.
+/// web_search, only fetch, still asked where the session is tainted; `code`, whose one changing action, rename,
+/// refuses in plan mode: `code_renames_nothing_in_plan_mode`), and `exit_plan` is offered nowhere else. Proven: added
+/// "bash" to `PLAN_MODE_TOOLS` → this failed; let `tool_specs_for` keep `exit_plan` → this failed.
 #[test]
 fn plan_mode_keeps_only_tools_that_change_nothing() {
     for name in marv_session::session::PLAN_MODE_TOOLS {
         let tool = builtin_tools().iter().find(|t| t.name() == name).expect("a built-in tool");
-        let reads = tool.kind() == marv_core::ToolKind::Read || name == "web_fetch" || name == "web_search";
+        let reads = tool.kind() == marv_core::ToolKind::Read || name == "web_fetch" || name == "web_search" || name == "code";
         assert!(reads, "{name} is kept in plan mode but its kind is {:?}", tool.kind());
     }
     assert!(!marv_tools::tool_specs_for(true, true, true).iter().any(|s| s.name == marv_tools::exit_plan::EXIT_PLAN));
+}
+
+struct Planning;
+impl marv_tools::PlanModeHost for Planning {
+    fn headless(&self) -> bool {
+        false
+    }
+    fn approve(&self, _items: Vec<marv_tools::PlanItem>, _yolo: bool) -> bool {
+        false
+    }
+}
+
+/// **Plan mode keeps `code`, but its rename changes nothing there** (#322): refused before anyone is asked or any
+/// server starts, so a yes, yolo or `approveSandboxed` can't make plan mode write.
+///
+/// Proven: removed the plan-mode refusal in `code`'s preview and run → failed (the rename reached the server: "isn't
+/// available here" instead of the plan-mode refusal).
+#[tokio::test]
+async fn code_renames_nothing_in_plan_mode() {
+    let project = marv_guards::TempDir::new("guards-code-plan");
+    project.write("a.rs", "struct A;\n");
+    let mut ctx = ToolContext::new(project.path());
+    ctx.plan_mode = Some(Arc::new(Planning));
+    ctx.yolo = true;
+    let rename = json!({"action": "rename", "path": "a.rs", "line": 1, "symbol": "A", "new_name": "B"});
+    let out = run_tool(&marv_guards::call("code", rename), &ctx, builtin_tools()).await.result;
+    assert!(out.is_error && out.output.contains("plan mode changes nothing"), "{}", out.output);
+    assert_eq!(project.read("a.rs").as_deref(), Some("struct A;\n"));
 }
