@@ -93,6 +93,9 @@ pub fn examples() -> Vec<Example> {
         ex("agent", json!({"description": "side question", "prompt": "Find it.", "type": "explore", "run_in_background": true})),
         ex("recall", json!({"page": 1})),
         ex("send_to_agent", json!({"id": "agent-1", "message": "And the tests?"})),
+        ex("db", json!({"action": "schema"})),
+        ex("db", json!({"action": "query", "sql": "SELECT count(*) FROM users"})),
+        ex("db", json!({"action": "query", "sql": "DELETE FROM users WHERE id = 1", "write": true})),
     ]
 }
 

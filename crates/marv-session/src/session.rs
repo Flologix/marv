@@ -136,7 +136,7 @@ impl SessionMode {
 /// list of what stays, not of what goes, so a new tool is left out of plan mode until someone decides otherwise. bash
 /// is out entirely: telling a read-only command from one that writes isn't reliable enough to offer it here.
 /// `codemod` (#326) is kept for its search: its rewrite refuses while `ToolContext::plan_mode` is set.
-pub const PLAN_MODE_TOOLS: [&str; 12] = [
+pub const PLAN_MODE_TOOLS: [&str; 13] = [
     "read_file",
     "glob",
     "grep",
@@ -149,6 +149,7 @@ pub const PLAN_MODE_TOOLS: [&str; 12] = [
     "ask_user",
     "exit_plan",
     "recall",
+    "db",
 ];
 
 /// Told to the model (at the start of the person's message) when plan mode starts. Marv's own words.
@@ -485,6 +486,9 @@ pub struct SessionInit {
     /// Where `web_search` sends a query (#302): the user's search backend and keys
     /// ([`crate::config::web_search_settings`]). Default: none configured (DuckDuckGo's page).
     pub web_search: Arc<marv_tools::web::search::SearchSettings>,
+    /// The db tool's connections from the user's own config (#329, [`crate::config::databases`]). The tool is offered
+    /// where these or the project's `.marv/db.json` name one when the session starts. Default none.
+    pub databases: Arc<marv_tools::db::config::Databases>,
     /// Asked for every call that needs a yes; without it only what yolo vouches for runs. Wrapped by the session
     /// (`SessionApprover`): "always" scopes, `must_ask`, a stop answers "no".
     pub approve: Option<Arc<dyn Approver>>,
@@ -646,6 +650,7 @@ impl SessionInit {
             secrets: Vec::new(),
             user_secrets: Arc::default(),
             web_search: Arc::default(),
+            databases: Arc::default(),
             approve: None,
             ask: None,
             mode: SessionMode::Default,
@@ -1059,6 +1064,8 @@ struct Inner {
     process_on: bool,
     /// Whether this session offers the notify tool (#324; decided at construction: a sink in the user's config).
     notify_on: bool,
+    /// #329: the db tool is offered (a connection was configured when the session started).
+    db_on: bool,
     /// The background processes. They belong to the session, not the conversation: they outlive turns, `clear()` and
     /// `resume()`, and stop on `close()`.
     processes: Option<ProcessManager>,
@@ -1429,12 +1436,19 @@ impl MarvSession {
         let process_on = init.processes && backend.processes() && backend.available();
         // #324: the notify tool only where a sink is on (the user's own config).
         let notify_on = init.notify.as_ref().is_some_and(|n| n.settings().has_sinks());
+        // #329: the db tool only where a connection is configured, checked once (the tool list is fixed for the
+        // session: a db.json added later takes a new session).
+        let db_on = !init.databases.is_empty() || init.root.join(marv_tools::db::config::PROJECT_FILE).is_file();
         // The process and notify tools are built in only where the session offers them: elsewhere the name is free
         // (Marv).
         let custom: Vec<ToolRef> = init
             .tools
             .iter()
-            .filter(|t| (process_on || t.name() != "process") && (notify_on || t.name() != marv_tools::notify::NOTIFY))
+            .filter(|t| {
+                (process_on || t.name() != "process")
+                    && (notify_on || t.name() != marv_tools::notify::NOTIFY)
+                    && (db_on || t.name() != marv_tools::db::DB)
+            })
             .cloned()
             .collect();
         check_tool_names(&custom, init.plan, init.github).map_err(SessionError::Invalid)?;
@@ -1470,6 +1484,7 @@ impl MarvSession {
         }
         specs.retain(|s| process_on || s.name != "process");
         specs.retain(|s| notify_on || s.name != marv_tools::notify::NOTIFY);
+        specs.retain(|s| db_on || s.name != marv_tools::db::DB);
         if let Some(notifier) = &init.notify {
             notifier.set_project(&init.root);
             if let Some(warn) = init.on_warning.clone() {
@@ -1613,6 +1628,7 @@ impl MarvSession {
             project_checks: Arc::new(Checker::new(Arc::new(crate::checks::kind::ProjectChecksKind), None)),
             process_on,
             notify_on,
+            db_on,
             processes: init.process_manager.clone().or_else(|| {
                 process_on.then(|| {
                     let mut options = ProcessManagerOptions::new(&init.root);
@@ -2813,6 +2829,7 @@ impl MarvSession {
         ctx.user_secrets = init.user_secrets.clone();
         // web_search's backend and keys (#302): Marv sends the query itself; the keys never reach the sandbox.
         ctx.web_search = init.web_search.clone();
+        ctx.databases = init.databases.clone();
         // The edit tools' check-and-write locks against other Marv processes in this folder: in the runtime folder,
         // else in Marv's own folder (`file_locks_dir`); with neither, within this process only.
         ctx.file_locks = marv_sandbox::runtime_dir_for(&marv_sandbox::runtime_env(), Some(&init.root))
@@ -3546,6 +3563,7 @@ impl MarvSession {
                     n if n.starts_with("mcp") => Provenance::Mcp,
                     n if n.starts_with("mesh") || n.starts_with("radio") => Provenance::Mesh,
                     "herdr" => Provenance::Herdr,
+                    "db" => Provenance::Database,
                     _ => Provenance::Project,
                 })
             }
@@ -4969,6 +4987,7 @@ impl MarvSession {
                 (init.plan || t.name() != "plan")
                     && (self.inner.process_on || t.name() != "process")
                     && (self.inner.notify_on || t.name() != marv_tools::notify::NOTIFY)
+                    && (self.inner.db_on || t.name() != marv_tools::db::DB)
                     && (init.github || t.name() != "github")
                     && (init.web || !WEB_TOOLS.contains(&t.name()))
             })
@@ -6667,6 +6686,47 @@ mod turn_tests {
     /// The names a request offered, in order.
     fn offered_names(provider: &Scripted, request: usize) -> Vec<String> {
         provider.requests()[request].1.tools.iter().map(|t| t.name.clone()).collect()
+    }
+
+    /// #329: the db tool is offered only where a connection is configured, and answers a metrics question in two
+    /// calls (schema, then one query) without changing the data; its rows come back fenced as the database's.
+    #[tokio::test]
+    async fn the_db_tool_answers_a_metrics_question_in_two_calls_where_a_database_is_configured() {
+        let dirs = Dirs::new();
+        let provider = Scripted::new(vec![say("Hi.")]);
+        let session = scripted(&dirs, &provider, |_| {});
+        collect(go(&session, "hi")).await;
+        assert!(!offered_names(&provider, 0).contains(&"db".to_string()));
+        session.close().await;
+
+        let db = rusqlite::Connection::open(dirs.project.join("app.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, created TEXT);
+             INSERT INTO users (created) VALUES ('2026-11-20'), ('2026-11-27'), ('2026-11-28'), ('2026-12-01');",
+        )
+        .unwrap();
+        drop(db);
+        std::fs::create_dir_all(dirs.project.join(".marv")).unwrap();
+        std::fs::write(dirs.project.join(".marv/db.json"), r#"{"app": "sqlite:./app.db"}"#).unwrap();
+        let before = std::fs::read(dirs.project.join("app.db")).unwrap();
+        let provider = Scripted::new(vec![
+            use_tools(vec![call("d1", "db", serde_json::json!({"action": "schema"}))]),
+            use_tools(vec![call(
+                "d2",
+                "db",
+                serde_json::json!({"action": "query", "sql": "SELECT count(*) AS signups FROM users WHERE created >= '2026-11-25'"}),
+            )]),
+            say("3 users signed up last week."),
+        ]);
+        let session = scripted(&dirs, &provider, |_| {});
+        collect(go(&session, "How many users signed up last week?")).await;
+        assert!(offered_names(&provider, 0).contains(&"db".to_string()));
+        let texts = provider.last_texts();
+        assert!(texts[1].contains("users | table | 2       | 4"), "{}", texts[1]);
+        assert!(texts[2].contains("signups\n-------\n3"), "{}", texts[2]);
+        assert!(texts[2].contains("source=\"database\""), "fenced as the database's: {}", texts[2]);
+        assert_eq!(std::fs::read(dirs.project.join("app.db")).unwrap(), before);
+        session.close().await;
     }
 
     /// marv-rs #87: a small MCP tool set (here about 5k tokens of specs: deferred under Marv's 4000) is offered

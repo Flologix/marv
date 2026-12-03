@@ -19,6 +19,7 @@ pub mod bash;
 pub mod code;
 #[cfg(feature = "codemod")]
 pub mod codemod;
+pub mod db;
 pub mod diff;
 pub mod documents;
 pub mod edit_file;
