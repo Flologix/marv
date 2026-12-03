@@ -549,6 +549,8 @@ pub struct ToolRun {
     /// The call failed validation and the tool never ran (#267: marv-tools' `ToolOutput::invalid`): the reason. The
     /// same call will fail the same way, so the loop refuses an identical repeat with [`refused_call_note`].
     pub invalid: Option<String>,
+    /// The turn ends after this step (#327: marv-tools' `ToolOutput::ends_turn`, `wake_me`): no further request.
+    pub ends_turn: bool,
     /// Display-only payload the loop never reads (marv-tools' `DiffShown`); the UI downcasts it.
     /// Never sent to the model.
     pub display: Option<Arc<dyn std::any::Any + Send + Sync>>,
@@ -570,6 +572,7 @@ impl ToolRun {
             approval: ApprovalRecord::None,
             door: None,
             invalid: None,
+            ends_turn: false,
             display: None,
             images: Vec::new(),
         }
@@ -1495,6 +1498,9 @@ impl LoopState {
             }
             Phase::Overflow(message, wrap_up) => self.overflow(message, wrap_up).await,
             Phase::AfterStep(mut runs) => {
+                // #327: a call that ends the turn (wake_me) stops it after this step, its checks done, with no further
+                // request: there's nothing to do until the wake-up.
+                let ends_turn = runs.iter().any(|r| r.ends_turn);
                 // #321: the step's figures, after every result and before the checks' note (which merges into it).
                 let images: Vec<marv_core::ImagePart> = runs.iter_mut().flat_map(|r| std::mem::take(&mut r.images)).collect();
                 if !images.is_empty() {
@@ -1516,6 +1522,9 @@ impl LoopState {
                     if let Some(note) = note {
                         self.push_note(NoteKind::AfterStep, &note);
                     }
+                }
+                if ends_turn {
+                    return self.finish(StopReason::End);
                 }
                 self.answer_checkpoint();
                 self.next_step();
@@ -2968,6 +2977,22 @@ mod tests {
         assert_eq!(provider.requests().len(), 1, "no further request: the user decides what's next");
         assert_eq!(tool_texts(&h), ["The user declined this.", not_run::DECLINED]);
         assert_eq!(end(&events), Some(StopReason::Declined));
+    }
+
+    /// #327: a call that ends the turn (wake_me) lets the step's other calls run, then ends normally with no further
+    /// request.
+    #[tokio::test]
+    async fn a_call_that_ends_the_turn_stops_after_its_step() {
+        let provider =
+            Arc::new(ScriptedProvider::new(vec![use_tools(&[call("c1", "a.ts"), call("c2", "b.ts")]), say("never asked")]));
+        let h = history(vec![user("check back later")]);
+        let ending: RunFn = Arc::new(|c, _| {
+            Box::pin(async move { Ok(ToolRun { ends_turn: c.id == "c1", ..ok(format!("out {}", c.id), c.id.clone()) }) })
+        });
+        let events = collect(options(provider.clone(), &h, FakeRunner { run: ending, parallel: |_| false })).await;
+        assert_eq!(provider.requests().len(), 1, "no request after the wake-up was set");
+        assert_eq!(tool_texts(&h), ["out c1", "out c2"]);
+        assert_eq!(end(&events), Some(StopReason::End));
     }
 
     #[tokio::test]

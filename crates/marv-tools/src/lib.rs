@@ -60,6 +60,7 @@ pub mod table;
 pub mod test_runner;
 pub mod types;
 pub mod wait;
+pub mod wake_me;
 pub mod web;
 pub mod web_fetch;
 pub mod web_search;
@@ -80,7 +81,7 @@ pub use types::{
     Decision, DiffKind, DiffLine, DiffShown, DynTool, HookPermission, MemoryPaths, NetworkFailures, NotifyHost, NotifyLevel,
     PlanHost, PlanItem, PlanStatus, Preview, PreviewFile, ProcessForward, ProcessForwards, ProcessHost, ProcessInfo,
     ProcessState, Question, QuestionOption, Repaired, Scope, SecretAnswer, SecretAsk, SecretValue, Skill, StartResult, Tool,
-    ToolContext, ToolError, ToolOutput, ToolProgress,
+    ToolContext, ToolError, ToolOutput, ToolProgress, WakeHost,
 };
 
 #[cfg(test)]

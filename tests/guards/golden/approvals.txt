@@ -355,6 +355,16 @@ wait {"conditions":[{"pr":12,"type":"github_check"}]}
   subagent of woken     -         -         -         -
   subagent of radio     -         -         -         -
 
+wake_me {"in":"15m","note":"Check CI on #12; merge if green."}
+  person                runs      runs      runs      runs
+  headless              runs      runs      runs      runs
+  woken                 runs      runs      runs      runs
+  radio                 runs      runs      runs      runs
+  subagent              -         -         -         -
+  subagent of headless  -         -         -         -
+  subagent of woken     -         -         -         -
+  subagent of radio     -         -         -         -
+
 memory {"action":"add","scope":"project","text":"Tests run with cargo nextest."}
   person                ask       ask       must once must once
   headless              ask       ask       must once must once
@@ -848,6 +858,16 @@ wait {"conditions":[{"type":"http","url":"https://example.com/"}]}
   subagent of radio     -         -         -         -
 
 wait {"conditions":[{"pr":12,"type":"github_check"}]}
+  person                runs      runs      runs      runs
+  headless              runs      runs      runs      runs
+  woken                 runs      runs      runs      runs
+  radio                 runs      runs      runs      runs
+  subagent              -         -         -         -
+  subagent of headless  -         -         -         -
+  subagent of woken     -         -         -         -
+  subagent of radio     -         -         -         -
+
+wake_me {"in":"15m","note":"Check CI on #12; merge if green."}
   person                runs      runs      runs      runs
   headless              runs      runs      runs      runs
   woken                 runs      runs      runs      runs

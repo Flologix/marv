@@ -48,6 +48,9 @@ tempfile.workspace = true
 ring = "0.17"
 base64 = "0.22.1"
 marv-fs.workspace = true
+# `marv schedule` (#317): the local zone's offset for cron lines (already built for ratatui; read before the runtime
+# starts, while the process has one thread, which `local-offset` requires on Unix).
+time = { version = "0.3", features = ["local-offset"] }
 
 [dev-dependencies]
 # The two-Marv mesh test (tests/mesh.rs): the oracle's fake OpenAI-compatible server.

@@ -5,6 +5,9 @@
 //! - `mesh ls|wire|plug`: the mesh ([`mesh_cmd`]);
 //! - `update [--check]`: update this install to the newest release ([`update`]);
 //! - `login [--email]`, `logout`, `plan [--manage]`: the paid Marv plan ([`plan`]);
+//! - `schedule add|list|rm|run|run-due|install|uninstall`: scheduled tasks and wake-ups ([`schedule_cmd`], #317, #327),
+//!   before the runtime starts (one thread: the local zone's offset); `__run-schedule <id>` and `__wake <wake-up>`
+//!   (hidden): the headless runs `run-due` starts;
 //! - `acp`: an Agent Client Protocol agent on stdin/stdout, for editors ([`acp`], #316);
 //! - `__html-convert` (hidden): the web reader's converter process (`marv_tools::web::html_convert_cli::main`);
 //! - `__run-checks <spec>` (hidden): the project checks' runner, inside the sandbox (`marv_session::checks::runner`);
@@ -28,6 +31,7 @@ mod headless;
 mod mesh_cmd;
 mod plan;
 mod plugin_cmd;
+mod schedule_cmd;
 mod signals;
 mod tui;
 mod update;
@@ -67,6 +71,9 @@ fn main() -> ExitCode {
         }
         *prompt = text;
     }
+    if let Mode::Schedule(command) = &mode {
+        return schedule_cmd::main(command);
+    }
     if mode == Mode::HtmlConvert {
         return match marv_tools::web::html_convert_cli::main() {
             Ok(()) => ExitCode::SUCCESS,
@@ -96,7 +103,11 @@ fn main() -> ExitCode {
     let processes = StopProcesses;
     let (code, signalled) = runtime.block_on(async move {
         // The TUI, -p and acp leave on SIGHUP or SIGTERM as on /exit (#196); the mesh commands keep the default (they end).
-        let quit = matches!(mode, Mode::Headless { .. } | Mode::Interactive { .. } | Mode::Acp).then(signals::Quit::listen);
+        let quit = matches!(
+            mode,
+            Mode::Headless { .. } | Mode::Interactive { .. } | Mode::Acp | Mode::RunSchedule { .. } | Mode::Wake { .. }
+        )
+        .then(signals::Quit::listen);
         let work = run_mode(cli, mode, quit.clone().unwrap_or_default());
         let Some(quit) = quit else { return (work.await, false) };
         tokio::select! {
@@ -126,6 +137,9 @@ async fn run_mode(cli: Cli, mode: Mode, quit: signals::Quit) -> i32 {
             }
             let options = headless::HeadlessOptions {
                 prompt,
+                session: cli.session,
+                wakeup: None,
+                schedule: None,
                 output: cli.output,
                 resume_latest: cli.continue_,
                 model: cli.model,
@@ -148,6 +162,30 @@ async fn run_mode(cli: Cli, mode: Mode, quit: signals::Quit) -> i32 {
             };
             headless::run_headless(options, quit).await as i32
         }
+        // #317: a scheduled task's run, `-p` with its prompt and its --approve scopes, in its folder (run-due's cwd).
+        Mode::RunSchedule { id } => match schedule_cmd::schedule_for_run(&id) {
+            Ok((schedule, _)) => {
+                let mut options = headless::HeadlessOptions::new(schedule.prompt);
+                (options.approve, options.schedule) = (schedule.approve, Some(schedule.id));
+                headless::run_headless(options, quit).await as i32
+            }
+            Err(e) => {
+                eprintln!("marv: {}", marv_core::printable(&e));
+                1
+            }
+        },
+        // #327: a wake-up's run: its session resumed, the turn `MarvSession::wake_up`'s (saved grants only).
+        Mode::Wake { spec } => match schedule_cmd::wakeup_for_run(&spec) {
+            Ok(wakeup) => {
+                let mut options = headless::HeadlessOptions::new(String::new());
+                (options.session, options.wakeup) = (Some(wakeup.session.clone()), Some(wakeup));
+                headless::run_headless(options, quit).await as i32
+            }
+            Err(e) => {
+                eprintln!("marv: {}", marv_core::printable(&e));
+                1
+            }
+        },
         Mode::MeshLs => mesh_cmd::ls().await,
         Mode::Acp => acp::run().await,
         Mode::Update { check } => update::run(check).await,
@@ -179,6 +217,10 @@ async fn run_mode(cli: Cli, mode: Mode, quit: signals::Quit) -> i32 {
             eprintln!("marv: --mode works only with -p; in marv, /mode plan or shift+tab switches plan mode.");
             1
         }
+        _ if cli.session.is_some() => {
+            eprintln!("marv: --session works only with -p; in marv, /resume picks a session.");
+            1
+        }
         _ if cli.answers.is_some() => {
             eprintln!("marv: --answers works only with -p (marv -p \"<prompt>\").");
             1
@@ -193,7 +235,12 @@ async fn run_mode(cli: Cli, mode: Mode, quit: signals::Quit) -> i32 {
                 }
             }
         }
-        Mode::HtmlConvert | Mode::RunChecks { .. } | Mode::Relay { .. } | Mode::Serve { .. } | Mode::Guard { .. } => {
+        Mode::HtmlConvert
+        | Mode::RunChecks { .. }
+        | Mode::Relay { .. }
+        | Mode::Serve { .. }
+        | Mode::Guard { .. }
+        | Mode::Schedule(_) => {
             unreachable!("handled before the runtime starts")
         }
     }

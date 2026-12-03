@@ -26,12 +26,14 @@ use crate::types::{DynTool, ToolContext};
 /// neither. `send_to_agent` (#319) talks to the main agent's subagents, as `agent` starts them. `code` (#322) talks to the session's language
 /// servers, which belong to its project root (a worktree subagent has another). `python` (#321) is the session's one
 /// interpreter, which subagents running at once would trample. `db` (#329): a write needs the person, and a
-/// connection's approval is the main agent's.
-pub const MAIN_AGENT_ONLY: [&str; 14] = [
+/// connection's approval is the main agent's. `wake_me` (#327) resumes the main conversation later; a subagent's task
+/// ends with its report.
+pub const MAIN_AGENT_ONLY: [&str; 15] = [
     "code",
     "process",
     "python",
     "wait",
+    "wake_me",
     "memory",
     "plan",
     "ask_user",

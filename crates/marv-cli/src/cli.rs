@@ -9,6 +9,7 @@
 //! marv mesh plug alpha --as claude   (an MCP server command: another agent plugs into alpha's switchboard)
 //! marv update       update this install to the newest release (`--check`: only say whether there is one)
 //! marv login        sign in to a paid Marv plan (`marv logout` signs out, `marv plan` shows it)
+//! marv schedule add "0 9 * * 1-5" "triage new issues" --dir ~/repo   (list, rm, run, run-due, install, uninstall)
 //! marv acp          an Agent Client Protocol agent on stdin/stdout, for editors (Zed, JetBrains)
 //! marv plugin add <folder | git URL | owner/repo | plugin@marketplace>   (list, rm, enable, disable, marketplace)
 //! ```
@@ -169,6 +170,11 @@ pub struct Cli {
     #[arg(short = 'r', long)]
     pub resume: bool,
 
+    /// In -p: continue this saved session (its id, as /resume and `marv schedule list` show it) instead of starting
+    /// one.
+    #[arg(long = "session", value_name = "ID")]
+    pub session: Option<String>,
+
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -200,6 +206,15 @@ pub enum Command {
     /// Skills built into Marv: `marv skills add docs` adds skills for Word, Excel, PowerPoint and PDF files.
     #[command(subcommand)]
     Skills(SkillsCommand),
+    /// Run a prompt on a schedule (cron), headless, and see the wake-ups Marv set to check back later.
+    #[command(subcommand)]
+    Schedule(ScheduleCommand),
+    /// One scheduled task's run, started by `marv schedule run-due` or `run` (`schedule_cmd`).
+    #[command(name = "__run-schedule", hide = true)]
+    RunSchedule { id: String },
+    /// One wake-up's run (#327), started by `marv schedule run-due` (`schedule_cmd`).
+    #[command(name = "__wake", hide = true)]
+    Wake { spec: String },
     /// Run as an Agent Client Protocol agent on stdin/stdout, for an editor (Zed, JetBrains, VS Code) to start.
     Acp,
     /// Plugins: skills, commands, agent types, hooks and MCP servers in one package (Claude Code's plugins work).
@@ -230,6 +245,46 @@ pub enum Command {
         #[arg(last = true, required = true)]
         command: Vec<std::ffi::OsString>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum ScheduleCommand {
+    /// Schedule a prompt: `marv schedule add "0 9 * * 1-5" "triage new issues" --dir ~/repo`. Each run is a marv -p
+    /// in that folder (refused calls are listed in its result), saved as a session you can /resume.
+    Add {
+        /// When, as a cron line in local time: minute hour day month weekday (e.g. "0 9 * * 1-5"), or @daily,
+        /// @hourly, @weekly.
+        cron: String,
+        /// What to do (quote it, or give it as several words before the options).
+        #[arg(required = true, num_args = 1..)]
+        prompt: Vec<String>,
+        /// The folder it runs in (default: this one).
+        #[arg(long, value_name = "PATH")]
+        dir: Option<String>,
+        /// Approve a scope ahead for its runs, as marv -p --approve (repeatable). Anything else is refused.
+        #[arg(long = "approve", value_name = "SCOPE")]
+        approve: Vec<String>,
+    },
+    /// List the scheduled tasks and the wake-ups Marv set.
+    #[command(alias = "ls")]
+    List,
+    /// Remove a scheduled task or a wake-up by its id.
+    #[command(alias = "remove")]
+    Rm { id: String },
+    /// Run a scheduled task now, here.
+    Run { id: String },
+    /// Start whatever is due (the OS timer runs this every minute).
+    #[command(name = "run-due")]
+    RunDue,
+    /// Install the OS timer that runs `run-due` every minute (a systemd user timer, or a launchd agent on macOS).
+    /// Shows what it writes and asks first.
+    Install {
+        /// Install without asking.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Remove the OS timer.
+    Uninstall,
 }
 
 #[derive(Debug, Subcommand)]
@@ -341,6 +396,16 @@ pub enum Mode {
     MeshWire {
         spec: String,
     },
+    /// `marv schedule …` (#317).
+    Schedule(ScheduleCommand),
+    /// `__run-schedule <id>`: one scheduled task's headless run.
+    RunSchedule {
+        id: String,
+    },
+    /// `__wake <wake-up>`: one wake-up's headless run (#327).
+    Wake {
+        spec: String,
+    },
     MeshPlug {
         session: String,
         name: Option<String>,
@@ -376,6 +441,9 @@ impl Cli {
             Some(Command::Acp) => Mode::Acp,
             Some(Command::Plan { manage }) => Mode::Plan { manage: *manage },
             Some(Command::Skills(SkillsCommand::Add { name, force })) => Mode::SkillsAdd { name: name.clone(), force: *force },
+            Some(Command::Schedule(command)) => Mode::Schedule(command.clone()),
+            Some(Command::RunSchedule { id }) => Mode::RunSchedule { id: id.clone() },
+            Some(Command::Wake { spec }) => Mode::Wake { spec: spec.clone() },
             Some(Command::Plugin(command)) => {
                 use marv_session::plugins::PluginCommand as P;
                 Mode::Plugin(match command {
@@ -469,6 +537,22 @@ mod tests {
             parse(&["skills", "add", "docs", "--force"]).mode(),
             Mode::SkillsAdd { name: Some("docs".into()), force: true }
         );
+        assert_eq!(
+            parse(&["schedule", "add", "0 9 * * 1-5", "triage", "issues", "--dir", "~/r", "--approve", "github"]).mode(),
+            Mode::Schedule(ScheduleCommand::Add {
+                cron: "0 9 * * 1-5".into(),
+                prompt: vec!["triage".into(), "issues".into()],
+                dir: Some("~/r".into()),
+                approve: vec!["github".into()],
+            })
+        );
+        assert_eq!(parse(&["schedule", "ls"]).mode(), Mode::Schedule(ScheduleCommand::List));
+        assert_eq!(parse(&["schedule", "remove", "s1"]).mode(), Mode::Schedule(ScheduleCommand::Rm { id: "s1".into() }));
+        assert_eq!(parse(&["schedule", "run-due"]).mode(), Mode::Schedule(ScheduleCommand::RunDue));
+        assert_eq!(parse(&["schedule", "install", "--yes"]).mode(), Mode::Schedule(ScheduleCommand::Install { yes: true }));
+        assert_eq!(parse(&["__run-schedule", "s1"]).mode(), Mode::RunSchedule { id: "s1".into() });
+        assert_eq!(parse(&["__wake", "{}"]).mode(), Mode::Wake { spec: "{}".into() });
+        assert_eq!(parse(&["-p", "x", "--session", "abc"]).session.as_deref(), Some("abc"));
         assert_eq!(parse(&["__html-convert"]).mode(), Mode::HtmlConvert);
         assert_eq!(parse(&["__run-checks", "{}"]).mode(), Mode::RunChecks { spec: "{}".into() });
         assert_eq!(parse(&["__relay", "{}"]).mode(), Mode::Relay { spec: "{}".into() });
