@@ -43,6 +43,10 @@ tempfile.workspace = true
 ring = "0.17"
 base64 = "0.22.1"
 marv-fs.workspace = true
+# `marv serve` (#315): the session server's HTTP/1.1 (hyper is already built for reqwest; this adds its server half).
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
 
 [dev-dependencies]
 # The two-Marv mesh test (tests/mesh.rs): the oracle's fake OpenAI-compatible server.

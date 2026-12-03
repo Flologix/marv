@@ -25,6 +25,7 @@ mod cli;
 mod headless;
 mod mesh_cmd;
 mod plan;
+mod serve;
 mod signals;
 mod tui;
 mod update;
@@ -93,7 +94,7 @@ fn main() -> ExitCode {
     let processes = StopProcesses;
     let (code, signalled) = runtime.block_on(async move {
         // The TUI and -p leave on SIGHUP or SIGTERM as on /exit (#196); the mesh commands keep the default (they end).
-        let quit = matches!(mode, Mode::Headless { .. } | Mode::Interactive { .. }).then(signals::Quit::listen);
+        let quit = matches!(mode, Mode::Headless { .. } | Mode::Interactive { .. } | Mode::Server(_)).then(signals::Quit::listen);
         let work = run_mode(cli, mode, quit.clone().unwrap_or_default());
         let Some(quit) = quit else { return (work.await, false) };
         tokio::select! {
@@ -146,6 +147,7 @@ async fn run_mode(cli: Cli, mode: Mode, quit: signals::Quit) -> i32 {
             headless::run_headless(options, quit).await as i32
         }
         Mode::MeshLs => mesh_cmd::ls().await,
+        Mode::Server(options) => serve::run(options, quit).await,
         Mode::Update { check } => update::run(check).await,
         Mode::Login { email } => plan::run_login(email).await,
         Mode::Logout => plan::run_logout().await,

@@ -1,0 +1,96 @@
+# `marv serve`: the session server
+
+`marv serve` keeps Marv sessions running in one process and lets clients drive them over HTTP: a web chat, a mobile
+app, Marv OS, or a script. Several clients can watch and answer the same session.
+
+```sh
+marv serve                    # http://127.0.0.1:4096
+marv serve --port 0           # any free port; the first stdout line says which
+```
+
+The first line on stdout is JSON: `{"type":"listening","url":"http://127.0.0.1:4096","port":4096,"token_file":"…"}`.
+
+## Flags
+
+| Flag | Meaning |
+|---|---|
+| `--port <n>` | Port to listen on (default 4096; 0 picks a free one). |
+| `--host <ip>` | Address to listen on (default `127.0.0.1`). Anything but loopback needs `--allow-remote`. |
+| `--allow-remote` | Allow `--host` to be an address other machines can reach. Anyone who reaches it with the token runs commands as you: put it behind TLS (a tunnel or reverse proxy). |
+| `--allow-origin <origin>` | A web page allowed to call the server from a browser, e.g. `http://localhost:5173`. Repeatable. Without it, every request that carries an `Origin` header is refused. |
+| `--approval-timeout <s>` | Refuse an approval or question nobody answered within this many seconds; the model is told nobody could answer and works around it. Default: wait until someone answers or the turn is interrupted. |
+
+## Authentication
+
+Every request needs `Authorization: Bearer <token>`. The token is in `serve-token` in Marv's config folder
+(`~/.marv/serve-token`, or `$MARV_CONFIG_DIR/serve-token`), readable only by you. It's kept across restarts; delete
+the file to get a new one.
+
+Other checks on every request:
+- On loopback, the `Host` header must be `127.0.0.1`, `localhost` or `[::1]` (with this port, if it names one).
+- A request with an `Origin` header (a browser) is refused unless `--allow-origin` lists that origin. Listed
+  origins get CORS headers, and their preflight (`OPTIONS`) is answered without the token.
+
+Errors are JSON: `{"error": "…"}`, with 401 (no or wrong token), 403 (Host or Origin), 404, 409 (busy or already
+live), 400 (bad request).
+
+## Endpoints
+
+| Method and path | Body | What it does |
+|---|---|---|
+| `GET /version` | | `{"marv": "0.17.0"}` |
+| `GET /sessions` | | The live sessions: `{"sessions": [{id, cwd, busy, provider, model, mode}]}` |
+| `POST /sessions` | `{"cwd"?: "/abs/path", "resume"?: "latest" \| "<id>", "mode"?: "default" \| "plan"}` | Starts a session (201, its info). `cwd` defaults to the folder `marv serve` started in; `resume` continues a saved one. 409 if that session is live already. |
+| `GET /sessions/saved?cwd=/abs/path` | | Saved sessions for a project, newest first: `{id, title, updated_at, messages, model}` |
+| `GET /sessions/{id}` | | One live session's info |
+| `DELETE /sessions/{id}` | | Stops its turn, saves and closes it; its event streams end with `closed` |
+| `POST /sessions/{id}/messages` | `{"text": "…"}` | Starts a turn (202). 409 while a turn runs. |
+| `POST /sessions/{id}/interrupt` | | Stops the running turn; waiting approvals are answered "no" and questions dismissed |
+| `GET /sessions/{id}/events` | | The event stream (SSE), see below |
+| `GET /sessions/{id}/pending` | | `{"approvals": [...], "questions": [...]}`: the requests waiting for an answer, as their events |
+| `POST /sessions/{id}/approvals/{aid}` | `{"decision": "yes" \| "always" \| "no", "reason"?: "…"}` | Answers an approval. `always` remembers the scope for the session (on a yes-or-no request it counts as one yes). `no` with a `reason` lets the turn go on with the reason as the call's result (when the request has `can_give_reason`); a plain `no` stops the turn. |
+| `POST /sessions/{id}/questions/{qid}` | `{"answers": [["SQLite"], ...]}` or `{"dismiss": true}` | Answers the model's questions: one list per question, of option labels or your own words. Dismissing stops the turn. |
+| `GET /sessions/{id}/conversation` | | The conversation as the model sees it |
+
+## Events
+
+`GET /sessions/{id}/events` is a [Server-Sent Events](https://html.spec.whatwg.org/multipage/server-sent-events.html)
+stream. Each event is one JSON object on a `data:` line, with an `id:`. The server keeps the last 2000 events of each
+session: reconnect with `Last-Event-ID: <id>` (or `?after=<id>`) to get what you missed, or `?after=0` for all of it.
+A `: ping` comment comes every 15 s when nothing else does.
+
+SSE rather than WebSockets: the stream only goes one way (a client says things with plain POSTs), it's plain HTTP that
+curl, `fetch()` and mobile HTTP clients read without a library, and reconnecting is part of the format. Browsers'
+`EventSource` can't send an `Authorization` header, so read the stream with `fetch()` and a reader.
+
+The events are the lines of `marv -p --output stream-json` (`text_delta`, `thinking_delta`, `assistant`, `tool_start`,
+`tool_end`, `tool_skipped`, `status`, `note`, `notice`, `attached`, `compaction`, `error`, `done`, …), and each turn
+ends with stream-json's `result` line (`reply`, `reason`, `steps`, `usage`, `refused`, `plan`). The server adds:
+
+| `type` | Fields | When |
+|---|---|---|
+| `user` | `text` | A message was sent (by any client) |
+| `approval_request` | `id`, `tool`, `label`, `title`, `scope {key, description}`, `once`, `must_ask`, `network`, `can_give_reason`, and when present `command`, `text`, `diff`, `files`, `note`, `warning`, `door`, `protected {pattern, why}`, `agent` | Something the TUI would ask about |
+| `approval_resolved` | `id`, `decision` (`yes`, `always`, `no`, `interrupted`, `timed_out`) | It was answered (by any client) or withdrawn |
+| `question` | `id`, `questions [{question, header, options [{label, description}], multi_select}]`, `plan`? | The model asks (`ask_user`) |
+| `question_resolved` | `id`, `dismissed`, `timed_out`? | It was answered or withdrawn |
+| `warning` | `text` | A startup problem or an MCP notice |
+| `closed` | | The session was closed; the stream ends |
+
+## Safety
+
+The safety model is the TUI's. A session is built from your config like `marv`'s (your config file, your and the
+project's instructions, MCP servers, yolo as you set it), and the session's own rules run first: what yolo runs, what
+"always" already covers, what asks every time (tainted egress, protected paths, host commands). Only what the TUI
+would ask a person reaches the clients, and with no client connected it waits. Nothing over the API turns the
+sandbox off or approves commands wholesale.
+
+## Example
+
+```sh
+TOKEN=$(cat ~/.marv/serve-token)
+H="Authorization: Bearer $TOKEN"
+ID=$(curl -s -H "$H" -X POST localhost:4096/sessions -d '{"cwd":"'"$PWD"'"}' | jq -r .id)
+curl -sN -H "$H" localhost:4096/sessions/$ID/events &
+curl -s -H "$H" -X POST localhost:4096/sessions/$ID/messages -d '{"text":"what does this project do?"}'
+```
