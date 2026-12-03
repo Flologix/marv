@@ -448,6 +448,7 @@ pub async fn create_session(options: SessionOptions) -> Result<MarvSession, Sess
     init.user_secrets = crate::config::user_secrets(file.as_ref(), &env);
     // Where web_search goes (#302), from the same file and environment; its keys are among the secrets above.
     init.web_search = Arc::new(crate::config::web_search_settings(file.as_ref(), &env));
+    init.databases = crate::config::databases(file.as_ref());
     init.approve = options.approve;
     init.ask = options.ask;
     init.notify = options.notify;

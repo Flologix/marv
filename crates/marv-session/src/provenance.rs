@@ -35,6 +35,7 @@ pub fn source_name(provenance: Provenance) -> &'static str {
         Provenance::Herdr => "herdr",
         Provenance::Github => "github",
         Provenance::Network => "network",
+        Provenance::Database => "database",
     }
 }
 

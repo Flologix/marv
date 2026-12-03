@@ -374,7 +374,7 @@ fn drop_web(content: &mut Value) {
 }
 
 /// Built-in tools marv-rs offers and Marv doesn't: left out of both sides' tool lists before comparing.
-pub const MARV_RS_TOOLS: &[&str] = &["ask_user", "secret_request", "recall", "wait", "notify", "send_to_agent"];
+pub const MARV_RS_TOOLS: &[&str] = &["ask_user", "secret_request", "recall", "wait", "notify", "send_to_agent", "db"];
 
 /// System-prompt sections marv-rs adds and Marv doesn't (deliberate differences, one place for all scenarios): the
 /// oracle drops them from both sides before comparing, so the rest of the prompt is still checked byte for byte. The

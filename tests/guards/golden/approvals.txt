@@ -385,6 +385,36 @@ send_to_agent {"id":"agent-1","message":"And the tests?"}
   subagent of woken     -         -         -         -
   subagent of radio     -         -         -         -
 
+db {"action":"schema"}
+  person                runs      runs      runs      runs
+  headless              runs      runs      runs      runs
+  woken                 runs      runs      runs      runs
+  radio                 runs      runs      runs      runs
+  subagent              -         -         -         -
+  subagent of headless  -         -         -         -
+  subagent of woken     -         -         -         -
+  subagent of radio     -         -         -         -
+
+db {"action":"query","sql":"SELECT count(*) FROM users"}
+  person                runs      runs      runs      runs
+  headless              runs      runs      runs      runs
+  woken                 runs      runs      runs      runs
+  radio                 runs      runs      runs      runs
+  subagent              -         -         -         -
+  subagent of headless  -         -         -         -
+  subagent of woken     -         -         -         -
+  subagent of radio     -         -         -         -
+
+db {"action":"query","sql":"DELETE FROM users WHERE id = 1","write":true}
+  person                once      once      once      once
+  headless              once      once      once      once
+  woken                 once      once      once      once
+  radio                 once      once      once      once
+  subagent              -         -         -         -
+  subagent of headless  -         -         -         -
+  subagent of woken     -         -         -         -
+  subagent of radio     -         -         -         -
+
 ## sandbox off, no doors
 
 read_file {"path":"src/main.rs"}
@@ -762,6 +792,36 @@ send_to_agent {"id":"agent-1","message":"And the tests?"}
   headless              runs      runs      runs      runs
   woken                 runs      runs      runs      runs
   radio                 runs      runs      runs      runs
+  subagent              -         -         -         -
+  subagent of headless  -         -         -         -
+  subagent of woken     -         -         -         -
+  subagent of radio     -         -         -         -
+
+db {"action":"schema"}
+  person                runs      runs      runs      runs
+  headless              runs      runs      runs      runs
+  woken                 runs      runs      runs      runs
+  radio                 runs      runs      runs      runs
+  subagent              -         -         -         -
+  subagent of headless  -         -         -         -
+  subagent of woken     -         -         -         -
+  subagent of radio     -         -         -         -
+
+db {"action":"query","sql":"SELECT count(*) FROM users"}
+  person                runs      runs      runs      runs
+  headless              runs      runs      runs      runs
+  woken                 runs      runs      runs      runs
+  radio                 runs      runs      runs      runs
+  subagent              -         -         -         -
+  subagent of headless  -         -         -         -
+  subagent of woken     -         -         -         -
+  subagent of radio     -         -         -         -
+
+db {"action":"query","sql":"DELETE FROM users WHERE id = 1","write":true}
+  person                once      once      once      once
+  headless              once      once      once      once
+  woken                 once      once      once      once
+  radio                 once      once      once      once
   subagent              -         -         -         -
   subagent of headless  -         -         -         -
   subagent of woken     -         -         -         -

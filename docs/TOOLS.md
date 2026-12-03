@@ -39,6 +39,7 @@ approved and how its output is treated. A tool change shows up here as a diff.
 | `agent` | execute | subagent | workspace | no | yes |
 | `recall` | read | marv | authority | no | no |
 | `send_to_agent` | execute | subagent | workspace | no | no |
+| `db` | read | database | outside | no | no |
 
 ## Example calls
 
@@ -108,6 +109,9 @@ person approved ("always" on a tainted fetch) runs without asking, in a turn wit
 | `agent {"description":"side question","prompt":"Find it.","run_in_background":true,"type":"explore"}` | never | never | never | never | refused | no | subagent (workspace) | no | - |
 | `recall {"page":1}` | never | never | never | never | refused | no | marv (authority) | no | - |
 | `send_to_agent {"id":"agent-1","message":"And the tests?"}` | never | never | never | never | refused | no | subagent (workspace) | no | - |
+| `db {"action":"schema"}` | never | never | never | never | refused | no | database (outside) | no | - |
+| `db {"action":"query","sql":"SELECT count(*) FROM users"}` | never | never | never | never | refused | no | database (outside) | no | - |
+| `db {"action":"query","sql":"DELETE FROM users WHERE id = 1","write":true}` | every time | every time | every time | every time | refused | no | database (outside) | no | - |
 
 ### With the sandbox off
 

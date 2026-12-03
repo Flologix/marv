@@ -47,5 +47,9 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 base64 = "0.22.1"
 
+[dev-dependencies]
+# #329's session test builds the SQLite file the db tool reads (the features marv-tools builds it with).
+rusqlite = { version = "0.37", features = ["bundled", "limits"] }
+
 [lints]
 workspace = true

@@ -609,6 +609,9 @@ pub struct ToolContext {
     /// Where `web_search` sends a query (#302): the user's search settings and keys, from their config and
     /// environment. Default: none configured (DuckDuckGo's page).
     pub web_search: Arc<crate::web::search::SearchSettings>,
+    /// The user's own database connections (#329, `"databases"` in their config) for the `db` tool; the project's
+    /// `.marv/db.json` is read per call. Default: none.
+    pub databases: Arc<crate::db::config::Databases>,
     /// The session's notifier (#324), for the `notify` tool: the main agent's, where the user configured a sink.
     pub notify: Option<Arc<dyn NotifyHost>>,
     /// What the user's `preToolUse` hooks said about this call (#304), set by the session's runner per call. It can
@@ -696,6 +699,7 @@ impl ToolContext {
             secrets: Arc::default(),
             user_secrets: Arc::default(),
             web_search: Arc::default(),
+            databases: Arc::default(),
             notify: None,
             hook_permission: HookPermission::None,
         }
