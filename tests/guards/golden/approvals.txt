@@ -155,6 +155,26 @@ write_file {"content":"true","path":".git/hooks/pre-commit"}
   subagent of woken     must once must once must once must once
   subagent of radio     must once must once must once must once
 
+test {}
+  person                ask       yolo      ask       yolo
+  headless              ask       yolo      ask       yolo
+  woken                 once      once      once      once
+  radio                 once      once      once      once
+  subagent              ask       yolo      ask       yolo
+  subagent of headless  ask       yolo      ask       yolo
+  subagent of woken     once      once      once      once
+  subagent of radio     once      once      once      once
+
+test {"failed":true,"network":true}
+  person                ask       ask       must      must
+  headless              ask       ask       must      must
+  woken                 once      once      must once must once
+  radio                 once      once      must once must once
+  subagent              ask       ask       must      must
+  subagent of headless  ask       ask       must      must
+  subagent of woken     once      once      must once must once
+  subagent of radio     once      once      must once must once
+
 bash {"command":"cargo test"}
   person                ask       yolo      ask       yolo
   headless              ask       yolo      ask       yolo
@@ -576,6 +596,26 @@ write_file {"content":"true","path":".git/hooks/pre-commit"}
   subagent of headless  must      must      must      must
   subagent of woken     must once must once must once must once
   subagent of radio     must once must once must once must once
+
+test {}
+  person                ask       ask       must      must
+  headless              ask       ask       must      must
+  woken                 once      once      must once must once
+  radio                 once      once      must once must once
+  subagent              ask       ask       must      must
+  subagent of headless  ask       ask       must      must
+  subagent of woken     once      once      must once must once
+  subagent of radio     once      once      must once must once
+
+test {"failed":true,"network":true}
+  person                ask       ask       must      must
+  headless              ask       ask       must      must
+  woken                 once      once      must once must once
+  radio                 once      once      must once must once
+  subagent              ask       ask       must      must
+  subagent of headless  ask       ask       must      must
+  subagent of woken     once      once      must once must once
+  subagent of radio     once      once      must once must once
 
 bash {"command":"cargo test"}
   person                ask       ask       must      must

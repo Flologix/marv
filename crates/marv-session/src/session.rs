@@ -1025,6 +1025,9 @@ struct Inner {
     /// The version of each file this conversation read or wrote (`marv_tools::file_versions`), kept across its turns:
     /// the edit tools refuse to write over a change it hasn't seen. A new conversation (/clear, a resume) starts empty.
     file_versions: Arc<marv_tools::FileVersions>,
+    /// The `test` tool's last run (#325), kept across turns so `failed: true` reruns its failures; a new conversation
+    /// forgets it, as it does `file_versions`.
+    test_runs: Arc<marv_tools::test_runner::TestRuns>,
     /// The skills as the `skill` tool takes them.
     skills: Arc<Vec<marv_tools::Skill>>,
     /// MCP tools whose schema this conversation has seen (tool_search, or a rejected call): their errors don't repeat it.
@@ -1587,6 +1590,7 @@ impl MarvSession {
             always,
             taint: Arc::new(TaintState::new()),
             file_versions: Arc::default(),
+            test_runs: Arc::default(),
             skills: Arc::new(init.skills.iter().map(|s| s.skill.clone()).collect()),
             loaded: Arc::default(),
             nested: Arc::new(crate::instructions::NestedInstructions::new(init.nested_trust.clone())),
@@ -2784,6 +2788,7 @@ impl MarvSession {
         ctx.lsp_check = if ctx.sandbox.enabled { lsp_languages(diagnostics) } else { Vec::new() };
         ctx.taint = self.inner.taint.clone();
         ctx.file_versions = self.inner.file_versions.clone();
+        ctx.test_runs = self.inner.test_runs.clone();
         ctx.deadline = init.deadline;
         ctx.files_anywhere = init.files_anywhere;
         // Marv's own secrets, taken out of every result (docs/SECURITY.md): the configured keys, and the MCP servers'
@@ -4023,6 +4028,7 @@ impl MarvSession {
         self.inner.python.shutdown().await;
         lock(&self.inner.loaded).clear();
         self.inner.file_versions.forget_all(); // the new conversation has read nothing yet
+        self.inner.test_runs.forget();
         self.inner.nested.reset();
         // Taint lasts as long as the text does: the cleared conversation's outside text is gone, so its taint (and
         // the URL prefixes approved under it) goes too, but for what outlives the clear (`taint_kept_by_clear`).
@@ -4077,6 +4083,7 @@ impl MarvSession {
             lock(&self.inner.loaded).clear();
             // What the conversation being left read says nothing about what the resumed one has seen.
             self.inner.file_versions.forget_all();
+            self.inner.test_runs.forget();
             // The saved conversation may lack a note this one had: give them again (a repeat is harmless).
             self.inner.nested.reset();
             // A file 0.8.0 saved can hold two user turns in a row: repaired as it comes back (a valid one is unchanged).
@@ -6237,7 +6244,7 @@ mod turn_tests {
         let session = scripted(&dirs, &provider, |init| init.mode = SessionMode::Plan);
         let events = collect(go(&session, "plan it")).await;
         let offered = offered_names(&provider, 0);
-        for gone in ["edit_file", "write_file", "bash", "process", "memory", "agent"] {
+        for gone in ["edit_file", "write_file", "test", "bash", "process", "memory", "agent"] {
             assert!(!offered.contains(&gone.to_string()), "{gone} offered in plan mode: {offered:?}");
         }
         for kept in ["read_file", "glob", "grep", "code", "plan", "ask_user", "exit_plan", "recall"] {

@@ -57,6 +57,8 @@ pub fn examples() -> Vec<Example> {
         ex("edit_file", json!({"path": "src/main.rs", "old_string": "a", "new_string": "b"})),
         ex("write_file", json!({"path": "notes.txt", "content": "hi"})),
         ex("write_file", json!({"path": ".git/hooks/pre-commit", "content": "true"})),
+        ex("test", json!({})),
+        ex("test", json!({"failed": true, "network": true})),
         ex("bash", json!({"command": "cargo test"})),
         ex("bash", json!({"command": "cargo fetch", "network": true})),
         ex("bash", json!({"command": "git commit -m x", "git_write": true})),
