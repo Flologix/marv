@@ -5,6 +5,7 @@
 //! - `mesh ls|wire|plug`: the mesh ([`mesh_cmd`]);
 //! - `update [--check]`: update this install to the newest release ([`update`]);
 //! - `login [--email]`, `logout`, `plan [--manage]`: the paid Marv plan ([`plan`]);
+//! - `acp`: an Agent Client Protocol agent on stdin/stdout, for editors ([`acp`], #316);
 //! - `__html-convert` (hidden): the web reader's converter process (`marv_tools::web::html_convert_cli::main`);
 //! - `__run-checks <spec>` (hidden): the project checks' runner, inside the sandbox (`marv_session::checks::runner`);
 //! - `__relay <spec>` (hidden): the process door's relay, inside a sandbox (`marv_tools::relay`, Marv #51);
@@ -21,6 +22,7 @@
 //! SIGHUP (the terminal closed) and SIGTERM end the TUI and `-p` as `/exit` would, within a deadline ([`signals`],
 //! #196); the exit code is then 128 + the signal's number.
 
+mod acp;
 mod cli;
 mod headless;
 mod mesh_cmd;
@@ -92,8 +94,8 @@ fn main() -> ExitCode {
     // Dropped last thing before the runtime, or while a panic unwinds out of it.
     let processes = StopProcesses;
     let (code, signalled) = runtime.block_on(async move {
-        // The TUI and -p leave on SIGHUP or SIGTERM as on /exit (#196); the mesh commands keep the default (they end).
-        let quit = matches!(mode, Mode::Headless { .. } | Mode::Interactive { .. }).then(signals::Quit::listen);
+        // The TUI, -p and acp leave on SIGHUP or SIGTERM as on /exit (#196); the mesh commands keep the default (they end).
+        let quit = matches!(mode, Mode::Headless { .. } | Mode::Interactive { .. } | Mode::Acp).then(signals::Quit::listen);
         let work = run_mode(cli, mode, quit.clone().unwrap_or_default());
         let Some(quit) = quit else { return (work.await, false) };
         tokio::select! {
@@ -146,6 +148,7 @@ async fn run_mode(cli: Cli, mode: Mode, quit: signals::Quit) -> i32 {
             headless::run_headless(options, quit).await as i32
         }
         Mode::MeshLs => mesh_cmd::ls().await,
+        Mode::Acp => acp::run().await,
         Mode::Update { check } => update::run(check).await,
         Mode::Login { email } => plan::run_login(email).await,
         Mode::Logout => plan::run_logout().await,
