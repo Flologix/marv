@@ -52,6 +52,9 @@ fn the_oracles_reworded_text_matches_what_marv_rs_sends() {
     // before it (the pairs just before the last).
     let names: Vec<String> = marv_tools::tool_specs_for(true, true, true).into_iter().map(|s| s.name).collect();
     let asks = system_prompt(&PromptInput { tools: names, ..Default::default() });
+    // #314: notebook_edit, named after write_file.
+    let notebook = MARV_RS_TEXT.iter().find(|(ours, _)| *ours == ", notebook_edit,").expect("notebook_edit's pair");
+    assert!(asks.contains(", write_file, notebook_edit, bash,") && asks.contains(notebook.0), "{asks}");
     let (wait_listed, _) = MARV_RS_TEXT[MARV_RS_TEXT.len() - 3];
     let (notify_listed, _) = MARV_RS_TEXT[MARV_RS_TEXT.len() - 2];
     assert!(asks.contains(", process, wait, memory,") && asks.contains(wait_listed), "{asks}");

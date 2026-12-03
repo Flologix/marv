@@ -27,6 +27,7 @@ approved and how its output is treated. A tool change shows up here as a diff.
 | `skill` | read | project | workspace | no | no |
 | `edit_file` | write | project | workspace | yes | no |
 | `write_file` | write | project | workspace | yes | no |
+| `notebook_edit` | write | project | workspace | yes | no |
 | `bash` | execute | project | workspace | yes | no |
 | `process` | execute | project | workspace | yes | no |
 | `wait` | execute | project | workspace | no | no |
@@ -83,6 +84,7 @@ person approved ("always" on a tainted fetch) runs without asking, in a turn wit
 | `edit_file {"new_string":"b","old_string":"a","path":"src/main.rs"}` | asks | asks | every time | every time | asks | no | project (workspace) | no | - |
 | `write_file {"content":"hi","path":"notes.txt"}` | asks | asks | every time | every time | asks | no | project (workspace) | no | - |
 | `write_file {"content":"true","path":".git/hooks/pre-commit"}` | asks | asks | every time | every time | asks | no | project (workspace) | no | - |
+| `notebook_edit {"cell":2,"path":"analysis.ipynb","source":"df.head()"}` | asks | asks | every time | every time | asks | no | project (workspace) | no | - |
 | `bash {"command":"cargo test"}` | asks | asks | every time | every time | asks | no | project (workspace) | no | - |
 | `bash {"command":"cargo fetch","network":true}` | asks | asks | every time | every time | asks | yes | network (outside) | no | - |
 | `bash {"command":"git commit -m x","git_write":true}` | asks | asks | every time | every time | asks | no | project (workspace) | no | - |

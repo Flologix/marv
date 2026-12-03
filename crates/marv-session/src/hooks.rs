@@ -158,6 +158,7 @@ pub const CC_TOOL_NAMES: &[(&str, &[&str])] = &[
     ("bash", &["Bash"]),
     ("edit_file", &["Edit", "MultiEdit"]),
     ("write_file", &["Write"]),
+    ("notebook_edit", &["NotebookEdit"]),
     ("read_file", &["Read"]),
     ("grep", &["Grep"]),
     ("glob", &["Glob"]),
