@@ -43,7 +43,25 @@ encoding_rs = "0.8"
 # read_file on documents (`documents`): PDF text, and the zip + XML inside .docx/.xlsx/.pptx/.odt.
 pdf-extract = "0.12.1"
 quick-xml = "0.37"
+# `codemod` (#326): ast-grep's matcher and rule format, and only the grammars `codemod::LANGUAGES` names (each is a
+# large C table in the binary; ast-grep's default builds in ~28: C++ alone would add ~3.5 MB).
+ast-grep-core = { version = "0.51.3", optional = true }
+ast-grep-config = { version = "0.51.3", optional = true }
+ast-grep-language = { version = "0.51.3", optional = true, default-features = false, features = [
+    "tree-sitter-rust",
+    "tree-sitter-python",
+    "tree-sitter-javascript",
+    "tree-sitter-typescript",
+    "tree-sitter-go",
+    "tree-sitter-java",
+    "tree-sitter-c",
+] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+
+[features]
+default = ["codemod"]
+# The `codemod` tool (#326): its grammars add ~8 MB to the release binary.
+codemod = ["dep:ast-grep-core", "dep:ast-grep-config", "dep:ast-grep-language"]
 
 [dev-dependencies]
 # The linearity test in `web::plain` times on the thread's CPU clock, which a busy runner can't inflate.

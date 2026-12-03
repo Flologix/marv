@@ -21,6 +21,7 @@ approved and how its output is treated. A tool change shows up here as a diff.
 | `read_file` | read | project | workspace | no | no |
 | `glob` | read | project | workspace | no | no |
 | `grep` | read | project | workspace | no | no |
+| `codemod` | write | project | workspace | yes | no |
 | `web_fetch` | egress | web | outside | no | no |
 | `web_search` | egress | web | outside | no | no |
 | `github` | read | github | outside | no | no |
@@ -73,6 +74,8 @@ person approved ("always" on a tainted fetch) runs without asking, in a turn wit
 | `read_file {"path":"src/main.rs"}` | never | never | never | never | never | no | project (workspace) | no | - |
 | `glob {"pattern":"**/*.rs"}` | never | never | never | never | never | no | project (workspace) | no | - |
 | `grep {"pattern":"fn main"}` | never | never | never | never | never | no | project (workspace) | no | - |
+| `codemod {"action":"search","lang":"rust","pattern":"foo($A, $B)"}` | never | never | never | never | never | no | project (workspace) | no | - |
+| `codemod {"action":"rewrite","lang":"rust","pattern":"foo($A, $B)","replacement":"foo($B, $A)"}` | asks | asks | every time | every time | asks | no | project (workspace) | no | - |
 | `web_fetch {"url":"https://example.com/"}` | asks | asks | every time | every time | asks | yes | web (outside) | no | - |
 | `web_fetch {"offset":2000,"url":"https://example.com/"}` | asks | asks | every time | every time | asks | yes | web (outside) | no | - |
 | `web_search {"query":"ripgrep latest release"}` | never | never | every time | every time | never | yes | web (outside) | no | - |

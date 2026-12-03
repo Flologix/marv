@@ -68,7 +68,9 @@ async fn the_answer_is_the_persons_own_words() {
 fn plan_mode_keeps_only_tools_that_change_nothing() {
     for name in marv_session::session::PLAN_MODE_TOOLS {
         let tool = builtin_tools().iter().find(|t| t.name() == name).expect("a built-in tool");
-        let reads = tool.kind() == marv_core::ToolKind::Read || name == "web_fetch" || name == "web_search";
+        // codemod (#326) is kept for its search, a read; its rewrite refuses in plan mode (guard:
+        // `codemod.rs::in_plan_mode_a_rewrite_changes_nothing`).
+        let reads = tool.kind() == marv_core::ToolKind::Read || name == "web_fetch" || name == "web_search" || name == "codemod";
         assert!(reads, "{name} is kept in plan mode but its kind is {:?}", tool.kind());
     }
     assert!(!marv_tools::tool_specs_for(true, true, true).iter().any(|s| s.name == marv_tools::exit_plan::EXIT_PLAN));

@@ -83,6 +83,10 @@ pub fn builtin_tools() -> &'static [ToolRef] {
             Arc::new(crate::read_file::ReadFile),
             Arc::new(crate::glob::Glob),
             Arc::new(crate::grep::Grep),
+            // marv-rs #326: beside grep, the other search; its rewrite is a file change like edit_file's. Behind the
+            // default `codemod` feature (its grammars are ~8 MB of the binary).
+            #[cfg(feature = "codemod")]
+            Arc::new(crate::codemod::Codemod),
             Arc::new(crate::web_fetch::WebFetch::default()),
             Arc::new(crate::web_search::WebSearch::default()),
             Arc::new(crate::github::Github::default()),
@@ -347,7 +351,7 @@ pub async fn run_tool(call: &ToolCall, ctx: &ToolContext, available: &[ToolRef])
         // The turn's checkpoint, before anything that can change files runs (approved, yolo, or a tool that asks no one):
         // whatever the call does, bash included, /undo can put back. It never fails the call; a stop meanwhile does.
         let checkpointed = || async {
-            if let Some(checkpoint) = ctx.checkpoint.as_ref().filter(|_| tool.checkpoint()) {
+            if let Some(checkpoint) = ctx.checkpoint.as_ref().filter(|_| tool.checkpoint_in(input, ctx)) {
                 checkpoint.checkpoint().await;
             }
             !ctx.aborted()
@@ -918,6 +922,8 @@ mod tests {
                 "read_file",
                 "glob",
                 "grep",
+                // marv-rs #326: beside grep.
+                "codemod",
                 "web_fetch",
                 // marv-rs (#302): next to web_fetch.
                 "web_search",
@@ -946,10 +952,10 @@ mod tests {
             ]
         );
         assert!(!tool_specs_for(false, true, true).iter().any(|s| s.name == "skill"));
-        assert_eq!(tool_specs_for(true, true, true).len(), 20);
+        assert_eq!(tool_specs_for(true, true, true).len(), 21);
         assert!(!tool_specs_for(true, true, true).iter().any(|s| s.name == "exit_plan"));
         assert!(!tool_specs_for(true, false, true).iter().any(|s| s.name == "plan"));
-        assert_eq!(tool_specs_for(true, false, true).len(), 19);
+        assert_eq!(tool_specs_for(true, false, true).len(), 20);
         // github only where it's offered (#47), the same values every time (cache).
         assert!(!tool_specs_for(true, true, false).iter().any(|s| s.name == "github"));
         assert_eq!(tool_specs_for(true, true, true), tool_specs_for(true, true, true));
@@ -1121,6 +1127,8 @@ mod tests {
             ("read_file", json!({"path": "a.txt"})),
             ("glob", json!({"pattern": "*.rs"})),
             ("grep", json!({"pattern": "x"})),
+            ("codemod", json!({"action": "search", "pattern": "x", "lang": "rust"})),
+            ("codemod", json!({"action": "rule", "yaml": "language: rust\nrule:\n  pattern: x\n"})),
             ("web_fetch", json!({"url": "https://example.com"})),
             ("web_search", json!({"query": "q"})),
             ("github", json!({"args": ["pr", "list"]})),

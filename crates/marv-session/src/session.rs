@@ -135,8 +135,9 @@ impl SessionMode {
 /// The built-in tools plan mode keeps (#303): reading, searching, the plan checklist, questions, and `exit_plan`. A
 /// list of what stays, not of what goes, so a new tool is left out of plan mode until someone decides otherwise. bash
 /// is out entirely: telling a read-only command from one that writes isn't reliable enough to offer it here.
-pub const PLAN_MODE_TOOLS: [&str; 10] =
-    ["read_file", "glob", "grep", "web_fetch", "web_search", "skill", "plan", "ask_user", "exit_plan", "recall"];
+/// `codemod` (#326) is kept for its search: its rewrite refuses while `ToolContext::plan_mode` is set.
+pub const PLAN_MODE_TOOLS: [&str; 11] =
+    ["read_file", "glob", "grep", "codemod", "web_fetch", "web_search", "skill", "plan", "ask_user", "exit_plan", "recall"];
 
 /// Told to the model (at the start of the person's message) when plan mode starts. Marv's own words.
 pub const PLAN_MODE_NOTE: &str = "Marv: plan mode is on. You can read and search (read_file, glob, grep, and web_fetch and web_search where offered), but the tools that change files, run commands or save memories are left out until the user approves a plan. Explore what you need, ask with ask_user if a choice is unclear, then call exit_plan with your plan in Markdown: a one-line goal, then the steps as a list.";

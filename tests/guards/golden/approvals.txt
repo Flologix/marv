@@ -35,6 +35,26 @@ grep {"pattern":"fn main"}
   subagent of woken     runs      runs      runs      runs
   subagent of radio     runs      runs      runs      runs
 
+codemod {"action":"search","lang":"rust","pattern":"foo($A, $B)"}
+  person                runs      runs      runs      runs
+  headless              runs      runs      runs      runs
+  woken                 runs      runs      runs      runs
+  radio                 runs      runs      runs      runs
+  subagent              runs      runs      runs      runs
+  subagent of headless  runs      runs      runs      runs
+  subagent of woken     runs      runs      runs      runs
+  subagent of radio     runs      runs      runs      runs
+
+codemod {"action":"rewrite","lang":"rust","pattern":"foo($A, $B)","replacement":"foo($B, $A)"}
+  person                ask       yolo      ask       yolo
+  headless              ask       yolo      ask       yolo
+  woken                 once      once      once      once
+  radio                 once      once      once      once
+  subagent              ask       yolo      ask       yolo
+  subagent of headless  ask       yolo      ask       yolo
+  subagent of woken     once      once      once      once
+  subagent of radio     once      once      once      once
+
 web_fetch {"url":"https://example.com/"}
   person                ask       ask       must      must
   headless              ask       ask       must      must
@@ -416,6 +436,26 @@ grep {"pattern":"fn main"}
   subagent of headless  runs      runs      runs      runs
   subagent of woken     runs      runs      runs      runs
   subagent of radio     runs      runs      runs      runs
+
+codemod {"action":"search","lang":"rust","pattern":"foo($A, $B)"}
+  person                runs      runs      runs      runs
+  headless              runs      runs      runs      runs
+  woken                 runs      runs      runs      runs
+  radio                 runs      runs      runs      runs
+  subagent              runs      runs      runs      runs
+  subagent of headless  runs      runs      runs      runs
+  subagent of woken     runs      runs      runs      runs
+  subagent of radio     runs      runs      runs      runs
+
+codemod {"action":"rewrite","lang":"rust","pattern":"foo($A, $B)","replacement":"foo($B, $A)"}
+  person                ask       yolo      ask       yolo
+  headless              ask       yolo      ask       yolo
+  woken                 once      once      once      once
+  radio                 once      once      once      once
+  subagent              ask       yolo      ask       yolo
+  subagent of headless  ask       yolo      ask       yolo
+  subagent of woken     once      once      once      once
+  subagent of radio     once      once      once      once
 
 web_fetch {"url":"https://example.com/"}
   person                ask       ask       must      must
