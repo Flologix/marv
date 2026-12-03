@@ -54,6 +54,7 @@ pub mod provenance;
 pub mod providers;
 pub mod radio;
 pub mod runner;
+pub mod schedule;
 pub mod sdk;
 pub mod session;
 pub mod sessions;

@@ -93,6 +93,11 @@ pub enum CommandAction {
     AddDir {
         path: Option<String>,
     },
+    /// `/wakeups` (#327): list this conversation's wake-ups (`cancel: None`), or cancel one by id or all
+    /// (`Some("all")`).
+    Wakeups {
+        cancel: Option<String>,
+    },
     /// `/remove-dir <path>` (#307): take an added folder out of the session.
     RemoveDir {
         path: String,
@@ -253,6 +258,9 @@ pub struct Command {
     pub description: &'static str,
     pub run: fn(&str, &CommandContext) -> CommandAction,
 }
+
+/// `/wakeups` with anything else after it.
+pub const WAKEUPS_USAGE: &str = "Usage: /wakeups, /wakeups cancel <id>, or /wakeups cancel all";
 
 fn on_off(args: &str, usage: &str) -> Result<Option<bool>, CommandAction> {
     match args.to_lowercase().as_str() {
@@ -444,6 +452,20 @@ pub fn commands() -> &'static [Command] {
                         };
                         markdown(crate::permissions::permissions_text(p, Some(saved), ctx.mcp.map(|m| m.0)))
                     }
+                }
+            },
+        },
+        Command {
+            name: "wakeups",
+            // Only reads or edits Marv's own schedule file, never the conversation: fine while a reply streams.
+            while_busy: true,
+            description: "The wake-ups Marv set to check back later (/wakeups cancel <id>, /wakeups cancel all)",
+            run: |args, _| {
+                let mut words = args.split_whitespace();
+                match (words.next(), words.next(), words.next()) {
+                    (None, _, _) => CommandAction::Wakeups { cancel: None },
+                    (Some("cancel"), Some(id), None) => CommandAction::Wakeups { cancel: Some(id.to_string()) },
+                    _ => error(WAKEUPS_USAGE),
                 }
             },
         },
@@ -1622,6 +1644,17 @@ mod tests {
             assert_eq!(run_command("/plan manage", ctx), CommandAction::Plan { manage: true });
             assert_eq!(run_command("/plan --manage", ctx), CommandAction::Plan { manage: true });
             assert!(matches!(run_command("/plan cancel", ctx), CommandAction::Print { is_error: true, .. }));
+        });
+    }
+
+    #[test]
+    fn wakeups_lists_or_cancels() {
+        with(|ctx| {
+            assert_eq!(run_command("/wakeups", ctx), CommandAction::Wakeups { cancel: None });
+            assert_eq!(run_command("/wakeups cancel w1a2b3", ctx), CommandAction::Wakeups { cancel: Some("w1a2b3".into()) });
+            assert_eq!(run_command("/wakeups cancel all", ctx), CommandAction::Wakeups { cancel: Some("all".into()) });
+            assert_eq!(run_command("/wakeups cancel", ctx), error(WAKEUPS_USAGE));
+            assert_eq!(run_command("/wakeups now", ctx), error(WAKEUPS_USAGE));
         });
     }
 

@@ -70,7 +70,8 @@ pub fn declined_because(reason: &str) -> String {
 /// marv-rs's `recall` (after Marv #63), last so the specs before it keep their places, and always there (offering it
 /// only after a compaction would change the tool list mid-session: the prompt cache). marv-rs's `web_search` (#302)
 /// sits next to web_fetch, where the model reads the web tools together; the session offers both or neither.
-/// marv-rs's `wait` (#323) follows process, which starts what it mostly waits for; `notify` (#324) follows ask_user,
+/// marv-rs's `wait` (#323) follows process, which starts what it mostly waits for, and `wake_me` (#327) follows wait
+/// (the session drops it where the conversation isn't saved); `notify` (#324) follows ask_user,
 /// the other tool that reaches the person, and is offered only where the user configured a sink (the session drops
 /// it otherwise, as it drops process).
 /// marv-rs #319's `send_to_agent` comes after `recall`, last, for the same reason as `recall`.
@@ -92,6 +93,8 @@ pub fn builtin_tools() -> &'static [ToolRef] {
             Arc::new(crate::bash::Bash),
             Arc::new(crate::process::ProcessTool),
             Arc::new(crate::wait::Wait::default()),
+            // #327: after wait, the other way to come back to something that isn't ready.
+            Arc::new(crate::wake_me::WakeMe),
             Arc::new(crate::memory::Memory),
             Arc::new(crate::plan::Plan),
             Arc::new(crate::ask_user::AskUser),
@@ -929,6 +932,8 @@ mod tests {
                 "process",
                 // marv-rs (#323): after process.
                 "wait",
+                // marv-rs (#327): after wait.
+                "wake_me",
                 "memory",
                 "plan",
                 // marv-rs #305 and #303 (exit_plan: never in a session's specs, only plan mode adds it).
@@ -946,10 +951,10 @@ mod tests {
             ]
         );
         assert!(!tool_specs_for(false, true, true).iter().any(|s| s.name == "skill"));
-        assert_eq!(tool_specs_for(true, true, true).len(), 20);
+        assert_eq!(tool_specs_for(true, true, true).len(), 21);
         assert!(!tool_specs_for(true, true, true).iter().any(|s| s.name == "exit_plan"));
         assert!(!tool_specs_for(true, false, true).iter().any(|s| s.name == "plan"));
-        assert_eq!(tool_specs_for(true, false, true).len(), 19);
+        assert_eq!(tool_specs_for(true, false, true).len(), 20);
         // github only where it's offered (#47), the same values every time (cache).
         assert!(!tool_specs_for(true, true, false).iter().any(|s| s.name == "github"));
         assert_eq!(tool_specs_for(true, true, true), tool_specs_for(true, true, true));
@@ -1134,6 +1139,7 @@ mod tests {
             ("process", json!({"action": "list"})),
             ("process", json!({"action": "serve", "path": "dist"})),
             ("wait", json!({"conditions": [{"type": "port", "port": 3000}]})),
+            ("wake_me", json!({"in": "15m", "note": "n"})),
             ("memory", json!({"action": "add", "scope": "project", "text": "t"})),
             ("memory", json!({"action": "remove", "scope": "personal", "text": "t"})),
             ("plan", json!({"items": []})),

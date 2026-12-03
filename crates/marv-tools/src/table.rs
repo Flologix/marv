@@ -69,6 +69,7 @@ pub fn examples() -> Vec<Example> {
         ex("wait", json!({"conditions": [{"type": "command", "cmd": "curl -sf localhost:3000/health"}]})),
         ex("wait", json!({"conditions": [{"type": "http", "url": "https://example.com/"}]})),
         ex("wait", json!({"conditions": [{"type": "github_check", "pr": 12}]})),
+        ex("wake_me", json!({"in": "15m", "note": "Check CI on #12; merge if green."})),
         ex("memory", json!({"action": "add", "scope": "project", "text": "Tests run with cargo nextest."})),
         ex("memory", json!({"action": "remove", "scope": "project", "text": "nextest"})),
         ex("plan", json!({"items": [{"text": "Write the test", "status": "in_progress"}]})),

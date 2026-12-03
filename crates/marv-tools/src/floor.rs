@@ -23,10 +23,12 @@ use crate::types::{DynTool, ToolContext};
 /// changes it, with the user's approval); the plan and the background processes are the main agent's; `ask_user`
 /// (#305) reaches the person, whom a subagent can't, and so do `exit_plan` (#303), `secret_request` (#328) and
 /// `notify` (#324). `wait` (#323) waits on the main agent's processes and CI: a subagent's task is bounded, and it has
-/// neither. `send_to_agent` (#319) talks to the main agent's subagents, as `agent` starts them.
-pub const MAIN_AGENT_ONLY: [&str; 11] = [
+/// neither. `send_to_agent` (#319) talks to the main agent's subagents, as `agent` starts them. `wake_me` (#327)
+/// resumes the main conversation later; a subagent's task ends with its report.
+pub const MAIN_AGENT_ONLY: [&str; 12] = [
     "process",
     "wait",
+    "wake_me",
     "memory",
     "plan",
     "ask_user",

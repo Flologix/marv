@@ -30,6 +30,7 @@ approved and how its output is treated. A tool change shows up here as a diff.
 | `bash` | execute | project | workspace | yes | no |
 | `process` | execute | project | workspace | yes | no |
 | `wait` | execute | project | workspace | no | no |
+| `wake_me` | read | project | workspace | no | no |
 | `memory` | write | marv | authority | no | no |
 | `plan` | read | marv | authority | no | no |
 | `ask_user` | read | user | authority | no | no |
@@ -96,6 +97,7 @@ person approved ("always" on a tainted fetch) runs without asking, in a turn wit
 | `wait {"conditions":[{"cmd":"curl -sf localhost:3000/health","type":"command"}]}` | asks | asks | every time | every time | refused | no | project (workspace) | no | - |
 | `wait {"conditions":[{"type":"http","url":"https://example.com/"}]}` | asks | asks | every time | every time | refused | yes | web (outside) | no | - |
 | `wait {"conditions":[{"pr":12,"type":"github_check"}]}` | never | never | never | never | refused | no | github (outside) | no | github |
+| `wake_me {"in":"15m","note":"Check CI on #12; merge if green."}` | never | never | never | never | refused | no | project (workspace) | no | - |
 | `memory {"action":"add","scope":"project","text":"Tests run with cargo nextest."}` | asks | asks | every time | every time | refused | no | marv (authority) | yes | - |
 | `memory {"action":"remove","scope":"project","text":"nextest"}` | asks | asks | every time | every time | refused | no | marv (authority) | no | - |
 | `plan {"items":[{"status":"in_progress","text":"Write the test"}]}` | never | never | never | never | refused | no | marv (authority) | no | - |
