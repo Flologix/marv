@@ -8113,6 +8113,7 @@ mod turn_tests {
 
     /// A project with a stand-in `matplotlib.pyplot` (the project's folder comes first on the interpreter's path):
     /// one open figure, whose `savefig` writes a real PNG. No real matplotlib needed.
+    #[cfg(target_os = "linux")]
     fn fake_matplotlib(project: &Path) {
         use base64::Engine;
         let png = base64::engine::general_purpose::STANDARD.encode(crate::images::tests::png_with_text(4, 4));
@@ -8128,10 +8129,12 @@ mod turn_tests {
         .unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     fn python_call(code: &str) -> ToolCall {
         ToolCall { id: "py1".into(), name: "python".into(), arguments: serde_json::json!({"code": code}).to_string() }
     }
 
+    #[cfg(target_os = "linux")]
     fn has_python3() -> bool {
         std::process::Command::new("python3").arg("-c").arg("pass").output().is_ok_and(|o| o.status.success())
     }
@@ -8139,9 +8142,15 @@ mod turn_tests {
     /// A model that reads images gets the figure as an image after the call's result (the result names the file);
     /// a resumed conversation sends it again; the figure doesn't taint. A model that may not read images gets the path
     /// only. And `clear()` ends the interpreter.
+    ///
+    /// Linux only: on macOS Seatbelt can't bind the figures' folder yet (#152), so the interpreter saves no figures
+    /// there (the result says so) and there's nothing to route.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn python_figures_go_as_images_only_to_a_model_that_reads_them() {
-        if !has_python3() {
+        // Without a working sandbox a run asks like a sandbox-off bash command, and this test has no one to answer.
+        if !has_python3() || !marv_sandbox::Sandbox::from_env(true).active() {
+            eprintln!("skipped: needs python3 and a working sandbox");
             return;
         }
         for vision in [Some(true), None] {
