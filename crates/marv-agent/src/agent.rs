@@ -552,6 +552,10 @@ pub struct ToolRun {
     /// Display-only payload the loop never reads (marv-tools' `DiffShown`); the UI downcasts it.
     /// Never sent to the model.
     pub display: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    /// #321: the python tool's figures, as images for a model that reads them (the session decides, and checks and
+    /// re-encodes them). The loop sends them after the step's results, in a user turn of Marv's ([`figures_note`]):
+    /// a tool result carries text only on every wire.
+    pub images: Vec<marv_core::ImagePart>,
 }
 
 impl ToolRun {
@@ -567,8 +571,15 @@ impl ToolRun {
             door: None,
             invalid: None,
             display: None,
+            images: Vec::new(),
         }
     }
+}
+
+/// #321: what goes with the figures a step's python calls drew (the images follow it in the same user turn).
+pub fn figures_note(images: &[marv_core::ImagePart]) -> String {
+    let names: Vec<&str> = images.iter().map(|i| i.name.as_str()).collect();
+    format!("Marv: the figures your python call drew, attached as images: {}.", names.join(", "))
 }
 
 /// How the loop runs tools. Implemented by `marv-session` (wrapping marv-tools' `run_tool` with
@@ -636,6 +647,8 @@ pub enum NoteKind {
     AnswerCheckpoint,
     /// A background subagent's report (#319, [`crate::background`]).
     BackgroundAgent,
+    /// [`figures_note`] (#321): the python tool's figures went to the model as images.
+    Figures,
 }
 
 impl NoteKind {
@@ -655,6 +668,7 @@ impl NoteKind {
             Self::AfterStep => "after_step",
             Self::AnswerCheckpoint => "answer_checkpoint",
             Self::BackgroundAgent => "background_agent",
+            Self::Figures => "figures",
         }
     }
 }
@@ -1480,7 +1494,18 @@ impl LoopState {
                 self.phase = Phase::AfterStep(runs);
             }
             Phase::Overflow(message, wrap_up) => self.overflow(message, wrap_up).await,
-            Phase::AfterStep(runs) => {
+            Phase::AfterStep(mut runs) => {
+                // #321: the step's figures, after every result and before the checks' note (which merges into it).
+                let images: Vec<marv_core::ImagePart> = runs.iter_mut().flat_map(|r| std::mem::take(&mut r.images)).collect();
+                if !images.is_empty() {
+                    let note = figures_note(&images);
+                    crate::compact::push_user_with(
+                        &mut self.options.history.lock().unwrap_or_else(|e| e.into_inner()),
+                        &note,
+                        images,
+                    );
+                    self.emit(LoopEvent::Note { kind: NoteKind::Figures, text: note });
+                }
                 self.quiet_calls += runs.len() as u32;
                 self.checkpoint_done |= runs.iter().any(|r| !r.changed.is_empty());
                 if let Some(after_step) = self.options.after_step.clone() {
@@ -3660,6 +3685,41 @@ mod tests {
         });
         collect(options(provider.clone(), &history(vec![user("go")]), FakeRunner { run: with_diff, parallel: |_| false })).await;
         assert!(!format!("{:?}", provider.requests()[1].0).contains("SECRET"));
+    }
+
+    /// #321: a tool's images go after every result of the step, in one user turn of Marv's with the checks' note.
+    #[tokio::test]
+    async fn a_steps_figures_follow_its_results_in_one_user_turn() {
+        let provider = Arc::new(ScriptedProvider::new(vec![use_tools(&[call("c1", "a.ts"), call("c2", "b.ts")]), say("Done.")]));
+        let image = marv_core::ImagePart {
+            media_type: "image/png".into(),
+            name: "figure-1.png".into(),
+            sha256: "0".repeat(64),
+            width: 2,
+            height: 2,
+            bytes: 3,
+            data: Arc::from("AAAA"),
+        };
+        let drawn = image.clone();
+        let with_figure: RunFn = Arc::new(move |c, cancel| {
+            let drawn = drawn.clone();
+            Box::pin(async move {
+                let run = fake_tool()(c.clone(), cancel).await?;
+                Ok(ToolRun { images: if c.id == "c1" { vec![drawn] } else { vec![] }, ..run })
+            })
+        });
+        collect(AgentOptions {
+            after_step: after_step(|_| Some("checks: fine".into())),
+            ..options(provider.clone(), &history(vec![user("go")]), FakeRunner { run: with_figure, parallel: |_| false })
+        })
+        .await;
+        let sent = &provider.requests()[1].0;
+        let tail: Vec<&ChatTurn> = sent.iter().rev().take(3).rev().collect();
+        assert!(matches!(tail[0], ChatTurn::Tool { call_id, .. } if call_id == "c1"));
+        assert!(matches!(tail[1], ChatTurn::Tool { call_id, .. } if call_id == "c2"));
+        let ChatTurn::User { text, images } = tail[2] else { panic!("{tail:?}") };
+        assert_eq!(images, &vec![image.clone()]);
+        assert!(text.starts_with(&figures_note(&[image])) && text.ends_with("checks: fine"), "{text}");
     }
 
     // after_step.

@@ -177,3 +177,19 @@ fn other_signals_that_would_end_the_guard_are_passed_on_too() {
         assert_eq!(status.code(), Some(code), "{signal}");
     }
 }
+
+/// The command gets the environment the guard was given and nothing CoreFoundation adds to the guard's own when it
+/// loads on macOS (`__CF_USER_TEXT_ENCODING`, #329): here the variable comes from outside, as CF would put it.
+#[test]
+fn the_command_doesnt_get_corefoundations_variable() {
+    let out = guard(&["/usr/bin/env"])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("__CF_USER_TEXT_ENCODING", "0x1F5:0:0")
+        .env("KEPT", "yes")
+        .output()
+        .unwrap();
+    let env = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && env.contains("KEPT=yes"), "{env}");
+    assert!(!env.contains("__CF_USER_TEXT_ENCODING"), "{env}");
+}

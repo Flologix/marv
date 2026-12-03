@@ -17,10 +17,12 @@ marv-core = { path = "crates/marv-core" }
 marv-fs = { path = "crates/marv-fs" }
 marv-provider = { path = "crates/marv-provider" }
 marv-agent = { path = "crates/marv-agent" }
-marv-tools = { path = "crates/marv-tools" }
+# Without default features: the `codemod` tool (#326, ~8 MB of grammars) is on by default only through marv-cli's
+# own default feature, so `cargo build -p marv-cli --no-default-features` leaves it out.
+marv-tools = { path = "crates/marv-tools", default-features = false }
 marv-sandbox = { path = "crates/marv-sandbox" }
 marv-mcp = { path = "crates/marv-mcp" }
-marv-session = { path = "crates/marv-session" }
+marv-session = { path = "crates/marv-session", default-features = false }
 marv-mesh = { path = "crates/marv-mesh" }
 marv-tui = { path = "crates/marv-tui" }
 

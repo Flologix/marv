@@ -849,7 +849,7 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
     let refused;
     (o.hooks, refused) = marv_session::hooks::session_start_hooks(&root, &user_config, file.as_ref());
     // Lifecycle hooks (#304): the same file, the same rule. They run in `-p` too (stop, preToolUse, …).
-    o.event_hooks = marv_session::hooks::event_hooks(file.as_ref());
+    o.event_hooks = marv_session::hooks::event_hooks(&user_config, file.as_ref());
     if let Some(refused) = refused {
         eprintln!("marv: {refused}");
     }

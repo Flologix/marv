@@ -181,6 +181,8 @@ pub enum CommandAction {
     Plan {
         manage: bool,
     },
+    /// `/plugin …` (#313): the client runs it (`crate::plugins`); `add` shows the plugin and asks first.
+    Plugin(crate::plugins::PluginCommand),
     /// The user ran a skill: `/<name> <args>`.
     Skill {
         name: String,
@@ -390,6 +392,15 @@ pub fn commands() -> &'static [Command] {
                     ["add", set] => CommandAction::AddSkills { set: Some(set.to_string()), force },
                     _ => error("Usage: /skills, or /skills add <set> [--force] (/skills add lists the sets)"),
                 }
+            },
+        },
+        Command {
+            name: "plugin",
+            while_busy: true,
+            description: "Installed plugins: skills, commands, agents, hooks and MCP servers in one package (/plugin add, remove, enable, disable, marketplace)",
+            run: |args, _| match crate::plugins::parse_command(args) {
+                Some(command) => CommandAction::Plugin(command),
+                None => error(crate::plugins::USAGE),
             },
         },
         Command {
@@ -1423,6 +1434,7 @@ fn skills_text(skills: &[LoadedSkill], problems: &[String]) -> String {
                         (Some(link), _) => format!(" *(personal: {})*", printable(link)),
                         (None, SkillSource::Personal) => " *(personal)*".to_string(),
                         (None, SkillSource::Project) => String::new(),
+                        (None, SkillSource::Plugin) => " *(plugin)*".to_string(),
                     };
                     format!("- `/{}`: {}{note}", s.skill.name, printable(&s.skill.description))
                 })
@@ -1538,6 +1550,20 @@ mod tests {
             let CommandAction::Print { text, is_error: true, .. } = run_command("/style poems", ctx) else { panic!() };
             assert!(text.contains("no output style named \"poems\""), "{text}");
             assert!(commands().iter().find(|c| c.name == "style").unwrap().while_busy);
+        });
+    }
+
+    /// #313: `/plugin` parses to an action the client runs.
+    #[test]
+    fn plugin_parses_its_subcommands() {
+        use crate::plugins::PluginCommand;
+        with(|ctx| {
+            assert_eq!(run_command("/plugin", ctx), CommandAction::Plugin(PluginCommand::List));
+            assert_eq!(
+                run_command("/plugin add kit@tools", ctx),
+                CommandAction::Plugin(PluginCommand::Add { source: "kit@tools".into(), yes: false })
+            );
+            assert!(matches!(run_command("/plugin frobnicate", ctx), CommandAction::Print { is_error: true, .. }));
         });
     }
 
