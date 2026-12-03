@@ -35,6 +35,8 @@ pub const TOOLCHAINS: &[&str] = &[
     ".config/git",
     // Personal skills, so their scripts can run (the rest of ~/.marv, with the API key, stays hidden).
     ".marv/skills",
+    // Installed plugins (#313): their skills' scripts, the same way.
+    ".marv/plugins",
 ];
 
 /// Desktop and app settings and state, shown again read-only (bubblewrap) when the project is the home folder (or

@@ -25,6 +25,7 @@ mod cli;
 mod headless;
 mod mesh_cmd;
 mod plan;
+mod plugin_cmd;
 mod signals;
 mod tui;
 mod update;
@@ -162,6 +163,7 @@ async fn run_mode(cli: Cli, mode: Mode, quit: signals::Quit) -> i32 {
                 }
             }
         }
+        Mode::Plugin(command) => plugin_cmd::run(command).await,
         Mode::MeshWire { spec } => mesh_cmd::wire(&spec).await,
         Mode::MeshPlug { session, name } => mesh_cmd::plug(&session, name.as_deref()).await,
         // A person is at the TUI to approve each command; this flag would answer for them.

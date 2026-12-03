@@ -248,9 +248,12 @@ pub fn sandbox_args(opts: &SandboxOptions, fs: &dyn FsProbe) -> Result<Vec<OsStr
         && (home_shown || !real.starts_with(&real_home))
     {
         args.extend(["--tmpfs".into(), real.clone().into_os_string()]);
-        let skills = real.join("skills");
-        if !home_shown && fs.entry_kind(&skills) == Some(EntryKind::Dir) {
-            args.extend(["--ro-bind".into(), skills.clone().into_os_string(), skills.into_os_string()]);
+        // Personal skills and installed plugins (#313), read-only, so their scripts can run.
+        for shown in ["skills", "plugins"] {
+            let dir = real.join(shown);
+            if !home_shown && fs.entry_kind(&dir) == Some(EntryKind::Dir) {
+                args.extend(["--ro-bind".into(), dir.clone().into_os_string(), dir.into_os_string()]);
+            }
         }
         config_hidden = Some(real);
     }
@@ -1206,11 +1209,17 @@ mod tests {
 
     #[test]
     fn a_config_folder_outside_the_home_is_hidden_with_its_skills_shown() {
-        let fs = Fake::listed(&[("/srv/marv-config", &[("config.json", F), ("skills", Dir)]), ("/home/me", &[])]);
+        let fs = Fake::listed(&[
+            ("/srv/marv-config", &[("config.json", F), ("skills", Dir), ("plugins", Dir), ("plugins.json", F)]),
+            ("/home/me", &[]),
+        ]);
         let args = joined(&SandboxOptions { config_dir: Some("/srv/marv-config".into()), ..base() }, &fs);
         let hidden = last(&args, "--tmpfs /srv/marv-config");
         assert!(hidden > last(&args, "--bind /home/me/proj"), "{args}");
         assert!(last(&args, "--ro-bind /srv/marv-config/skills /srv/marv-config/skills") > hidden, "{args}");
+        // #313: installed plugins too, read-only; never plugins.json.
+        assert!(last(&args, "--ro-bind /srv/marv-config/plugins /srv/marv-config/plugins") > hidden, "{args}");
+        assert!(!args.contains("plugins.json"), "{args}");
         // Never one that holds the project.
         let args = joined(&SandboxOptions { config_dir: Some("/home/me".into()), ..base() }, &fs);
         assert_eq!(args.matches("--tmpfs /home/me ").count(), 1, "only the stand-in: {args}");

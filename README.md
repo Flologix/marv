@@ -25,6 +25,7 @@ Marv is written in Rust and ships as one static binary. Nothing else runs it: no
 - **Screenshots and images.** ctrl+v pastes an image from the clipboard (`wl-paste`, `xclip`, or `pngpaste`/`osascript` on macOS); drag an image file onto the terminal, type its path or `@shot.png`, or use `/image <path>`; `marv -p --image shot.png` in scripts. It shows in the prompt as `[image: shot.png, 120 KB]` (Backspace removes it). A model that reads images sees it; for one that can't, set `"imageModel"` to a model that can and it describes the image instead (`"images": "describe"` always does that). PNG, JPEG, WebP or GIF up to 20 MB; Marv strips its metadata and scales it to 1568 px. An image counts as outside content: from then on, anything that could send data out asks.
 - **Output styles: not just code.** `/style general` turns Marv into a research and writing agent: it answers first, cites its sources with links, writes documents you can open, and stops assuming there's a repository to test. `/style explain` teaches as it works, saying why and adding short insights. Write your own as Markdown in `~/.marv/styles/` or `.marv/styles/` (Claude Code's output-style format); `"style"` in the config or `marv -p --style` picks one at start. See [Output styles](#output-styles).
 - **Skills.** Drop a `SKILL.md` into `.marv/skills/` (or `~/.marv/skills/`) and Marv loads it when a task matches, or run it yourself with `/<skill-name>`.
+- **Plugins.** `marv plugin add <folder | git URL | owner/repo | plugin@marketplace>` (or `/plugin add`) installs skills, slash commands, agent types, hooks and MCP servers as one package, in Claude Code's plugin format, so its plugins install as they are. Everything a plugin adds is shown first, hooks and MCP servers command by command, and installing asks; a git plugin is pinned to the commit it was installed at. `marv plugin marketplace add <git URL>` adds a catalog to install from (see [Plugins](#plugins)).
 - **PDFs and office files.** `read_file` reads a PDF page by page (`pages: "1-5"`), and the text of Word, Excel, PowerPoint, OpenDocument files and Jupyter notebooks; `notebook_edit` replaces, inserts or deletes a notebook cell. To make them, `marv skills add docs` adds skills that write `.docx`, `.xlsx`, `.pptx` and `.pdf` files with Python in the sandbox.
 - **GitHub with your `gh` login.** If you use the GitHub CLI, Marv runs it for you, outside the sandbox: reading PRs, CI runs and issues just works, anything that changes GitHub asks first, and `gh auth` and friends never run. See [Connect GitHub](#connect-github).
 - **Subagents.** Marv can hand a task to a fresh agent with its own context, which reports back when it's done, so the files it read don't fill up the conversation. Several can run in parallel, each in its own git worktree if they change files. Marv starts them on its own when a request branches off (a side question mid-task, several separate asks), and can run one in the background and keep working: its report arrives at Marv's next step, or with your next message, and a line above the prompt shows each one running. Marv can ask a finished one a follow-up (`send_to_agent`) without starting over. Click one to watch its own transcript live. Agent types are Markdown files, compatible with Claude Code's.
@@ -216,6 +217,7 @@ Sandboxed reads, edits and test runs go ahead on their own; a commit, the networ
 | `/processes` | List the background processes Marv started (dev servers, watchers); `/processes stop <name>` stops one |
 | `/good`, `/bad` | Rate the last turn, with an optional note (`/bad edited the wrong file`) |
 | `/label` | Tag the last turn (`/label refactor, tests`) |
+| `/plugin` | List installed plugins; `/plugin add <folder \| git URL \| owner/repo \| plugin@marketplace>` installs one (shown first, then asked), `/plugin remove\|enable\|disable <name>`, `/plugin marketplace add\|list\|remove`. Changes take effect at the next start |
 | `/mcp` | Show MCP servers and their tools; `/mcp add <package \| URL \| repo>` adds one, `/mcp search <words>` finds one, `/mcp remove <name>` takes yours out, `/mcp trust` starts the project's, `/mcp login <name>` logs in to a remote server (OAuth), `/mcp logout <name>` forgets the login |
 | `/undo` | Show what the last turn changed and, on a yes, put those files back; again for the turn before ([Undo](#undo)) |
 | `/rewind` | Go back to one of your earlier messages: the conversation, the files, or both, then edit the message (also Esc Esc at an empty prompt; [Rewind](#rewind)) |
@@ -312,6 +314,20 @@ description: How to write release notes for this project. Use when asked for rel
 Put it in `.marv/skills/<name>/` (this project) or `~/.marv/skills/<name>/` (all projects). Only each skill's name and description go into the system prompt; Marv loads the full instructions when a request matches. A skill folder can also hold scripts and reference files. Write descriptions that name the task and when to use it: that's how the model decides.
 
 Marv comes with one set of skills you can add: `marv skills add docs` (or `/skills add docs`) puts `docx`, `xlsx`, `pptx` and `pdf` into `~/.marv/skills/`. Each has a short Python helper that runs in the sandbox (python-docx, openpyxl, python-pptx, reportlab) and says how to install the library if it's missing (that needs the network, so you're asked). They load the next time Marv starts. Reading those files needs none of this: `read_file` does it.
+
+## Plugins
+
+A plugin bundles skills, slash commands, agent types, hooks and MCP servers in one folder or git repository, in Claude Code's layout (`.claude-plugin/plugin.json`, `skills/`, `commands/`, `agents/`, `hooks/hooks.json`, `.mcp.json`), so Claude Code plugins install as they are:
+
+```sh
+marv plugin add ./my-plugin                      # a folder
+marv plugin add https://github.com/me/kit.git#v1 # git, pinned to a branch, tag or commit
+marv plugin marketplace add owner/marketplace    # a catalog (.claude-plugin/marketplace.json)
+marv plugin add kit@marketplace
+marv plugin list                                 # also rm, enable, disable
+```
+
+Before anything is written, Marv shows everything the plugin adds. Hooks and MCP servers are listed command by command, since they run outside the sandbox as you. A terminal asks; in a script, a plugin with hooks or MCP servers needs `--yes`. Fetching from git says what it fetches. Plugins live in `~/.marv/plugins/` (listed in `~/.marv/plugins.json`) and load at the next start. If an installed plugin's files change afterwards, nothing of it loads until you add it again. A personal or project skill or agent with the same name wins over a plugin's. Projects can't add plugins.
 
 ## MCP servers
 
@@ -535,6 +551,7 @@ The radio is a live channel between your Marvs on this machine. It's **off unles
 | `.marv/checks/` | The project's checks, run after the model's edits ([Checks](#checks)) |
 | `~/.marv/mcp.json`, `.mcp.json` | MCP servers: yours, and the project's (`{"mcpServers": {"name": {"command": …} or {"type": "http", "url": …}}}`) |
 | `~/.marv/mcp-trust.json` | Which project MCP servers you've trusted |
+| `~/.marv/plugins/`, `~/.marv/plugins.json` | Installed plugins, and which are on, where they came from and the commit they're pinned to |
 | `~/.marv/mcp-tokens.json` | MCP logins: OAuth clients and tokens, private (0600) |
 | `~/.marv/checkpoints/<project>/` | `/undo`'s snapshots for a project that isn't a git repository (in a repository they're under `refs/marv/checkpoints/`) |
 | `~/.marv/worktrees/<project>/` | Subagents' worktrees while they run (removed when each finishes; its branch stays) |

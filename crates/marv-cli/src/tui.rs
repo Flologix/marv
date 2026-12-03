@@ -849,8 +849,10 @@ fn url_host(url: &str) -> String {
 /// The MCP manager, as startup makes it: always (so `/mcp add` can start the first server), starting in the
 /// background. The config's problems are for the startup notice.
 pub fn start_mcp(root: &Path, home: &Path, config_dir: &Path, env: &Env) -> (McpHandle, Vec<String>) {
-    let loaded =
+    let mut loaded =
         marv_mcp::config::load_mcp_config(root, config_dir, env, marv_mcp::config::Include { personal: true, project: true });
+    // #313: installed plugins' servers, after the person's own.
+    marv_session::plugins::merge_mcp(&mut loaded, marv_session::plugins::load_mcp(config_dir, root, env));
     let mcp = marv_mcp::manager::McpManager::new(
         loaded.servers,
         marv_mcp::manager::ManagerOptions {
@@ -1479,7 +1481,7 @@ impl Bridge {
         let hooks_refused;
         (init.hooks, hooks_refused) = marv_session::hooks::session_start_hooks(&s.root, &s.store.path, s.file.as_ref());
         // Lifecycle hooks (#304): the same file, the same rule.
-        init.event_hooks = Arc::new(marv_session::hooks::event_hooks(s.file.as_ref()));
+        init.event_hooks = Arc::new(marv_session::hooks::event_hooks(&s.store.path, s.file.as_ref()));
         let on_warning = tx.clone();
         // The model's info arrived (its context window): the status bar is asked again via `status_info`, below.
         // Through `emit`, so a status line command (#312) hears of it too (a process started or ended).
@@ -2723,6 +2725,7 @@ impl Bridge {
                 Err(why) => self.emit(system(why, true)),
             },
             CommandAction::McpAdd { args } => self.add_mcp(&args).await,
+            CommandAction::Plugin(command) => self.plugin(command).await,
             CommandAction::McpSearch { words } => self.find_mcp(&words).await,
             CommandAction::McpRemove { name } => self.remove_mcp(&name).await,
             CommandAction::McpLogin { server } => self.login_mcp(&server).await,
@@ -3146,6 +3149,43 @@ impl Bridge {
                 self.emit(system(lines.join("\n"), failed));
             }
             Err(e) => self.emit(system(format!("Couldn't trust the servers: {e}"), true)),
+        }
+    }
+
+    /// /plugin (#313). `add`: the plugin is copied (or cloned) and read first, then shown in one approval with
+    /// everything it adds; on a yes that exact copy is installed. Nothing of it loads before the next start (the
+    /// system prompt and tool list stay as they are).
+    async fn plugin(&self, command: marv_session::plugins::PluginCommand) {
+        use marv_session::plugins::{self, PluginCommand};
+        let result = match command {
+            PluginCommand::Add { source, .. } => {
+                let label = format!("Looking up {}…", printable(&source));
+                let prepared = self
+                    .busy_with(label, async |_cancel: CancellationToken| {
+                        plugins::prepare(&self.config_dir, &source, &self.root, &|text| self.emit(system(text, false))).await
+                    })
+                    .await;
+                match prepared {
+                    Err(e) => Err(format!("Couldn't add the plugin: {e}")),
+                    Ok(prepared) => {
+                        let request = plugins::add_request(&prepared);
+                        let asked = marv_tools::Approver::approve(&TuiApprover(self.activity.clone()), request).await;
+                        if asked == marv_tools::Decision::Yes {
+                            plugins::install(&self.config_dir, prepared).await
+                        } else {
+                            Ok(format!("Not installed: {}.", prepared.name()))
+                        }
+                    }
+                }
+            }
+            other => {
+                let say = |text: String| self.emit(system(text, false));
+                plugins::run(&self.config_dir, &other, &self.root, &say).await
+            }
+        };
+        match result {
+            Ok(text) => self.emit(UiEvent::Message(view::Message { markdown: true, ..message(Role::System, text) })),
+            Err(text) => self.emit(system(text, true)),
         }
     }
 
