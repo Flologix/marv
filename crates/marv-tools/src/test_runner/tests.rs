@@ -145,8 +145,9 @@ fn the_report_is_taken_from_between_its_markers() {
 
 /// A fake `go test -json`: TestA passes, TestB fails every time, TestC fails once and passes when run again, and once
 /// TestB is run alone (after "the fix") it passes.
-const FAKE_GO: &str = r#"pass() { echo "{\"Action\":\"pass\",\"Package\":\"m\",\"Test\":\"$1\"}"; }
-fail() { echo "{\"Action\":\"output\",\"Package\":\"m\",\"Test\":\"$1\",\"Output\":\"    m_test.go:$2: $3\\n\"}"; echo "{\"Action\":\"fail\",\"Package\":\"m\",\"Test\":\"$1\"}"; }
+/// It uses printf, not echo: dash's and macOS sh's echo would turn the JSON's `\\n` into a real newline.
+const FAKE_GO: &str = r#"pass() { printf '%s\n' "{\"Action\":\"pass\",\"Package\":\"m\",\"Test\":\"$1\"}"; }
+fail() { printf '%s\n' "{\"Action\":\"output\",\"Package\":\"m\",\"Test\":\"$1\",\"Output\":\"    m_test.go:$2: $3\\n\"}"; printf '%s\n' "{\"Action\":\"fail\",\"Package\":\"m\",\"Test\":\"$1\"}"; }
 case "$*" in
   *TestC*) fail TestB 7 "got 1, want 2"; pass TestC; exit 1 ;;
   *-run*) pass TestB; exit 0 ;;
