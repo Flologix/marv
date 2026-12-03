@@ -110,11 +110,8 @@ fn a_web_page_or_a_foreign_host_is_refused() {
 fn a_reachable_address_needs_allow_remote() {
     let dir = TempDir::new("serve-bind");
     for host in ["0.0.0.0", "::"] {
-        let mut child = command(&dir, &["--host", host, "--port", "0"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child =
+            command(&dir, &["--host", host, "--port", "0"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         // Refused, it exits at once; listening, it would run until killed.
         let until = std::time::Instant::now() + Duration::from_secs(20);
         let status = loop {

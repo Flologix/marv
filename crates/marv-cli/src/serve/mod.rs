@@ -173,6 +173,9 @@ async fn close(served: &Served) {
     served.live.closed.cancel();
 }
 
+/// A response sent instead of going on (boxed: a `Response` is too big to be a cheap `Err`).
+type Refusal = Box<Response<Body>>;
+
 fn full(status: StatusCode, body: Value) -> Response<Body> {
     let mut response = Response::new(Full::new(Bytes::from(body.to_string())).boxed());
     *response.status_mut() = status;
@@ -224,13 +227,13 @@ async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Result<Response<
     Ok(response)
 }
 
-async fn read_json<T: for<'de> Deserialize<'de>>(req: Request<Incoming>) -> Result<T, Response<Body>> {
+async fn read_json<T: for<'de> Deserialize<'de>>(req: Request<Incoming>) -> Result<T, Refusal> {
     let bytes = match Limited::new(req.into_body(), MAX_BODY).collect().await {
         Ok(collected) => collected.to_bytes(),
-        Err(_) => return Err(error(StatusCode::PAYLOAD_TOO_LARGE, "The request body is too large (1 MiB at most).")),
+        Err(_) => return Err(Box::new(error(StatusCode::PAYLOAD_TOO_LARGE, "The request body is too large (1 MiB at most)."))),
     };
     let bytes = if bytes.is_empty() { Bytes::from_static(b"{}") } else { bytes };
-    serde_json::from_slice(&bytes).map_err(|e| error(StatusCode::BAD_REQUEST, &format!("Not the JSON expected: {e}")))
+    serde_json::from_slice(&bytes).map_err(|e| Box::new(error(StatusCode::BAD_REQUEST, &format!("Not the JSON expected: {e}"))))
 }
 
 /// `a=1&b=2`, percent-decoded.
@@ -274,7 +277,7 @@ async fn route(server: &Arc<Server>, req: Request<Incoming>) -> Response<Body> {
         }
         (&Method::POST, ["sessions"]) => match read_json::<CreateBody>(req).await {
             Ok(body) => create(server, body).await,
-            Err(r) => r,
+            Err(r) => *r,
         },
         (&Method::GET, ["sessions", "saved"]) => saved(server, query(&req).get("cwd")).await,
         (_, ["sessions", id, rest @ ..]) => {
@@ -312,7 +315,7 @@ async fn session_route(
             }
             match read_json::<Message>(req).await {
                 Ok(m) => send(served, m.text),
-                Err(r) => r,
+                Err(r) => *r,
             }
         }
         (&Method::POST, ["interrupt"]) => {
@@ -342,7 +345,7 @@ async fn session_route(
             }
             match read_json::<Answer>(req).await {
                 Ok(a) => answered(served.live.answer_approval(id, a.decision.trim(), a.reason.as_deref())),
-                Err(r) => r,
+                Err(r) => *r,
             }
         }
         (&Method::POST, ["questions", id]) => {
@@ -356,7 +359,7 @@ async fn session_route(
                 Ok(Answer { dismiss: true, .. }) => answered(served.live.answer_question(id, None)),
                 Ok(Answer { answers: Some(answers), .. }) => answered(served.live.answer_question(id, Some(answers))),
                 Ok(_) => error(StatusCode::BAD_REQUEST, "Send \"answers\" (one list per question) or \"dismiss\": true."),
-                Err(r) => r,
+                Err(r) => *r,
             }
         }
         _ => error(StatusCode::NOT_FOUND, "No such endpoint (see docs/SERVE.md)."),
@@ -397,19 +400,19 @@ struct CreateBody {
     mode: Option<String>,
 }
 
-fn project_dir(server: &Server, cwd: Option<&String>) -> Result<PathBuf, Response<Body>> {
+fn project_dir(server: &Server, cwd: Option<&String>) -> Result<PathBuf, Refusal> {
     let dir = match cwd {
         None => server.default_cwd.clone(),
         Some(given) if std::path::Path::new(given).is_absolute() => PathBuf::from(given),
-        Some(_) => return Err(error(StatusCode::BAD_REQUEST, "\"cwd\" must be an absolute path.")),
+        Some(_) => return Err(Box::new(error(StatusCode::BAD_REQUEST, "\"cwd\" must be an absolute path."))),
     };
-    dir.canonicalize().map_err(|e| error(StatusCode::BAD_REQUEST, &format!("\"cwd\": {e}")))
+    dir.canonicalize().map_err(|e| Box::new(error(StatusCode::BAD_REQUEST, &format!("\"cwd\": {e}"))))
 }
 
 async fn saved(server: &Server, cwd: Option<&String>) -> Response<Body> {
     let dir = match project_dir(server, cwd) {
         Ok(dir) => dir,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
     let env: marv_session::config::Env = std::env::vars().collect();
     let config_dir = marv_session::config::default_config_dir(&env, &marv_session::paths::home_dir());
@@ -426,7 +429,7 @@ async fn saved(server: &Server, cwd: Option<&String>) -> Response<Body> {
 async fn create(server: &Arc<Server>, body: CreateBody) -> Response<Body> {
     let cwd = match project_dir(server, body.cwd.as_ref()) {
         Ok(dir) => dir,
-        Err(r) => return r,
+        Err(r) => return *r,
     };
     let mode = match body.mode.as_deref().map(|m| (m, marv_session::session::SessionMode::parse(m))) {
         None => marv_session::session::SessionMode::Default,
