@@ -14,9 +14,9 @@
 //!   every time (`once`). Everything else (snapshot, screenshot, console, network, scroll, close) never asks.
 //! - **Provenance**: every result is the page's text (`Provenance::Web`): fenced, and it taints the conversation,
 //!   exactly like web_fetch, whoever's server it came from.
-//! - **Screenshots** go to the model as an image after the step's results (`ToolOutput::image`, which the session
-//!   checks, re-encodes and routes like a pasted image, and which taints as images do); also saved as a file in the
-//!   browser's folder.
+//! - **Screenshots** are saved as PNG files beside the browser's folder (where its sandbox can't write) and handed on as
+//!   `ToolOutput::figures`, the python tool's route (#321): the session sends them as images to a model that reads
+//!   them, after the step's results, and, the page being outside content, taints the conversation as an image.
 //! - The default way to see is `snapshot` (text, with refs); `open` and every action answer with a snapshot of the
 //!   page after it (cut at [`AFTER_ACTION_CHARS`]), and a count of new console errors.
 
@@ -271,6 +271,28 @@ async fn page_answer(running: &Running, done: &str, limit: usize) -> Result<Tool
     Ok(ToolOutput::ok(format!("{done}\nPage: {heading}\n\n{text}{errors}"), done.trim_end_matches('.').to_string()))
 }
 
+/// Where screenshots go: next to the browser's folder, not in it. The browser's sandbox can write its own folder, so a
+/// link planted there could make this write land elsewhere; this one it can't reach. Never through a link either way.
+pub fn screenshots_dir(running: &Running) -> PathBuf {
+    running.folder.with_file_name("browser-screenshots")
+}
+
+fn save_screenshot(running: &Running, n: u32, png: &[u8]) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let dir = screenshots_dir(running);
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+    let file = dir.join(format!("{}-{n}.png", std::process::id()));
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+        .open(&file)?;
+    out.write_all(png)?;
+    Ok(file)
+}
+
 fn need<'a>(value: &'a Option<String>, field: &str, action: &str) -> Result<&'a str, String> {
     value.as_deref().filter(|v| !v.trim().is_empty()).ok_or_else(|| format!("{field}: {action} needs {field}."))
 }
@@ -494,11 +516,8 @@ impl Tool for Browser {
                 let full = input.full_page.unwrap_or(false);
                 let (png, cut) = page::screenshot(&running, element, full).await.map_err(fail)?;
                 let n = running.shots.fetch_add(1, Ordering::Relaxed) + 1;
-                let file = running.folder.join("screenshots").join(format!("{n}.png"));
-                let saved = match std::fs::write(&file, &png) {
-                    Ok(()) => format!(" Saved as {}.", file.display()),
-                    Err(_) => String::new(),
-                };
+                let file = save_screenshot(&running, n, &png)
+                    .map_err(|e| ToolError::new(format!("Couldn't save the screenshot: {e}")))?;
                 let (_, url) = page::location(&running).await;
                 let what = match (element, full) {
                     (Some(e), _) => format!("element {e}"),
@@ -506,8 +525,9 @@ impl Tool for Browser {
                     (None, true) => "the whole page".into(),
                     (None, false) => "the view".into(),
                 };
-                let mut out = ToolOutput::ok(format!("Screenshot of {what} at {url}.{saved} The image follows."), "screenshot");
-                out.image = Some(png);
+                let mut out =
+                    ToolOutput::ok(format!("Screenshot of {what} at {url}, saved as {}.", file.display()), "screenshot");
+                out.figures = vec![file];
                 Ok(out)
             }
             BrowserAction::Console => {

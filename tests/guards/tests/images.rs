@@ -4,7 +4,7 @@
 
 use futures::StreamExt;
 use marv_core::{ChatTurn, ImagePart, Provenance};
-use marv_guards::{Scripted, TempDir, say, tool_call, use_tools};
+use marv_guards::{Scripted, TempDir, png, say, tool_call, use_tools};
 use marv_session::images::{ImagesSetting, prepare};
 use serde_json::json;
 
@@ -15,62 +15,6 @@ use serde_json::json;
 #[test]
 fn an_image_taints() {
     assert!(Provenance::Image.taints());
-}
-
-// ---- a PNG made by hand (the guards don't link an image encoder) ----
-
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            crc = if crc & 1 == 1 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
-        }
-    }
-    !crc
-}
-
-fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
-    let mut out = (data.len() as u32).to_be_bytes().to_vec();
-    let mut body = kind.to_vec();
-    body.extend_from_slice(data);
-    out.extend_from_slice(&body);
-    out.extend_from_slice(&crc32(&body).to_be_bytes());
-    out
-}
-
-/// An RGBA PNG of `w`×`h` pixels, its IHDR claiming `claimed` (a lying header), with a `tEXt` chunk holding `text`.
-fn png(w: u32, h: u32, claimed: (u32, u32), text: &str) -> Vec<u8> {
-    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
-    let mut ihdr = claimed.0.to_be_bytes().to_vec();
-    ihdr.extend_from_slice(&claimed.1.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
-    out.extend(chunk(b"IHDR", &ihdr));
-    out.extend(chunk(b"tEXt", format!("Comment\0{text}").as_bytes()));
-    let mut raw = Vec::new();
-    for _ in 0..h {
-        raw.push(0);
-        raw.extend(std::iter::repeat_n(0x80u8, w as usize * 4));
-    }
-    // zlib with stored (uncompressed) deflate blocks.
-    let mut zlib = vec![0x78, 0x01];
-    let blocks: Vec<&[u8]> = raw.chunks(65_535).collect();
-    for (i, block) in blocks.iter().enumerate() {
-        zlib.push(u8::from(i + 1 == blocks.len()));
-        let len = block.len() as u16;
-        zlib.extend_from_slice(&len.to_le_bytes());
-        zlib.extend_from_slice(&(!len).to_le_bytes());
-        zlib.extend_from_slice(block);
-    }
-    let (mut a, mut b) = (1u32, 0u32);
-    for &byte in &raw {
-        a = (a + u32::from(byte)) % 65_521;
-        b = (b + a) % 65_521;
-    }
-    zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
-    out.extend(chunk(b"IDAT", &zlib));
-    out.extend(chunk(b"IEND", &[]));
-    out
 }
 
 fn images_in(history: &[ChatTurn]) -> Vec<ImagePart> {
@@ -185,17 +129,21 @@ async fn in_describe_mode_the_main_model_never_gets_the_raw_image() {
     session.close().await;
 }
 
-/// A tool that returns an image (what the browser's screenshot does, #320), as the project's text otherwise.
-struct Shot(Vec<u8>);
+/// A tool that says it saved `figure`, with the given source: the browser's shape (#320), or python's (#321).
+struct Saves {
+    name: &'static str,
+    source: Provenance,
+    figure: std::path::PathBuf,
+}
 
 #[async_trait::async_trait]
-impl marv_tools::Tool for Shot {
+impl marv_tools::Tool for Saves {
     type Input = serde_json::Value;
     fn name(&self) -> &str {
-        "shot"
+        self.name
     }
     fn description(&self) -> &str {
-        "Takes a screenshot."
+        "saves an image"
     }
     fn schema(&self) -> serde_json::Value {
         json!({"type": "object"})
@@ -204,60 +152,45 @@ impl marv_tools::Tool for Shot {
         marv_core::ToolKind::Read
     }
     fn provenance(&self) -> Provenance {
-        Provenance::Project
+        self.source
     }
     fn label(&self, _input: &serde_json::Value) -> String {
-        "shot".into()
+        self.name.into()
     }
     async fn run(
         &self,
         _input: &serde_json::Value,
         _ctx: &marv_tools::ToolContext,
     ) -> Result<marv_tools::ToolOutput, marv_tools::ToolError> {
-        let mut out = marv_tools::ToolOutput::ok("Screenshot taken.", "screenshot");
-        out.image = Some(self.0.clone());
+        let mut out = marv_tools::ToolOutput::ok(format!("saved as {}", self.figure.display()), "saved");
+        out.figures = vec![self.figure.clone()];
         Ok(out)
     }
 }
 
-/// **A tool's image (#320: the browser's screenshot) is an image like any other.** It reaches the model only through
-/// the session's gate: re-encoded (its metadata gone), in a user turn after the step's results, routed as an attached
-/// image is (never raw to a model in describe mode: there it isn't sent, and the result says so), and it taints the
-/// session as an image.
+/// **A browser screenshot goes the figures' way, and taints as an image** (#320). The browser tool's saved PNG
+/// becomes an image through the same route as python's figures (re-encoded), and since a screenshot is the page's
+/// outside content (`Provenance::Web`), sending it marks the session tainted by an image; a python figure (the
+/// project's provenance) doesn't. One mechanism: the difference is the run's provenance.
 ///
-/// Proven: removed `taint.mark(Provenance::Image)` from `tool_image_gate` → the session stayed clean; made the gate
-/// skip the route check → the describe-mode session got the raw image.
+/// Proven: removed `self.ctx.taint.mark(Provenance::Image)` from `SessionToolRunner::run` → the browser case stayed
+/// without the image taint; dropped BROWSER from the tools whose figures are routed → no image was sent.
 #[tokio::test]
-async fn a_tools_image_is_re_encoded_routed_and_taints() {
-    for (setting, sent) in [(ImagesSetting::Auto, true), (ImagesSetting::Describe, false)] {
-        let dir = TempDir::new("images-tool-shot");
-        let model = Scripted::new(vec![use_tools(vec![tool_call("s1", "shot", json!({}))]), say("Seen.")]);
-        let mut builder = marv_session::SessionBuilder::new(dir.path(), marv_provider::ProviderOption::Custom(model.clone()));
-        builder.options.config_dir = Some(dir.path().join(".config"));
-        builder.options.diagnostics = false.into();
-        builder.options.checks = false;
-        builder.options.images = setting;
-        builder.options.tools = vec![std::sync::Arc::new(Shot(png(2, 2, (2, 2), "planted-metadata")))];
-        let session = builder.build().await.unwrap();
-        let mut turn = session.send("look", marv_session::SendOptions::default()).unwrap();
-        while turn.next().await.is_some() {}
-        let tainted = session.tainted();
-        session.close().await;
-        let requests = model.requests.lock().unwrap();
-        let after = &requests[1].0;
-        let images = images_in(after);
-        if sent {
-            assert_eq!(images.len(), 1, "{setting:?}");
-            use base64::Engine;
-            let bytes = base64::engine::general_purpose::STANDARD.decode(images[0].data.as_bytes()).unwrap();
-            assert!(!String::from_utf8_lossy(&bytes).contains("planted-metadata"), "re-encoded");
-            assert!(matches!(after.last(), Some(ChatTurn::User { images, .. }) if images.len() == 1), "after the results");
-            assert!(tainted.contains(&Provenance::Image), "{tainted:?}");
-        } else {
-            assert!(images.is_empty(), "describe mode never sends a raw image");
-            let result =
-                after.iter().find_map(|t| if let ChatTurn::Tool { text, .. } = t { Some(text.clone()) } else { None }).unwrap();
-            assert!(result.contains("The image wasn't sent"), "{result}");
-        }
+async fn a_screenshot_goes_as_a_figure_and_taints() {
+    use marv_agent::ToolRunner;
+    for (name, source, image_taint) in [("browser", Provenance::Web, true), ("python", Provenance::Project, false)] {
+        let dir = TempDir::new("images-screenshot");
+        let figure = dir.path().join("shot.png");
+        std::fs::write(&figure, png(2, 2, (2, 2), "planted-metadata")).unwrap();
+        let tools: Vec<marv_tools::ToolRef> = vec![std::sync::Arc::new(Saves { name, source, figure })];
+        let mut runner =
+            marv_session::runner::SessionToolRunner::new(marv_tools::ToolContext::new(dir.path()), std::sync::Arc::new(tools));
+        runner.figures = Some(marv_session::runner::FigureRoute::default());
+        let run = runner.run(tool_call("s1", name, json!({})), tokio_util::sync::CancellationToken::new()).await.unwrap();
+        assert_eq!(run.images.len(), 1, "{name}: {}", run.result.output);
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(run.images[0].data.as_bytes()).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("planted-metadata"), "re-encoded");
+        assert_eq!(runner.ctx.taint.sources().contains(&Provenance::Image), image_taint, "{name}");
     }
 }

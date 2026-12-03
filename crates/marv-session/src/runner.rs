@@ -89,30 +89,6 @@ pub fn tool_run_from(outcome: ToolOutcome, note: Option<&str>) -> ToolRun {
     }
 }
 
-/// #320: what the session does with an image a tool returned (the browser's screenshot): checks and re-encodes it as a
-/// pasted image, saves it with the session and taints the conversation, or says why the model can't be sent it.
-pub type ImageGate = Arc<dyn Fn(&[u8]) -> Result<marv_core::ImagePart, String> + Send + Sync>;
-
-/// A tool's image through the gate: on the run for the loop to send, or a note after the result saying why not.
-pub fn attach_image(run: &mut ToolRun, image: Option<Vec<u8>>, gate: Option<&ImageGate>) {
-    let Some(png) = image else { return };
-    let why = match gate {
-        Some(gate) => match gate(&png) {
-            Ok(part) => {
-                run.images.push(part);
-                return;
-            }
-            Err(why) => why,
-        },
-        None => "this agent can't be sent images.".to_string(),
-    };
-    run.result.output = format!(
-        "{}\n\n(Automatic note from Marv) The image wasn't sent: {}. Read the page with snapshot instead.",
-        run.result.output,
-        why.trim_end_matches('.')
-    );
-}
-
 /// A turn's tool set after a mid-turn mode change (#303: plan mode approved through `exit_plan`): the specs the loop
 /// sends from its next request (taken once, `AgentOptions::retool`), the tools the runner runs from now on, and whether
 /// the person chose yolo for the rest of the turn.
@@ -157,13 +133,50 @@ pub struct SessionToolRunner {
     pub retool: Option<Arc<Retool>>,
     /// The user's preToolUse and postToolUse hooks (#304), the main agent's and its subagents'. None: none run.
     pub hooks: Option<crate::event_hooks::EventHooks>,
-    /// #320: where a tool's image goes ([`attach_image`]). None: the image is refused with a note.
-    pub images: Option<ImageGate>,
+    /// #321: where the python tool's figures go. None: only named in its results (a subagent, a model that doesn't
+    /// read images).
+    pub figures: Option<FigureRoute>,
+}
+
+/// #321: the python tool's figures as images for the session's model, which reads them (the session decides, per
+/// turn, from `crate::images::vision_of` and `images`).
+#[derive(Debug, Clone, Default)]
+pub struct FigureRoute {
+    /// The session's image folder (`crate::images::images_dir`), so a resumed conversation sends them again. None:
+    /// not saved (no session store).
+    pub store: Option<PathBuf>,
+}
+
+impl FigureRoute {
+    /// The figures of a python call as images: at most [`crate::images::MAX_FIGURES`], each read without following a
+    /// link, checked and re-encoded ([`crate::images::read_figure`]), then saved with the session. One that fails is
+    /// left out with a line for the model (its path is in the result already).
+    pub fn images(&self, figures: &[PathBuf], output: &mut String) -> Vec<marv_core::ImagePart> {
+        let mut images = Vec::new();
+        for path in figures.iter().take(crate::images::MAX_FIGURES) {
+            match crate::images::read_figure(path) {
+                Ok(image) => images.push(image),
+                Err(why) => output.push_str(&format!("\nMarv: a figure couldn't be shown to you: {why}")),
+            }
+        }
+        if figures.len() > crate::images::MAX_FIGURES {
+            output.push_str(&format!(
+                "\nMarv: only the first {} figures are shown to you; open the others by their paths.",
+                crate::images::MAX_FIGURES
+            ));
+        }
+        if let Some(dir) = &self.store
+            && let Err(e) = crate::images::store(dir, &images)
+        {
+            tracing::warn!("figures not saved with the session: {e}");
+        }
+        images
+    }
 }
 
 impl SessionToolRunner {
     pub fn new(ctx: ToolContext, tools: Arc<Vec<ToolRef>>) -> Self {
-        Self { ctx, tools, rewritten: Mutex::default(), nested: None, retool: None, hooks: None, images: None }
+        Self { ctx, tools, rewritten: Mutex::default(), nested: None, retool: None, hooks: None, figures: None }
     }
 
     /// What it runs now: the turn's tools, or the set plan mode's approval put in their place (#303).
@@ -291,7 +304,9 @@ impl ToolRunner for SessionToolRunner {
             ctx.plan_mode = None;
         }
         let mut outcome = marv_tools::run_tool(&call, &ctx, &self.tools()).await;
-        let image = outcome.result.image.take();
+        // #321: only the python tool's figures (and #320's browser screenshots), only where they go as images; any other
+        // tool's never become one.
+        let figures = std::mem::take(&mut outcome.result.figures);
         let mut note = self.rewritten.lock().unwrap_or_else(|e| e.into_inner()).remove(&call.id);
         if let Some(nested) = self.nested_note(&call, &outcome) {
             note = Some(match note {
@@ -300,7 +315,17 @@ impl ToolRunner for SessionToolRunner {
             });
         }
         let mut run = tool_run_from(outcome, note.as_deref());
-        attach_image(&mut run, image, self.images.as_ref());
+        if [marv_tools::python::PYTHON, marv_tools::browser::BROWSER].contains(&call.name.as_str())
+            && let Some(route) = &self.figures
+            && !figures.is_empty()
+        {
+            run.images = route.images(&figures, &mut run.result.output);
+            // A figure carries its run's provenance; a screenshot is outside content (the page's pixels): sent, it
+            // taints as an image does (docs/SECURITY.md).
+            if !run.images.is_empty() && run.provenance.taints() {
+                self.ctx.taint.mark(Provenance::Image);
+            }
+        }
         self.post_tool_use(&call, &mut run, &cancel).await;
         Ok(run)
     }
@@ -513,38 +538,6 @@ impl AgentHost for SessionAgentHost {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_tools_image_goes_through_the_gate_or_the_result_says_why_not() {
-        let run =
-            || ToolRun::new(marv_core::ToolResult { output: "Screenshot.".into(), summary: None, is_error: false }, "browser");
-        let part = marv_core::ImagePart {
-            media_type: "image/png".into(),
-            name: "screenshot.png".into(),
-            sha256: "0".repeat(64),
-            width: 1,
-            height: 1,
-            bytes: 1,
-            data: Arc::from("AA=="),
-        };
-        let accept: ImageGate = {
-            let part = part.clone();
-            Arc::new(move |_| Ok(part.clone()))
-        };
-        let refuse: ImageGate = Arc::new(|_| Err("test-model can't read images.".into()));
-        let mut sent = run();
-        attach_image(&mut sent, Some(vec![1]), Some(&accept));
-        assert_eq!((sent.images.len(), sent.result.output.as_str()), (1, "Screenshot."));
-        let mut refused = run();
-        attach_image(&mut refused, Some(vec![1]), Some(&refuse));
-        assert!(refused.images.is_empty());
-        assert_eq!(
-            refused.result.output,
-            "Screenshot.\n\n(Automatic note from Marv) The image wasn't sent: test-model can't read images. Read the page with snapshot instead."
-        );
-        let mut none = run();
-        attach_image(&mut none, None, Some(&accept));
-        assert!(none.images.is_empty() && none.result.output == "Screenshot.");
-    }
     use marv_tools::Scope;
 
     struct Counting(Mutex<Vec<String>>, Decision);

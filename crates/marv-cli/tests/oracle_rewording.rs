@@ -52,11 +52,14 @@ fn the_oracles_reworded_text_matches_what_marv_rs_sends() {
     // before it (the pairs just before the last).
     let names: Vec<String> = marv_tools::tool_specs_for(true, true, true).into_iter().map(|s| s.name).collect();
     let asks = system_prompt(&PromptInput { tools: names, ..Default::default() });
+    // #321: `python`, named after bash.
+    let (python_listed, _) = MARV_RS_TEXT[9];
+    assert!(python_listed == ", bash, python," && asks.contains(python_listed), "{asks}");
     let (wait_listed, _) = MARV_RS_TEXT[MARV_RS_TEXT.len() - 3];
     let (notify_listed, _) = MARV_RS_TEXT[MARV_RS_TEXT.len() - 2];
     assert!(asks.contains(", process, browser, wait, memory,") && asks.contains(wait_listed), "{asks}");
     // #320: `browser`, named after process.
-    let (browser_listed, _) = MARV_RS_TEXT[9];
+    let (browser_listed, _) = MARV_RS_TEXT[10];
     assert_eq!(browser_listed, ", browser,");
     assert!(asks.contains(browser_listed), "{asks}");
     assert!(asks.contains(", secret_request, notify, agent,") && asks.contains(notify_listed), "{asks}");

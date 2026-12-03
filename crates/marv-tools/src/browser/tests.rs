@@ -104,8 +104,7 @@ async fn fake_ctx(dir: &TempDir, network: bool) -> (ToolContext, fake::Log, Arc<
     tokio::spawn(fake::serve(server, answer(), log.clone(), events));
     let cdp = Cdp::connect(client, "127.0.0.1:1", "/devtools/browser/x").await.unwrap();
     let slot = Arc::new(BrowserSlot::default());
-    *slot.fake.lock().unwrap() = Some(Running::attached(cdp, dir.path().to_path_buf(), network, vec![5173]));
-    std::fs::create_dir_all(dir.path().join("screenshots")).unwrap();
+    *slot.fake.lock().unwrap() = Some(Running::attached(cdp, dir.path().join("browser"), network, vec![5173]));
     let mut ctx = ToolContext::new(dir.path());
     ctx.browser = Some(slot.clone());
     ctx.processes = Some(Arc::new(Dev { network: false }));
@@ -178,9 +177,14 @@ async fn a_screenshot_comes_back_as_an_image_and_a_file() {
     let (ctx, log, _) = fake_ctx(&dir, false).await;
     run_tool(&call(json!({"action": "open", "url": "http://localhost:5173/"})), &ctx, &tools()).await;
     let out = run_tool(&call(json!({"action": "screenshot", "full_page": true})), &ctx, &tools()).await.result;
-    assert_eq!(out.image.as_deref(), Some(&b"\x89PNG fake"[..]));
-    assert!(out.output.starts_with("Screenshot of the whole page at http://localhost:5173/settings."), "{}", out.output);
-    assert_eq!(std::fs::read(dir.path().join("screenshots/1.png")).unwrap(), b"\x89PNG fake");
+    // Saved beside the browser's folder (its sandbox can't write there), and handed on as a figure.
+    let file = dir.path().join("browser-screenshots").join(format!("{}-1.png", std::process::id()));
+    assert_eq!(out.figures, vec![file.clone()]);
+    assert_eq!(std::fs::read(&file).unwrap(), b"\x89PNG fake");
+    assert_eq!(
+        out.output,
+        format!("Screenshot of the whole page at http://localhost:5173/settings, saved as {}.", file.display())
+    );
     assert_eq!(sent(&log, "Page.captureScreenshot")[0]["captureBeyondViewport"], true);
 }
 

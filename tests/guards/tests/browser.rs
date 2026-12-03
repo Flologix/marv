@@ -1,7 +1,7 @@
 //! `docs/SECURITY.md`, "The browser" (#320): Marv's own dev servers open without asking; any other site is web_fetch's
 //! per-site egress, never run by yolo; `eval` asks every time; only the main agent has a browser. (That page content
 //! taints is `untrusted_text.rs::every_tool_declares_a_source_class`; that a screenshot is routed and taints as an
-//! image is `images.rs::a_tools_image_is_re_encoded_routed_and_taints`.)
+//! image is `images.rs::a_screenshot_goes_as_a_figure_and_taints`.)
 //!
 //! Every guard says how it was proven: "reverted X → this test failed". None of these starts a browser: each call is
 //! answered "no", or judged by its floor.

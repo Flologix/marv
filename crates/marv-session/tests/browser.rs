@@ -62,7 +62,7 @@ async fn the_browser_opens_a_dev_server_clicks_and_takes_a_screenshot_then_dies_
     assert!(out.output.starts_with("[error] 2"), "{}", out.output);
 
     let out = marv_tools::run_tool(&call(json!({"action": "screenshot"})), &ctx, &tools).await.result;
-    let png = out.image.expect("a screenshot");
+    let png = std::fs::read(&out.figures[0]).expect("a screenshot");
     assert!(png.starts_with(b"\x89PNG"), "a PNG");
 
     // Another site needs the network, which this sandbox never gives without asking (and no one is here to ask).
@@ -74,6 +74,6 @@ async fn the_browser_opens_a_dev_server_clicks_and_takes_a_screenshot_then_dies_
     // The profile was thrown away; the screenshot stays in the tool-output folder.
     let folder = dirs.root.parent().unwrap().join("out/browser");
     assert!(support::until(|| !folder.join("profile").exists(), std::time::Duration::from_secs(5)).await);
-    assert!(folder.join("screenshots/1.png").exists());
+    assert!(dirs.root.parent().unwrap().join("out/browser-screenshots").read_dir().unwrap().count() == 1);
     manager.close_all().await;
 }

@@ -32,7 +32,7 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
 use std::panic::AssertUnwindSafe;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -135,11 +135,11 @@ impl SessionMode {
 /// The built-in tools plan mode keeps (#303): reading, searching, the plan checklist, questions, and `exit_plan`. A
 /// list of what stays, not of what goes, so a new tool is left out of plan mode until someone decides otherwise. bash
 /// is out entirely: telling a read-only command from one that writes isn't reliable enough to offer it here.
-pub const PLAN_MODE_TOOLS: [&str; 10] =
-    ["read_file", "glob", "grep", "web_fetch", "web_search", "skill", "plan", "ask_user", "exit_plan", "recall"];
+pub const PLAN_MODE_TOOLS: [&str; 11] =
+    ["read_file", "glob", "grep", "code", "web_fetch", "web_search", "skill", "plan", "ask_user", "exit_plan", "recall"];
 
 /// Told to the model (at the start of the person's message) when plan mode starts. Marv's own words.
-pub const PLAN_MODE_NOTE: &str = "Marv: plan mode is on. You can read and search (read_file, glob, grep, and web_fetch and web_search where offered), but the tools that change files, run commands or save memories are left out until the user approves a plan. Explore what you need, ask with ask_user if a choice is unclear, then call exit_plan with your plan in Markdown: a one-line goal, then the steps as a list.";
+pub const PLAN_MODE_NOTE: &str = "Marv: plan mode is on. You can read and search (read_file, glob, grep, code, and web_fetch and web_search where offered), but the tools that change files, run commands or save memories are left out until the user approves a plan. Explore what you need, ask with ask_user if a choice is unclear, then call exit_plan with your plan in Markdown: a one-line goal, then the steps as a list.";
 /// Told when plan mode ends any other way than an approved plan (`/mode default`).
 pub const DEFAULT_MODE_NOTE: &str = "Marv: plan mode is off: every tool is back.";
 
@@ -1034,6 +1034,9 @@ struct Inner {
     diagnostics: Vec<(Language, Arc<Checker<Diagnostic>>)>,
     /// The check cache (#187) the checkers that keep a build cache share.
     check_cache: Option<Arc<crate::diagnostics::cache::CheckCache>>,
+    /// The language servers (#187, #322): the `code` tool's, and the diagnostics after an edit. They belong to the
+    /// conversation's session: started at first use, ended by `close()`, `clear()`, `resume()` and `fork()`.
+    lsp: Arc<marv_tools::lsp::Lsp>,
     project_checks: Arc<Checker<Violation>>,
     /// Whether this session offers the process tool (Marv #51; decided at construction: it changes the tool list and
     /// the prompt).
@@ -1061,6 +1064,10 @@ struct Inner {
     /// not their conversation: `clear()`, `resume()`, a rewind of the conversation and `fork()` stop them and drop
     /// their reports; `close()` stops them all.
     subagents: crate::background::Subagents,
+    /// #321: the python tool's interpreter, the main agent's. Like background subagents it belongs to the
+    /// conversation: `clear()`, `resume()`, a rewind of the conversation and `fork()` stop it (what it defined was
+    /// for the conversation that's gone), `close()` stops it for good.
+    python: Arc<marv_tools::python::kernel::PythonKernel>,
     state: Mutex<State>,
 }
 
@@ -1195,6 +1202,32 @@ fn diagnostic_checkers(cache: &Option<Arc<crate::diagnostics::cache::CheckCache>
             let mut checker = Checker::new(kind, None);
             checker.cache = cache.clone();
             (language, Arc::new(checker))
+        })
+        .collect()
+}
+
+/// rust-analyzer's build folder (#322): its repository's key folder in the check cache, as cargo check's (made when
+/// the server starts, with the cache's checks: never a symlink or someone else's folder).
+fn rust_analyzer_cache(
+    cache: &Option<Arc<crate::diagnostics::cache::CheckCache>>,
+    root: &Path,
+) -> Option<marv_tools::lsp::CacheDir> {
+    let cache = cache.clone()?;
+    let root = root.to_path_buf();
+    Some(Arc::new(move || cache.key_dir(&crate::diagnostics::cache::repo_key(&root)).ok()))
+}
+
+/// The languages whose edits the language servers check (#187): the ones `diagnostics` has on.
+fn lsp_languages(diagnostics: Diagnostics) -> Vec<marv_tools::lsp::Language> {
+    use marv_tools::lsp::Language as L;
+    Language::ALL
+        .into_iter()
+        .filter(|l| diagnostics.get(*l))
+        .map(|l| match l {
+            Language::TypeScript => L::TypeScript,
+            Language::Rust => L::Rust,
+            Language::Python => L::Python,
+            Language::Go => L::Go,
         })
         .collect()
 }
@@ -1565,6 +1598,7 @@ impl MarvSession {
             loaded: Arc::default(),
             nested: Arc::new(crate::instructions::NestedInstructions::new(init.nested_trust.clone())),
             diagnostics: diagnostic_checkers(&check_cache),
+            lsp: Arc::new(marv_tools::lsp::Lsp::new(&init.root, rust_analyzer_cache(&check_cache, &init.root))),
             check_cache,
             project_checks: Arc::new(Checker::new(Arc::new(crate::checks::kind::ProjectChecksKind), None)),
             process_on,
@@ -1583,6 +1617,7 @@ impl MarvSession {
             start_taint_marked: AtomicBool::new(false),
             radio_hop: Arc::default(),
             subagents: crate::background::Subagents::new(init.on_change.clone(), init.on_notice.clone()),
+            python: Arc::default(),
             state: Mutex::new(state),
             tool_output_hold: Mutex::default(),
             swap_hold: Mutex::default(),
@@ -2190,40 +2225,6 @@ impl MarvSession {
         }
     }
 
-    /// #320: what a tool's image (the browser's screenshot) goes through: routed as an attached image is (only to a
-    /// model that reads images itself: the quarantined reader takes the person's images, not a tool's), checked and
-    /// re-encoded by [`crate::images::prepare`], saved with the session so a resume sends it again, and the
-    /// conversation tainted (`Provenance::Image`), as every image does.
-    fn tool_image_gate(&self) -> crate::runner::ImageGate {
-        let (factory, info) = {
-            let s = self.state();
-            (s.factory.clone(), s.info.clone())
-        };
-        let init = &self.inner.init;
-        let vision = crate::images::vision_of(factory.id(), info.as_ref());
-        let route = crate::images::route(init.images, vision, factory.model(), init.image_model.as_deref());
-        let dir = init.sessions.as_ref().map(|store| crate::images::images_dir(&store.file(&init.root, &self.id())));
-        let taint = self.inner.taint.clone();
-        Arc::new(move |png: &[u8]| {
-            match &route {
-                crate::images::Route::Raw { .. } => {}
-                crate::images::Route::Describe { .. } => {
-                    return Err(
-                        "this session's images go to a model that describes them, which reads only the person's images".into()
-                    );
-                }
-                crate::images::Route::Refuse(why) => return Err(why.clone()),
-            }
-            let part = crate::images::prepare(png, "screenshot.png")?;
-            if let Some(dir) = &dir {
-                // A failure only costs a resumed session the image (it then says so).
-                let _ = crate::images::store(dir, std::slice::from_ref(&part));
-            }
-            taint.mark(Provenance::Image);
-            Ok(part)
-        })
-    }
-
     /// #175: saves the images the model is sent next to the session's file, so a resume sends them again. A failure is
     /// said once and the turn goes on (a resumed session then says the image can't be read any more).
     fn store_images(&self, images: &[marv_core::ImagePart], emit: &Emit) {
@@ -2785,6 +2786,10 @@ impl MarvSession {
         // project's own code). Off by config, and nothing runs where the sandbox is off either.
         ctx.formatter = marv_tools::formatter::ProjectFormatter::hook(&formatter, ctx.sandbox.enabled);
         ctx.checkpoint = checkpoint.map(|c| c as Arc<dyn marv_tools::Checkpoint>);
+        // #322: the session's language servers, the main agent's alone (a subagent's context is built without them).
+        // #187: the edits they check, per the `diagnostics` setting; nothing runs where the sandbox is off.
+        ctx.lsp = Some(self.inner.lsp.clone());
+        ctx.lsp_check = if ctx.sandbox.enabled { lsp_languages(diagnostics) } else { Vec::new() };
         ctx.taint = self.inner.taint.clone();
         ctx.file_versions = self.inner.file_versions.clone();
         ctx.deadline = init.deadline;
@@ -2818,6 +2823,8 @@ impl MarvSession {
             ctx.browser = Some(self.inner.browser.clone());
         }
         ctx.forwards = self.inner.processes.clone().map(|m| Arc::new(m) as Arc<dyn marv_tools::ProcessForwards>);
+        // #321: the session's interpreter, the main agent's alone.
+        ctx.python = Some(self.inner.python.clone());
         // #303: plan mode's way out, for the main agent; an approved plan swaps the turn's tools through `retool`.
         let retool = Arc::new(crate::runner::Retool::default());
         if mode == SessionMode::Plan {
@@ -2825,11 +2832,13 @@ impl MarvSession {
         }
         let mut runner = SessionToolRunner::new(ctx, Arc::new(tools));
         runner.retool = Some(retool.clone());
-        runner.images = Some(self.tool_image_gate());
         if init.nested_instructions {
             runner.nested = Some(self.inner.nested.clone());
         }
         runner.hooks = event_hooks.clone();
+        // #321: the python tool's figures go to the model as images only when it reads them (`images: auto`); any other
+        // model reads their paths in the result.
+        runner.figures = self.figure_route();
         let runner = Arc::new(runner);
 
         let mut options = AgentOptions::new(provider.clone(), history, system, specs, runner.clone(), stop.clone());
@@ -4020,6 +4029,10 @@ impl MarvSession {
         self.inner.subagents.new_conversation();
         // #320: and its browser (the page, and what it logged, were that conversation's).
         self.inner.browser.close();
+        // #322: and its language servers (a new conversation starts them again when it needs them).
+        self.inner.lsp.shutdown_all().await;
+        // #321: and so does what its Python defined.
+        self.inner.python.shutdown().await;
         lock(&self.inner.loaded).clear();
         self.inner.file_versions.forget_all(); // the new conversation has read nothing yet
         self.inner.nested.reset();
@@ -4063,6 +4076,10 @@ impl MarvSession {
         // the state lock: it tells the UI, which reads the session back.
         self.inner.browser.close();
         self.inner.subagents.new_conversation();
+        // #322: and its language servers.
+        self.inner.lsp.shutdown_all().await;
+        // #321: what the left conversation's Python defined goes too.
+        self.inner.python.shutdown().await;
         let (resumed, id) = {
             let transcript = self.transcript();
             let mut s = self.state();
@@ -4622,12 +4639,34 @@ impl MarvSession {
         if let Some(processes) = &self.inner.processes {
             processes.close_all().await;
         }
+        self.inner.lsp.shutdown_all().await;
         // #324: a notification on its way (the last turn's end) gets a moment to arrive.
         if let Some(notifier) = &self.inner.init.notify {
             notifier.settle(std::time::Duration::from_millis(1500)).await;
         }
         self.inner.subagents.stop_all();
         self.inner.browser.close();
+        self.inner.python.close().await;
+    }
+
+    /// #321: where the python tool's figures go this turn: to the session's model as images when it reads them and
+    /// `images` is `auto` (`describe` keeps every image from the main model); None: only their paths.
+    fn figure_route(&self) -> Option<crate::runner::FigureRoute> {
+        let (factory, info) = {
+            let s = self.state();
+            (s.factory.clone(), s.info.clone())
+        };
+        let vision = crate::images::vision_of(factory.id(), info.as_ref()) == Some(true);
+        if !vision || self.inner.init.images != crate::images::ImagesSetting::Auto {
+            return None;
+        }
+        let store = self
+            .inner
+            .init
+            .sessions
+            .as_ref()
+            .map(|store| crate::images::images_dir(&store.file(&self.inner.init.root, &self.id())));
+        Some(crate::runner::FigureRoute { store })
     }
 
     /// #319: the main agent's subagents this session keeps (running ones, and the last finished ones), oldest first.
@@ -6215,7 +6254,7 @@ mod turn_tests {
         for gone in ["edit_file", "write_file", "bash", "process", "memory", "agent"] {
             assert!(!offered.contains(&gone.to_string()), "{gone} offered in plan mode: {offered:?}");
         }
-        for kept in ["read_file", "glob", "grep", "plan", "ask_user", "exit_plan", "recall"] {
+        for kept in ["read_file", "glob", "grep", "code", "plan", "ask_user", "exit_plan", "recall"] {
             assert!(offered.contains(&kept.to_string()), "{kept} missing: {offered:?}");
         }
         assert!(!dirs.project.join("a.txt").exists(), "nothing was written");
@@ -8121,6 +8160,92 @@ mod turn_tests {
         assert_eq!(resumed.tainted(), [Provenance::Image]);
         collect(go(&resumed, "and now?")).await;
         assert_eq!(images_in(&provider.requests()[1].0), [image]);
+    }
+
+    // ---- #321: the python tool's figures ----
+
+    /// A project with a stand-in `matplotlib.pyplot` (the project's folder comes first on the interpreter's path):
+    /// one open figure, whose `savefig` writes a real PNG. No real matplotlib needed.
+    #[cfg(target_os = "linux")]
+    fn fake_matplotlib(project: &Path) {
+        use base64::Engine;
+        let png = base64::engine::general_purpose::STANDARD.encode(crate::images::tests::png_with_text(4, 4));
+        std::fs::create_dir_all(project.join("matplotlib")).unwrap();
+        std::fs::write(project.join("matplotlib/__init__.py"), "").unwrap();
+        std::fs::write(
+            project.join("matplotlib/pyplot.py"),
+            format!(
+                "import base64\n_open = [1]\nclass _Fig:\n    def savefig(self, path, **kw):\n        open(path, 'wb').write(base64.b64decode('{png}'))\n\
+                 def get_fignums():\n    return list(_open)\ndef figure(n=None):\n    return _Fig()\ndef close(which=None):\n    _open.clear()\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn python_call(code: &str) -> ToolCall {
+        ToolCall { id: "py1".into(), name: "python".into(), arguments: serde_json::json!({"code": code}).to_string() }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn has_python3() -> bool {
+        std::process::Command::new("python3").arg("-c").arg("pass").output().is_ok_and(|o| o.status.success())
+    }
+
+    /// A model that reads images gets the figure as an image after the call's result (the result names the file);
+    /// a resumed conversation sends it again; the figure doesn't taint. A model that may not read images gets the path
+    /// only. And `clear()` ends the interpreter.
+    ///
+    /// Linux only: on macOS Seatbelt can't bind the figures' folder yet (#152), so the interpreter saves no figures
+    /// there (the result says so) and there's nothing to route.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn python_figures_go_as_images_only_to_a_model_that_reads_them() {
+        // Without a working sandbox a run asks like a sandbox-off bash command, and this test has no one to answer.
+        if !has_python3() || !marv_sandbox::Sandbox::from_env(true).active() {
+            eprintln!("skipped: needs python3 and a working sandbox");
+            return;
+        }
+        for vision in [Some(true), None] {
+            let dirs = Dirs::new();
+            fake_matplotlib(&dirs.project);
+            let sessions = Arc::new(SessionStore::new(dirs.dir.join("sessions")));
+            let script =
+                || vec![use_tools(vec![python_call("import matplotlib.pyplot as plt\nx = 41")]), say("A chart."), say("Again.")];
+            let (provider, unused) = (Scripted::new(script()), Scripted::new(vec![]));
+            let factory = || seeing(&provider, &unused, vision, Arc::default());
+            let tool_output = dirs.dir.join("tool-output");
+            let session = make(&dirs, factory(), |i| {
+                i.sessions = Some(sessions.clone());
+                i.tool_output_dir = Some(tool_output.clone());
+                i.yolo = true;
+            });
+            collect(go(&session, "chart it")).await;
+            let sent = &provider.requests()[1].0;
+            let result = sent.iter().find_map(|t| if let ChatTurn::Tool { text, .. } = t { Some(text.clone()) } else { None });
+            let figure = tool_output.join(session.id()).join("python/figure-1.png");
+            assert!(result.as_ref().is_some_and(|r| r.contains(&figure.display().to_string())), "{result:?}");
+            assert!(session.tainted().is_empty(), "a figure doesn't taint: {:?}", session.tainted());
+            let images = images_in(sent);
+            if vision == Some(true) {
+                assert_eq!(images.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["figure-1.png"]);
+                assert!(
+                    matches!(sent.last(), Some(ChatTurn::User { text, .. }) if text.starts_with("Marv: the images your tool calls made"))
+                );
+                session.flush().await;
+                let resumed = make(&dirs, factory(), |i| i.sessions = Some(sessions.clone()));
+                resumed.resume(ResumeTarget::Id(session.id())).await.unwrap().unwrap();
+                collect(go(&resumed, "and now?")).await;
+                assert_eq!(images_in(&provider.requests()[2].0), images, "sent again, byte for byte, after a resume");
+                resumed.close().await;
+            } else {
+                assert!(images.is_empty(), "{images:?}");
+            }
+            assert!(session.inner.python.is_running().await);
+            session.clear().await.unwrap();
+            assert!(!session.inner.python.is_running().await, "clear ends the interpreter");
+            session.close().await;
+        }
     }
 
     /// `@shot.png` (#306) is an image like a pasted one: it goes with the message (the model reads images), the

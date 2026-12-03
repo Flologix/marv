@@ -67,13 +67,15 @@ pub fn declined_because(reason: &str) -> String {
 
 /// Marv's built-in tools, in Marv's order (the order of the specs the model sees):
 /// read_file, glob, grep, web_fetch, github, skill, edit_file, write_file, bash, process, memory, plan, agent; then
+/// marv-rs's `python` (#321) right after bash, the other tool that runs code;
 /// marv-rs's `recall` (after Marv #63), last so the specs before it keep their places, and always there (offering it
 /// only after a compaction would change the tool list mid-session: the prompt cache). marv-rs's `web_search` (#302)
 /// sits next to web_fetch, where the model reads the web tools together; the session offers both or neither.
 /// marv-rs's `wait` (#323) follows process, which starts what it mostly waits for; `notify` (#324) follows ask_user,
 /// the other tool that reaches the person, and is offered only where the user configured a sink (the session drops
 /// it otherwise, as it drops process).
-/// marv-rs #319's `send_to_agent` comes after `recall`, last, for the same reason as `recall`.
+/// marv-rs #319's `send_to_agent` comes after `recall`, last, for the same reason as `recall`. #322's `code` follows
+/// grep: the model reads the ways to find code together.
 /// `github` is offered only where the session has it ([`tool_specs_for`]). `apply_patch` (#66) isn't registered until
 /// it's built.
 pub fn builtin_tools() -> &'static [ToolRef] {
@@ -83,6 +85,8 @@ pub fn builtin_tools() -> &'static [ToolRef] {
             Arc::new(crate::read_file::ReadFile),
             Arc::new(crate::glob::Glob),
             Arc::new(crate::grep::Grep),
+            // #322: with the other ways to find code.
+            Arc::new(crate::code::Code::default()),
             Arc::new(crate::web_fetch::WebFetch::default()),
             Arc::new(crate::web_search::WebSearch::default()),
             Arc::new(crate::github::Github::default()),
@@ -90,6 +94,8 @@ pub fn builtin_tools() -> &'static [ToolRef] {
             Arc::new(crate::edit_file::EditFile),
             Arc::new(crate::write_file::WriteFile),
             Arc::new(crate::bash::Bash),
+            // #321: next to bash, the other way to run code.
+            Arc::new(crate::python::PythonTool),
             Arc::new(crate::process::ProcessTool),
             // #320: after process, whose servers it opens.
             Arc::new(crate::browser::Browser),
@@ -920,6 +926,8 @@ mod tests {
                 "read_file",
                 "glob",
                 "grep",
+                // marv-rs (#322): with the other ways to find code.
+                "code",
                 "web_fetch",
                 // marv-rs (#302): next to web_fetch.
                 "web_search",
@@ -928,6 +936,8 @@ mod tests {
                 "edit_file",
                 "write_file",
                 "bash",
+                // marv-rs (#321): after bash.
+                "python",
                 "process",
                 // marv-rs (#320): after process, whose servers it opens.
                 "browser",
@@ -950,10 +960,10 @@ mod tests {
             ]
         );
         assert!(!tool_specs_for(false, true, true).iter().any(|s| s.name == "skill"));
-        assert_eq!(tool_specs_for(true, true, true).len(), 21);
+        assert_eq!(tool_specs_for(true, true, true).len(), 23);
         assert!(!tool_specs_for(true, true, true).iter().any(|s| s.name == "exit_plan"));
         assert!(!tool_specs_for(true, false, true).iter().any(|s| s.name == "plan"));
-        assert_eq!(tool_specs_for(true, false, true).len(), 20);
+        assert_eq!(tool_specs_for(true, false, true).len(), 22);
         // github only where it's offered (#47), the same values every time (cache).
         assert!(!tool_specs_for(true, true, false).iter().any(|s| s.name == "github"));
         assert_eq!(tool_specs_for(true, true, true), tool_specs_for(true, true, true));
@@ -1125,6 +1135,10 @@ mod tests {
             ("read_file", json!({"path": "a.txt"})),
             ("glob", json!({"pattern": "*.rs"})),
             ("grep", json!({"pattern": "x"})),
+            ("code", json!({"action": "definition", "path": "a.rs", "line": 1, "symbol": "a"})),
+            ("code", json!({"action": "symbols", "query": "q"})),
+            ("code", json!({"action": "rename", "path": "a.rs", "line": 1, "symbol": "a", "new_name": "b"})),
+            ("code", json!({"action": "call_hierarchy", "path": "a.rs", "line": 1, "symbol": "a", "direction": "outgoing"})),
             ("web_fetch", json!({"url": "https://example.com"})),
             ("web_search", json!({"query": "q"})),
             ("github", json!({"args": ["pr", "list"]})),
@@ -1132,6 +1146,8 @@ mod tests {
             ("edit_file", json!({"path": "a.txt", "old_string": "a", "new_string": ""})),
             ("write_file", json!({"path": "a.txt", "content": ""})),
             ("bash", json!({"command": "ls"})),
+            ("python", json!({"code": "1"})),
+            ("python", json!({"action": "vars"})),
             ("process", json!({"action": "start", "command": "ls"})),
             ("process", json!({"action": "logs", "name": "dev"})),
             ("process", json!({"action": "stop", "name": "dev"})),

@@ -563,6 +563,8 @@ pub struct ToolContext {
     pub doors: Doors,
     /// The session's background processes (Marv #51), for the process tool. Only the main agent has them.
     pub processes: Option<Arc<dyn ProcessHost>>,
+    /// The session's Python interpreter (#321), for the python tool. Only the main agent has it.
+    pub python: Option<Arc<crate::python::kernel::PythonKernel>>,
     /// The running processes' forwarded ports: a sandboxed bash command (without network) gets a relay to each, so
     /// its `curl localhost:<port>` reaches the session's own servers. Subagents get this too (but not `processes`).
     pub forwards: Option<Arc<dyn ProcessForwards>>,
@@ -617,6 +619,12 @@ pub struct ToolContext {
     pub hook_permission: HookPermission,
     /// #320: the session's browser, for the `browser` tool. The main agent's only (None in a subagent's context).
     pub browser: Option<Arc<crate::browser::BrowserSlot>>,
+    /// The session's language servers (#187, #322), for the `code` tool and the diagnostics after an edit: the main
+    /// agent's only. None: no code navigation, and edits aren't checked by a server.
+    pub lsp: Option<Arc<crate::lsp::Lsp>>,
+    /// The languages whose edits the language servers check (#187: the session's `diagnostics` setting, with the
+    /// sandbox on). Empty: none.
+    pub lsp_check: Vec<crate::lsp::Language>,
 }
 
 /// A `preToolUse` hook's answer about a call that may run (#304). The hooks run outside the sandbox from the user's
@@ -684,6 +692,7 @@ impl ToolContext {
             taint: Arc::new(TaintState::new()),
             doors: Doors::default(),
             processes: None,
+            python: None,
             forwards: None,
             formatter: None,
             network_failures: Arc::default(),
@@ -701,6 +710,8 @@ impl ToolContext {
             notify: None,
             hook_permission: HookPermission::None,
             browser: None,
+            lsp: None,
+            lsp_check: Vec::new(),
         }
     }
 
@@ -743,9 +754,10 @@ pub struct ToolOutput {
     /// (serde, then `Tool::check`) refused them. The reason, as it follows "Invalid input for <tool>:". Set by
     /// `run_tool` only: the same arguments will always fail the same way, so the agent loop refuses a repeat.
     pub invalid: Option<String>,
-    /// #320: an image for the model (the browser's screenshot, PNG bytes). The session checks and re-encodes it as it
-    /// does a pasted image and sends it after the step's results, or says why it couldn't; it taints like any image.
-    pub image: Option<Vec<u8>>,
+    /// Figures the python tool saved (#321), and the browser's screenshots (#320), as host paths. The session makes
+    /// images of them for a model that reads images, and only for those two tools' results; never sent as text (the
+    /// output names them).
+    pub figures: Vec<PathBuf>,
 }
 
 impl ToolOutput {
@@ -762,7 +774,7 @@ impl ToolOutput {
             provenance: Provenance::Project,
             door: None,
             invalid: None,
-            image: None,
+            figures: Vec::new(),
         }
     }
 

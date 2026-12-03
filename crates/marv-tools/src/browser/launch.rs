@@ -6,7 +6,7 @@
 //!   folder (hidden in the sandbox) gets its folder mounted read-only.
 //! - **The sandbox**: the session's, as for a background process: the project read-only, no network unless the page
 //!   needs it ([`Launch::network`]: a site other than Marv's own processes, asked first), an empty home. The
-//!   browser's own folder (a throwaway profile, downloads, screenshots) is mounted writable at [`BROWSER_DIR`]; it
+//!   browser's own folder (a throwaway profile, downloads) is mounted writable at [`BROWSER_DIR`]; it
 //!   lives in the session's tool-output folder, so nothing lands in the project.
 //! - **Reaching the page's servers**: without network, each running process's forwarded port is relayed into the
 //!   browser's sandbox (the relay's reverse mode, as for a bash command), so `localhost:5173` there is the dev server.
@@ -95,7 +95,7 @@ pub fn browser_argv(exe: &Path) -> Vec<String> {
 pub struct Launch {
     pub exe: PathBuf,
     pub root: PathBuf,
-    /// The browser's folder on the host (profile, downloads, screenshots).
+    /// The browser's folder on the host (profile, downloads).
     pub folder: PathBuf,
     /// A short folder for the DevTools socket (a Unix socket's path has a length limit).
     pub socket_dir: PathBuf,
@@ -162,7 +162,7 @@ pub async fn start(sandbox: &Sandbox, launch: Launch) -> Result<Running, String>
     let Launch { exe, root, folder, socket_dir, network, forwards } = launch;
     // A fresh profile every start: no cookies, logins or history from the last one.
     let _ = std::fs::remove_dir_all(folder.join("profile"));
-    for dir in [folder.join("profile"), folder.join("downloads"), folder.join("screenshots"), socket_dir.clone()] {
+    for dir in [folder.join("profile"), folder.join("downloads"), socket_dir.clone()] {
         mkdir_private(&dir).map_err(|e| format!("Couldn't make the browser's folder {}: {e}", dir.display()))?;
     }
     let backend = sandbox.backend();

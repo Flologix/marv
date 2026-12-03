@@ -320,6 +320,8 @@ impl MarvSession {
             self.inner.subagents.new_conversation();
             // #320: the browser's page belongs to the messages that were cut.
             self.inner.browser.close();
+            // #321: and the Python state those messages built goes with them (it can't be rewound).
+            self.inner.python.shutdown().await;
             let files_note = match (&files, kind) {
                 (RewindFiles::Unchanged, _) => None,
                 (_, RewindKind::Conversation) => Some(FILES_CHANGED_NOTE.to_string()),
@@ -463,6 +465,10 @@ impl MarvSession {
         self.inner.subagents.new_conversation();
         // #320: nor is the browser (its page was the original's).
         self.inner.browser.close();
+        // #322: the original's language servers end with it; the copy starts its own when it needs them.
+        self.inner.lsp.shutdown_all().await;
+        // #321: the copy starts with a fresh interpreter too: the original's state was the original's.
+        self.inner.python.shutdown().await;
         store.copy_pages(root, &from, &fresh.id);
         // #175: the copy's turns name the original's images: its own copies, so either can be deleted alone.
         store.copy_images(root, &from, &fresh.id);
