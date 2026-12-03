@@ -269,8 +269,9 @@ async fn processes_false_and_no_prompt_paragraph_or_tool_without_the_door() {
     turn(&on, "hi").await;
     let tools = on_provider.tools(0);
     assert!(tools.contains(&"process".to_string()));
-    // In Marv's order: right after bash.
-    assert_eq!(tools.iter().position(|t| t == "process"), tools.iter().position(|t| t == "bash").map(|i| i + 1));
+    // In Marv's order: right after bash (and #321's python, which sits between them).
+    assert_eq!(tools.iter().position(|t| t == "python"), tools.iter().position(|t| t == "bash").map(|i| i + 1));
+    assert_eq!(tools.iter().position(|t| t == "process"), tools.iter().position(|t| t == "python").map(|i| i + 1));
     assert!(on_provider.system(0).contains("use process (start, logs, stop, list)"));
     assert!(!on_provider.system(0).contains("# Sandbox limits"));
     off.close().await;
