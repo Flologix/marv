@@ -34,6 +34,7 @@ approved and how its output is treated. A tool change shows up here as a diff.
 | `bash` | execute | project | workspace | yes | no |
 | `python` | execute | project | workspace | yes | no |
 | `process` | execute | project | workspace | yes | no |
+| `browser` | execute | web | outside | no | no |
 | `wait` | execute | project | workspace | no | no |
 | `wake_me` | read | project | workspace | no | no |
 | `memory` | write | marv | authority | no | no |
@@ -108,6 +109,9 @@ person approved ("always" on a tainted fetch) runs without asking, in a turn wit
 | `process {"action":"start","command":"npm run dev"}` | asks | asks | every time | every time | refused | no | project (workspace) | no | process |
 | `process {"action":"start","command":"npm run dev","network":true}` | asks | asks | every time | every time | refused | yes | network (outside) | no | process |
 | `process {"action":"list"}` | never | never | never | never | refused | no | project (workspace) | no | - |
+| `browser {"action":"open","url":"https://example.com/docs"}` | asks | asks | every time | every time | refused | yes | web (outside) | no | - |
+| `browser {"action":"snapshot"}` | never | never | never | never | refused | no | web (outside) | no | - |
+| `browser {"action":"eval","js":"document.title"}` | every time | every time | every time | every time | refused | no | web (outside) | no | - |
 | `wait {"conditions":[{"port":3000,"type":"port"}]}` | never | never | never | never | refused | no | project (workspace) | no | - |
 | `wait {"conditions":[{"cmd":"curl -sf localhost:3000/health","type":"command"}]}` | asks | asks | every time | every time | refused | no | project (workspace) | no | - |
 | `wait {"conditions":[{"type":"http","url":"https://example.com/"}]}` | asks | asks | every time | every time | refused | yes | web (outside) | no | - |

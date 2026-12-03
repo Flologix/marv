@@ -2203,6 +2203,7 @@ dependencies = [
  "ast-grep-core",
  "ast-grep-language",
  "async-trait",
+ "base64 0.22.1",
  "brotli",
  "dom_query",
  "dom_smoothie",

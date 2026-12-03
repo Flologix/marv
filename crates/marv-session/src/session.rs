@@ -1090,6 +1090,9 @@ struct Inner {
     checkpoints: Arc<CheckpointStore>,
     /// The panes the Herdr door opened (#74). Like the processes, they outlive turns, `clear()` and `resume()`.
     peers: Arc<crate::herdr_door::Peers>,
+    /// #320: the browser tool's browser (where the process door is). It belongs to the conversation: `clear()`,
+    /// `resume()`, a rewind, a fork and `close()` kill it, so a new conversation never sees an old one's page.
+    browser: Arc<marv_tools::browser::BrowserSlot>,
     /// `tainted_at_start` was marked (at the first turn).
     start_taint_marked: AtomicBool,
     /// Nested instruction files the main agent's conversation has had (#62); emptied with it (`clear`, `resume`) and
@@ -1464,7 +1467,7 @@ impl MarvSession {
             .tools
             .iter()
             .filter(|t| {
-                (process_on || t.name() != "process")
+                (process_on || (t.name() != "process" && t.name() != marv_tools::browser::BROWSER))
                     && (notify_on || t.name() != marv_tools::notify::NOTIFY)
                     && (wake_on || t.name() != marv_tools::wake_me::WAKE_ME)
                     && (db_on || t.name() != marv_tools::db::DB)
@@ -1502,7 +1505,8 @@ impl MarvSession {
         if init.files_anywhere && !init.sandbox {
             specs = specs.into_iter().map(marv_tools::bash::unsandboxed_spec).collect();
         }
-        specs.retain(|s| process_on || s.name != "process");
+        // #320: the browser runs in the sandbox and reaches the servers through the process door's relay: with it only.
+        specs.retain(|s| process_on || (s.name != "process" && s.name != marv_tools::browser::BROWSER));
         specs.retain(|s| notify_on || s.name != marv_tools::notify::NOTIFY);
         specs.retain(|s| wake_on || s.name != marv_tools::wake_me::WAKE_ME);
         specs.retain(|s| db_on || s.name != marv_tools::db::DB);
@@ -1661,6 +1665,7 @@ impl MarvSession {
             }),
             checkpoints,
             peers: Arc::default(),
+            browser: Arc::default(),
             start_taint_marked: AtomicBool::new(false),
             radio_hop: Arc::default(),
             subagents: crate::background::Subagents::new(init.on_change.clone(), init.on_notice.clone()),
@@ -2902,6 +2907,8 @@ impl MarvSession {
         ctx.doors.process = self.inner.process_on;
         if self.inner.process_on {
             ctx.processes = self.inner.processes.clone().map(|m| Arc::new(m) as Arc<dyn marv_tools::ProcessHost>);
+            // #320: the session's browser, the main agent's alone (a subagent's context is built without it).
+            ctx.browser = Some(self.inner.browser.clone());
         }
         ctx.forwards = self.inner.processes.clone().map(|m| Arc::new(m) as Arc<dyn marv_tools::ProcessForwards>);
         // #321: the session's interpreter, the main agent's alone.
@@ -4109,6 +4116,8 @@ impl MarvSession {
         self.hold_tool_output(); // the new id's folder (#61)
         // #319: the cleared conversation's subagents go with it (stopped, their reports dropped).
         self.inner.subagents.new_conversation();
+        // #320: and its browser (the page, and what it logged, were that conversation's).
+        self.inner.browser.close();
         // #322: and its language servers (a new conversation starts them again when it needs them).
         self.inner.lsp.shutdown_all().await;
         // #321: and so does what its Python defined.
@@ -4155,6 +4164,7 @@ impl MarvSession {
         let Some(saved) = saved else { return Ok(None) };
         // #319: the subagents of the conversation being left go with it (stopped, their reports dropped). Not under
         // the state lock: it tells the UI, which reads the session back.
+        self.inner.browser.close();
         self.inner.subagents.new_conversation();
         // #322: and its language servers.
         self.inner.lsp.shutdown_all().await;
@@ -4726,6 +4736,7 @@ impl MarvSession {
             notifier.settle(std::time::Duration::from_millis(1500)).await;
         }
         self.inner.subagents.stop_all();
+        self.inner.browser.close();
         self.inner.python.close().await;
     }
 
@@ -5041,7 +5052,7 @@ impl MarvSession {
             .iter()
             .filter(|t| {
                 (init.plan || t.name() != "plan")
-                    && (self.inner.process_on || t.name() != "process")
+                    && (self.inner.process_on || (t.name() != "process" && t.name() != marv_tools::browser::BROWSER))
                     && (self.inner.notify_on || t.name() != marv_tools::notify::NOTIFY)
                     && (self.inner.wake_on || t.name() != marv_tools::wake_me::WAKE_ME)
                     && (self.inner.db_on || t.name() != marv_tools::db::DB)
@@ -8352,7 +8363,9 @@ mod turn_tests {
             let images = images_in(sent);
             if vision == Some(true) {
                 assert_eq!(images.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["figure-1.png"]);
-                assert!(matches!(sent.last(), Some(ChatTurn::User { text, .. }) if text.starts_with("Marv: the figures")));
+                assert!(
+                    matches!(sent.last(), Some(ChatTurn::User { text, .. }) if text.starts_with("Marv: the images your tool calls made"))
+                );
                 session.flush().await;
                 let resumed = make(&dirs, factory(), |i| i.sessions = Some(sessions.clone()));
                 resumed.resume(ResumeTarget::Id(session.id())).await.unwrap().unwrap();

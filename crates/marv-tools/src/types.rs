@@ -630,6 +630,8 @@ pub struct ToolContext {
     /// lower an ordinary ask to a run, the way the user's own `"approve"` config does, or make a call ask; never more
     /// (see [`HookPermission`]). A hook's "deny" never reaches here: the runner answers the call itself.
     pub hook_permission: HookPermission,
+    /// #320: the session's browser, for the `browser` tool. The main agent's only (None in a subagent's context).
+    pub browser: Option<Arc<crate::browser::BrowserSlot>>,
     /// The `test` tool's last run (#325): its failures, for `failed: true`. The session keeps one across its turns and
     /// a new conversation forgets it; a subagent gets its own.
     pub test_runs: Arc<crate::test_runner::TestRuns>,
@@ -725,6 +727,7 @@ impl ToolContext {
             notify: None,
             wake: None,
             hook_permission: HookPermission::None,
+            browser: None,
             test_runs: Arc::default(),
             lsp: None,
             lsp_check: Vec::new(),
@@ -773,8 +776,9 @@ pub struct ToolOutput {
     /// The turn ends after this step (#327: `wake_me` set a wake-up, so there's nothing to do until it fires): no
     /// further request is made, the step's other calls still finish.
     pub ends_turn: bool,
-    /// Figures the python tool saved (#321), as host paths. The session makes images of them for a model that reads
-    /// images, and only for that tool's results; never sent as text (the output names them).
+    /// Figures the python tool saved (#321), and the browser's screenshots (#320), as host paths. The session makes
+    /// images of them for a model that reads images, and only for those two tools' results; never sent as text (the
+    /// output names them).
     pub figures: Vec<PathBuf>,
 }
 

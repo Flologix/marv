@@ -109,6 +109,8 @@ pub fn builtin_tools() -> &'static [ToolRef] {
             // #321: next to bash, the other way to run code.
             Arc::new(crate::python::PythonTool),
             Arc::new(crate::process::ProcessTool),
+            // #320: after process, whose servers it opens.
+            Arc::new(crate::browser::Browser),
             Arc::new(crate::wait::Wait::default()),
             // #327: after wait, the other way to come back to something that isn't ready.
             Arc::new(crate::wake_me::WakeMe),
@@ -959,6 +961,8 @@ mod tests {
                 // marv-rs (#321): after bash.
                 "python",
                 "process",
+                // marv-rs (#320): after process, whose servers it opens.
+                "browser",
                 // marv-rs (#323): after process.
                 "wait",
                 // marv-rs (#327): after wait.
@@ -982,10 +986,10 @@ mod tests {
             ]
         );
         assert!(!tool_specs_for(false, true, true).iter().any(|s| s.name == "skill"));
-        assert_eq!(tool_specs_for(true, true, true).len(), 27);
+        assert_eq!(tool_specs_for(true, true, true).len(), 28);
         assert!(!tool_specs_for(true, true, true).iter().any(|s| s.name == "exit_plan"));
         assert!(!tool_specs_for(true, false, true).iter().any(|s| s.name == "plan"));
-        assert_eq!(tool_specs_for(true, false, true).len(), 26);
+        assert_eq!(tool_specs_for(true, false, true).len(), 27);
         // github only where it's offered (#47), the same values every time (cache).
         assert!(!tool_specs_for(true, true, false).iter().any(|s| s.name == "github"));
         assert_eq!(tool_specs_for(true, true, true), tool_specs_for(true, true, true));
@@ -1181,6 +1185,11 @@ mod tests {
             ("process", json!({"action": "stop", "name": "dev"})),
             ("process", json!({"action": "list"})),
             ("process", json!({"action": "serve", "path": "dist"})),
+            ("browser", json!({"action": "open", "url": "localhost:5173"})),
+            ("browser", json!({"action": "snapshot"})),
+            ("browser", json!({"action": "click", "ref": "e1"})),
+            ("browser", json!({"action": "type", "ref": "e1", "text": "x"})),
+            ("browser", json!({"action": "eval", "js": "1"})),
             ("wait", json!({"conditions": [{"type": "port", "port": 3000}]})),
             ("wake_me", json!({"in": "15m", "note": "n"})),
             ("memory", json!({"action": "add", "scope": "project", "text": "t"})),

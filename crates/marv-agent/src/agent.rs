@@ -579,10 +579,11 @@ impl ToolRun {
     }
 }
 
-/// #321: what goes with the figures a step's python calls drew (the images follow it in the same user turn).
+/// #321: what goes with the figures a step's python calls drew, and #320's browser screenshots (the images follow it
+/// in the same user turn).
 pub fn figures_note(images: &[marv_core::ImagePart]) -> String {
     let names: Vec<&str> = images.iter().map(|i| i.name.as_str()).collect();
-    format!("Marv: the figures your python call drew, attached as images: {}.", names.join(", "))
+    format!("Marv: the images your tool calls made (python figures, browser screenshots), attached: {}.", names.join(", "))
 }
 
 /// How the loop runs tools. Implemented by `marv-session` (wrapping marv-tools' `run_tool` with
