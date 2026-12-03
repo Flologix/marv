@@ -618,6 +618,12 @@ pub struct ToolContext {
     /// The `test` tool's last run (#325): its failures, for `failed: true`. The session keeps one across its turns and
     /// a new conversation forgets it; a subagent gets its own.
     pub test_runs: Arc<crate::test_runner::TestRuns>,
+    /// The session's language servers (#187, #322), for the `code` tool and the diagnostics after an edit: the main
+    /// agent's only. None: no code navigation, and edits aren't checked by a server.
+    pub lsp: Option<Arc<crate::lsp::Lsp>>,
+    /// The languages whose edits the language servers check (#187: the session's `diagnostics` setting, with the
+    /// sandbox on). Empty: none.
+    pub lsp_check: Vec<crate::lsp::Language>,
 }
 
 /// A `preToolUse` hook's answer about a call that may run (#304). The hooks run outside the sandbox from the user's
@@ -702,6 +708,8 @@ impl ToolContext {
             notify: None,
             hook_permission: HookPermission::None,
             test_runs: Arc::default(),
+            lsp: None,
+            lsp_check: Vec::new(),
         }
     }
 

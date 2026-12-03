@@ -552,7 +552,7 @@ pub fn target_key(absolute: &Path) -> PathBuf {
 }
 
 /// A path of the patch, resolved for writing: inside the project, outside `.git` when confined, not a folder.
-fn resolve_target(ctx: &ToolContext, path: &str) -> Result<(PathBuf, String), ToolError> {
+pub(crate) fn resolve_target(ctx: &ToolContext, path: &str) -> Result<(PathBuf, String), ToolError> {
     let absolute = resolve_in_project(ctx, path)?;
     if ctx.confined {
         refuse_git(&ctx.root, &absolute)?;
@@ -728,7 +728,7 @@ fn patch_fuzzy_note(fuzzy: Fuzzy) -> &'static str {
 }
 
 /// The line a file of the patch gets in the preview, and in the result.
-fn heading(change: &FileChange, done: bool) -> String {
+pub(crate) fn heading(change: &FileChange, done: bool) -> String {
     let (verb_now, verb_done) = match change.kind {
         ChangeKind::Add => ("Add", "Added"),
         ChangeKind::Update => ("Update", "Updated"),
@@ -743,7 +743,7 @@ fn heading(change: &FileChange, done: bool) -> String {
 }
 
 /// A file's diff: before (nothing for an Add) to after (nothing for a Delete).
-fn change_diff(before: Option<&str>, after: Option<&str>) -> crate::diff::Diff {
+pub(crate) fn change_diff(before: Option<&str>, after: Option<&str>) -> crate::diff::Diff {
     match (before, after) {
         (None, Some(after)) => {
             let lines = added_lines(after);
@@ -755,9 +755,9 @@ fn change_diff(before: Option<&str>, after: Option<&str>) -> crate::diff::Diff {
 }
 
 /// One file the run wrote (or removed), with the formatter's result for written ones.
-struct Written {
-    change: FileChange,
-    formatted: Option<crate::formatter::Formatted>,
+pub(crate) struct Written {
+    pub(crate) change: FileChange,
+    pub(crate) formatted: Option<crate::formatter::Formatted>,
 }
 
 /// Writes a new file (an Add, a Move's destination): never over one that appeared since the plan (outside Marv's
@@ -775,7 +775,7 @@ async fn create_new(absolute: &Path, content: &str) -> std::io::Result<()> {
 /// Applies a planned patch under its locks: adds, updates and Move destinations first (formatted as they are
 /// written), then Move sources are removed, then deletes. Stops at the first I/O error: what was done, and what
 /// failed.
-async fn write_plan(planned: PatchPlan, ctx: &ToolContext) -> (Vec<Written>, Option<String>) {
+pub(crate) async fn write_plan(planned: PatchPlan, ctx: &ToolContext) -> (Vec<Written>, Option<String>) {
     let mut written = Vec::new();
     let (deletes, writes): (Vec<FileChange>, Vec<FileChange>) =
         planned.files.into_iter().partition(|f| f.kind == ChangeKind::Delete);
