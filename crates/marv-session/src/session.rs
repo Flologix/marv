@@ -32,7 +32,7 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
 use std::panic::AssertUnwindSafe;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -135,11 +135,11 @@ impl SessionMode {
 /// The built-in tools plan mode keeps (#303): reading, searching, the plan checklist, questions, and `exit_plan`. A
 /// list of what stays, not of what goes, so a new tool is left out of plan mode until someone decides otherwise. bash
 /// is out entirely: telling a read-only command from one that writes isn't reliable enough to offer it here.
-pub const PLAN_MODE_TOOLS: [&str; 10] =
-    ["read_file", "glob", "grep", "web_fetch", "web_search", "skill", "plan", "ask_user", "exit_plan", "recall"];
+pub const PLAN_MODE_TOOLS: [&str; 11] =
+    ["read_file", "glob", "grep", "code", "web_fetch", "web_search", "skill", "plan", "ask_user", "exit_plan", "recall"];
 
 /// Told to the model (at the start of the person's message) when plan mode starts. Marv's own words.
-pub const PLAN_MODE_NOTE: &str = "Marv: plan mode is on. You can read and search (read_file, glob, grep, and web_fetch and web_search where offered), but the tools that change files, run commands or save memories are left out until the user approves a plan. Explore what you need, ask with ask_user if a choice is unclear, then call exit_plan with your plan in Markdown: a one-line goal, then the steps as a list.";
+pub const PLAN_MODE_NOTE: &str = "Marv: plan mode is on. You can read and search (read_file, glob, grep, code, and web_fetch and web_search where offered), but the tools that change files, run commands or save memories are left out until the user approves a plan. Explore what you need, ask with ask_user if a choice is unclear, then call exit_plan with your plan in Markdown: a one-line goal, then the steps as a list.";
 /// Told when plan mode ends any other way than an approved plan (`/mode default`).
 pub const DEFAULT_MODE_NOTE: &str = "Marv: plan mode is off: every tool is back.";
 
@@ -1034,6 +1034,9 @@ struct Inner {
     diagnostics: Vec<(Language, Arc<Checker<Diagnostic>>)>,
     /// The check cache (#187) the checkers that keep a build cache share.
     check_cache: Option<Arc<crate::diagnostics::cache::CheckCache>>,
+    /// The language servers (#187, #322): the `code` tool's, and the diagnostics after an edit. They belong to the
+    /// conversation's session: started at first use, ended by `close()`, `clear()`, `resume()` and `fork()`.
+    lsp: Arc<marv_tools::lsp::Lsp>,
     project_checks: Arc<Checker<Violation>>,
     /// Whether this session offers the process tool (Marv #51; decided at construction: it changes the tool list and
     /// the prompt).
@@ -1196,6 +1199,32 @@ fn diagnostic_checkers(cache: &Option<Arc<crate::diagnostics::cache::CheckCache>
             let mut checker = Checker::new(kind, None);
             checker.cache = cache.clone();
             (language, Arc::new(checker))
+        })
+        .collect()
+}
+
+/// rust-analyzer's build folder (#322): its repository's key folder in the check cache, as cargo check's (made when
+/// the server starts, with the cache's checks: never a symlink or someone else's folder).
+fn rust_analyzer_cache(
+    cache: &Option<Arc<crate::diagnostics::cache::CheckCache>>,
+    root: &Path,
+) -> Option<marv_tools::lsp::CacheDir> {
+    let cache = cache.clone()?;
+    let root = root.to_path_buf();
+    Some(Arc::new(move || cache.key_dir(&crate::diagnostics::cache::repo_key(&root)).ok()))
+}
+
+/// The languages whose edits the language servers check (#187): the ones `diagnostics` has on.
+fn lsp_languages(diagnostics: Diagnostics) -> Vec<marv_tools::lsp::Language> {
+    use marv_tools::lsp::Language as L;
+    Language::ALL
+        .into_iter()
+        .filter(|l| diagnostics.get(*l))
+        .map(|l| match l {
+            Language::TypeScript => L::TypeScript,
+            Language::Rust => L::Rust,
+            Language::Python => L::Python,
+            Language::Go => L::Go,
         })
         .collect()
 }
@@ -1562,6 +1591,7 @@ impl MarvSession {
             loaded: Arc::default(),
             nested: Arc::new(crate::instructions::NestedInstructions::new(init.nested_trust.clone())),
             diagnostics: diagnostic_checkers(&check_cache),
+            lsp: Arc::new(marv_tools::lsp::Lsp::new(&init.root, rust_analyzer_cache(&check_cache, &init.root))),
             check_cache,
             project_checks: Arc::new(Checker::new(Arc::new(crate::checks::kind::ProjectChecksKind), None)),
             process_on,
@@ -2748,6 +2778,10 @@ impl MarvSession {
         // project's own code). Off by config, and nothing runs where the sandbox is off either.
         ctx.formatter = marv_tools::formatter::ProjectFormatter::hook(&formatter, ctx.sandbox.enabled);
         ctx.checkpoint = checkpoint.map(|c| c as Arc<dyn marv_tools::Checkpoint>);
+        // #322: the session's language servers, the main agent's alone (a subagent's context is built without them).
+        // #187: the edits they check, per the `diagnostics` setting; nothing runs where the sandbox is off.
+        ctx.lsp = Some(self.inner.lsp.clone());
+        ctx.lsp_check = if ctx.sandbox.enabled { lsp_languages(diagnostics) } else { Vec::new() };
         ctx.taint = self.inner.taint.clone();
         ctx.file_versions = self.inner.file_versions.clone();
         ctx.deadline = init.deadline;
@@ -3983,6 +4017,8 @@ impl MarvSession {
         self.hold_tool_output(); // the new id's folder (#61)
         // #319: the cleared conversation's subagents go with it (stopped, their reports dropped).
         self.inner.subagents.new_conversation();
+        // #322: and its language servers (a new conversation starts them again when it needs them).
+        self.inner.lsp.shutdown_all().await;
         // #321: and so does what its Python defined.
         self.inner.python.shutdown().await;
         lock(&self.inner.loaded).clear();
@@ -4027,6 +4063,8 @@ impl MarvSession {
         // #319: the subagents of the conversation being left go with it (stopped, their reports dropped). Not under
         // the state lock: it tells the UI, which reads the session back.
         self.inner.subagents.new_conversation();
+        // #322: and its language servers.
+        self.inner.lsp.shutdown_all().await;
         // #321: what the left conversation's Python defined goes too.
         self.inner.python.shutdown().await;
         let (resumed, id) = {
@@ -4588,6 +4626,7 @@ impl MarvSession {
         if let Some(processes) = &self.inner.processes {
             processes.close_all().await;
         }
+        self.inner.lsp.shutdown_all().await;
         // #324: a notification on its way (the last turn's end) gets a moment to arrive.
         if let Some(notifier) = &self.inner.init.notify {
             notifier.settle(std::time::Duration::from_millis(1500)).await;
@@ -6201,7 +6240,7 @@ mod turn_tests {
         for gone in ["edit_file", "write_file", "bash", "process", "memory", "agent"] {
             assert!(!offered.contains(&gone.to_string()), "{gone} offered in plan mode: {offered:?}");
         }
-        for kept in ["read_file", "glob", "grep", "plan", "ask_user", "exit_plan", "recall"] {
+        for kept in ["read_file", "glob", "grep", "code", "plan", "ask_user", "exit_plan", "recall"] {
             assert!(offered.contains(&kept.to_string()), "{kept} missing: {offered:?}");
         }
         assert!(!dirs.project.join("a.txt").exists(), "nothing was written");

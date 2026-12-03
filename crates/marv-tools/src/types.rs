@@ -617,6 +617,12 @@ pub struct ToolContext {
     /// lower an ordinary ask to a run, the way the user's own `"approve"` config does, or make a call ask; never more
     /// (see [`HookPermission`]). A hook's "deny" never reaches here: the runner answers the call itself.
     pub hook_permission: HookPermission,
+    /// The session's language servers (#187, #322), for the `code` tool and the diagnostics after an edit: the main
+    /// agent's only. None: no code navigation, and edits aren't checked by a server.
+    pub lsp: Option<Arc<crate::lsp::Lsp>>,
+    /// The languages whose edits the language servers check (#187: the session's `diagnostics` setting, with the
+    /// sandbox on). Empty: none.
+    pub lsp_check: Vec<crate::lsp::Language>,
 }
 
 /// A `preToolUse` hook's answer about a call that may run (#304). The hooks run outside the sandbox from the user's
@@ -701,6 +707,8 @@ impl ToolContext {
             web_search: Arc::default(),
             notify: None,
             hook_permission: HookPermission::None,
+            lsp: None,
+            lsp_check: Vec::new(),
         }
     }
 
