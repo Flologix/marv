@@ -459,6 +459,8 @@ impl MarvSession {
         // #319: running background subagents aren't carried into the copy: their reports were for the original, which
         // is saved and can't receive them. Stopped, their reports dropped (the copy starts with none).
         self.inner.subagents.new_conversation();
+        // #322: the original's language servers end with it; the copy starts its own when it needs them.
+        self.inner.lsp.shutdown_all().await;
         store.copy_pages(root, &from, &fresh.id);
         // #175: the copy's turns name the original's images: its own copies, so either can be deleted alone.
         store.copy_images(root, &from, &fresh.id);
