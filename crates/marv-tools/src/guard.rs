@@ -18,6 +18,8 @@
 //!   signal whose default would end the guard and leave the command unwatched ([`PASSED_ON`]). They're caught, not
 //!   ignored (an ignored signal stays ignored across exec). The guard is in the group, so it gets its own copy back:
 //!   that echo is skipped, once per signal passed on.
+//! - **passes on exactly the environment it was given** (the plan's): not `__CF_USER_TEXT_ENCODING`, which macOS's
+//!   CoreFoundation adds to the guard's own environment when a dependency loads it ([`CF_TEXT_ENCODING`], #329).
 //! - **exits with the command's code**, 128 + n when signal n ended it (`marv_tools::relay::exit_code`, as bash's
 //!   results report it), 127 when it couldn't start.
 //!
@@ -36,6 +38,9 @@ use std::time::Duration;
 
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::{Pid, getpgrp, getpid, getppid, getsid, setsid};
+
+/// The variable CoreFoundation adds to a macOS process's own environment when it loads: never the plan's.
+pub const CF_TEXT_ENCODING: &str = "__CF_USER_TEXT_ENCODING";
 
 /// How often the guard checks that its parent is still the one it was given.
 pub const POLL: Duration = Duration::from_millis(200);
@@ -103,7 +108,11 @@ async fn supervise(parent: Pid, program: &OsString, args: &[OsString]) -> i32 {
         let arrived = arrived.clone();
         tokio::spawn(async move { while stream.recv().await.is_some() && arrived.send(passed).is_ok() {} });
     }
-    let mut child = match tokio::process::Command::new(program).args(args).spawn() {
+    // The command gets the plan's environment, which `sandbox-exec` handed the guard, and nothing the guard's own start
+    // added: macOS's CoreFoundation, loaded into Marv by a dependency (tokio-postgres' `whoami` links
+    // SystemConfiguration, #329), sets `__CF_USER_TEXT_ENCODING` in the process's environment when it initialises,
+    // and an exec would pass that on.
+    let mut child = match tokio::process::Command::new(program).args(args).env_remove(CF_TEXT_ENCODING).spawn() {
         Ok(child) => child,
         Err(e) => {
             eprintln!("marv __guard: couldn't start {}: {e}", program.to_string_lossy());
