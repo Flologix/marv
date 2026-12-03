@@ -162,10 +162,15 @@ pub fn sandboxed_options(run: &CheckRun) -> RunOptions {
 
 /// The real runner: [`sandboxed_options`] through `marv_tools::bash::run_command`.
 pub fn sandboxed() -> RunCheck {
-    Arc::new(|run: CheckRun, cancel: CancellationToken| {
+    sandboxed_with(marv_core::permits::Gate::default())
+}
+
+/// [`sandboxed`], each command asking `permits` for its permit first.
+pub fn sandboxed_with(permits: marv_core::permits::Gate) -> RunCheck {
+    Arc::new(move |run: CheckRun, cancel: CancellationToken| {
+        let sandbox = marv_sandbox::Sandbox { permits: permits.clone(), ..marv_sandbox::Sandbox::from_env(true) };
         async move {
-            let result =
-                marv_tools::bash::run_command(sandboxed_options(&run), &marv_sandbox::Sandbox::from_env(true), &cancel).await;
+            let result = marv_tools::bash::run_command(sandboxed_options(&run), &sandbox, &cancel).await;
             CommandResult {
                 output: result.output,
                 exit_code: result.exit_code,
@@ -348,6 +353,8 @@ pub struct TurnOptions<E> {
     pub cancel: CancellationToken,
     pub on_status: Arc<dyn Fn(bool) + Send + Sync>,
     pub on_result: Arc<dyn Fn(CheckOutcome<E>) + Send + Sync>,
+    /// The host's permits (`marv_core::permits`): each check command waits for one like the agent's commands.
+    pub permits: marv_core::permits::Gate,
 }
 
 /// Locks a std mutex, through a poisoning (a panicked holder left nothing half-done here).
@@ -546,7 +553,7 @@ impl<E: Clone + Send + Sync + 'static> Checker<E> {
         }
         let turn = Arc::new(Turn {
             checker: self.clone(),
-            run: self.run.clone().unwrap_or_else(sandboxed),
+            run: self.run.clone().unwrap_or_else(|| sandboxed_with(options.permits.clone())),
             options,
             unavailable: AtomicBool::new(false),
             baseline: tokio::sync::Mutex::new(Baseline::NotTaken),
@@ -1274,6 +1281,7 @@ pub(crate) mod testing {
                 cancel,
                 on_status: Arc::new(move |s| st.lock().unwrap().push(s)),
                 on_result: Arc::new(move |x| r.lock().unwrap().push(x)),
+                permits: Default::default(),
             });
             Self { checks, results, statuses }
         }
@@ -1669,6 +1677,7 @@ mod tests {
                 cancel: CancellationToken::new(),
                 on_status: Arc::new(|_| panic!("ui")),
                 on_result: Arc::new(|_| panic!("ui")),
+                permits: Default::default(),
             })
             .unwrap();
         checks.before_change.before_change().await;

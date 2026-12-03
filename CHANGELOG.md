@@ -6,6 +6,10 @@ What counts as Marv's public API: the `marv` command's flags, subcommands and sl
 
 ## [Unreleased]
 
+### Added
+
+- Library: **permits before each model request and command** (`marv_core::permits`), for hosts running many agents at once. A host sets `SessionInit::permits` to its own admission policy; each request then waits for a permit, held while its reply streams, and each command (bash, the checks, subagents' too) waits for one after its approval and holds it until it ends. A stop while waiting ends the step unsent. Without a host policy (`marv`, `marv -p`) nothing waits.
+
 ### Changed
 
 - Mesh: opening a door sweeps the folder's dead sockets at most once a minute per process. A process with many doors (Marv OS with a thousand chats on the mesh) connected to every socket in the folder for each door it opened. A dead socket can stay up to a minute longer; `marv mesh ls` skips it meanwhile.

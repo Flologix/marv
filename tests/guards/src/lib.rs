@@ -153,6 +153,7 @@ pub fn sandbox_with_home(home: &Path) -> Sandbox {
         config_dir: Some(home.join(".marv")),
         scratch: None,
         assume_backend: false,
+        permits: Default::default(),
     }
 }
 

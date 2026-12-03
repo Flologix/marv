@@ -82,6 +82,7 @@ async fn checks_run_only_sandboxed_with_the_project_read_only_and_no_network() {
         let kept = told.clone();
         let checks = Arc::new(checker)
             .turn(TurnOptions {
+                permits: Default::default(),
                 root: project.path().to_path_buf(),
                 sandbox,
                 cancel: CancellationToken::new(),
@@ -201,6 +202,7 @@ async fn a_check_writes_only_its_own_cache_key_folder() {
     checker.cache = Some(cache.clone());
     let checks = Arc::new(checker)
         .turn(TurnOptions {
+            permits: Default::default(),
             root: project.path().to_path_buf(),
             sandbox: true,
             cancel: CancellationToken::new(),

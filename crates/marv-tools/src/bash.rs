@@ -214,6 +214,13 @@ pub async fn run_command(
         private_env,
     } = options;
     let started = |output: String| CommandResult { output, exit_code: None, timeout: Some(timeout), ..Default::default() };
+    // The host's permit (Flologix/marv-os#6), held until the command ends: a busy machine makes it wait here, before
+    // its timeout starts. A stop while it waits ends it unstarted.
+    let _permit = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return CommandResult { aborted: true, ..started(String::new()) },
+        permit = sandbox.permits.acquire(marv_core::permits::Need::Command) => permit,
+    };
     // stderr into stdout, so the output stays in order; then the check that a pipe didn't hide a failure (#81).
     // A command with `||` handles failures itself (`… | tail -2 || true`): left as it is.
     let check = if pipe_check && !command.contains("||") { PIPE_CHECK } else { "" };
@@ -1396,6 +1403,57 @@ mod tests {
         let result = run_command(options, &Sandbox::from_env(true), &cancel).await;
         assert!(result.aborted, "{result:?}");
         assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+    }
+
+    /// The host's permits (Flologix/marv-os#6) as one semaphore.
+    struct Slots(std::sync::Arc<tokio::sync::Semaphore>);
+    impl marv_core::permits::Permits for Slots {
+        fn acquire(&self, need: marv_core::permits::Need) -> marv_core::permits::PermitFuture {
+            assert_eq!(need, marv_core::permits::Need::Command);
+            let slots = self.0.clone();
+            Box::pin(async move { marv_core::permits::Permit::holding(slots.acquire_owned().await.unwrap()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_command_waits_for_the_hosts_permit_before_its_timeout_starts_and_holds_it_until_it_ends() {
+        let root = TempDir::new("bash-permit");
+        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let sandbox = Sandbox {
+            permits: marv_core::permits::Gate::new(std::sync::Arc::new(Slots(slots.clone()))),
+            ..Sandbox::from_env(false)
+        };
+        let other = slots.clone().acquire_owned().await.unwrap();
+        let options = RunOptions { timeout: Duration::from_millis(500), ..options("echo ran", root.path()) };
+        let run = tokio::spawn(async move { run_command(options, &sandbox, &CancellationToken::new()).await });
+        // Waiting longer than its timeout doesn't time it out: the timeout starts with the command.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(!run.is_finished(), "waits for the permit");
+        drop(other);
+        let result = tokio::time::timeout(Duration::from_secs(5), run).await.expect("not stuck").unwrap();
+        assert_eq!((result.output.trim(), result.exit_code, result.timed_out), ("ran", Some(0), false));
+        assert_eq!(slots.available_permits(), 1, "given back");
+    }
+
+    #[tokio::test]
+    async fn a_stop_while_waiting_for_a_permit_ends_the_command_unstarted() {
+        let root = TempDir::new("bash-permit-stop");
+        let sandbox = Sandbox {
+            permits: marv_core::permits::Gate::new(std::sync::Arc::new(Slots(std::sync::Arc::new(tokio::sync::Semaphore::new(
+                0,
+            ))))),
+            ..Sandbox::from_env(false)
+        };
+        let marker = root.path().join("started");
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stop.cancel();
+        });
+        let result = run_command(options(&format!("touch '{}'", marker.display()), root.path()), &sandbox, &cancel).await;
+        assert!(result.aborted && result.exit_code.is_none(), "{result:?}");
+        assert!(!marker.exists(), "never started");
     }
 
     #[tokio::test]

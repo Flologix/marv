@@ -178,6 +178,9 @@ pub struct Sandbox {
     /// a command still can't start without the backend.
     #[doc(hidden)]
     pub assume_backend: bool,
+    /// Where each command asks for its permit before it starts (`marv_core::permits`, Flologix/marv-os#6). Default: no
+    /// host policy, every command starts at once.
+    pub permits: marv_core::permits::Gate,
 }
 
 /// One command's mounts beyond the session's: see [`SandboxOptions`] for what each means.
@@ -214,6 +217,7 @@ impl Sandbox {
             config_dir: Some(config_dir(std::env::var_os("MARV_CONFIG_DIR"), std::env::current_dir().ok().as_deref(), &home)),
             scratch: None,
             assume_backend: false,
+            permits: Default::default(),
         }
     }
 

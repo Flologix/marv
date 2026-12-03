@@ -86,6 +86,7 @@ fn turn(project: &Path, cache: &Arc<CheckCache>, run: RunCheck) -> (TurnChecks, 
     let kept = told.clone();
     let checks = Arc::new(checker)
         .turn(TurnOptions {
+            permits: Default::default(),
             root: project.to_path_buf(),
             sandbox: true,
             cancel: CancellationToken::new(),

@@ -864,6 +864,9 @@ pub struct AgentOptions {
     pub answer_checkpoint: u32,
     /// marv-rs #303: a new tool list mid-run ([`Retool`]). None: the list is fixed for the run.
     pub retool: Option<Retool>,
+    /// Where each request asks for its permit (`marv_core::permits`, Flologix/marv-os#6), held while the reply
+    /// streams. Default: no host policy, every request goes at once.
+    pub permits: marv_core::permits::Gate,
 }
 
 impl AgentOptions {
@@ -898,6 +901,7 @@ impl AgentOptions {
             deadline: None,
             answer_checkpoint: 0,
             retool: None,
+            permits: Default::default(),
         }
     }
 }
@@ -1163,6 +1167,8 @@ enum Phase {
         wrap_up: Option<String>,
         /// This request's own stop (a child of the run's), so the deadline's wrap-up can drop just it.
         request: CancellationToken,
+        /// The host's permit for this request, given back when the reply is done (the phase moves on).
+        permit: marv_core::permits::Permit,
     },
     Tools(Tools),
     /// The step's calls are all answered: `on_full`.
@@ -1439,10 +1445,19 @@ impl LoopState {
                         CUT_OFF_RETRY_EFFORT
                     }),
                 };
+                // The host's permit first (a busy provider or machine makes the step wait here). A stop while it waits
+                // goes on to the provider, which sends nothing for a stopped request and ends the stream.
+                let permit = tokio::select! {
+                    biased;
+                    () = request.cancelled() => marv_core::permits::Permit::free(),
+                    permit = self.options.permits.acquire(marv_core::permits::Need::ModelRequest {
+                        provider: self.options.provider.name().to_string(),
+                    }) => permit,
+                };
                 let stream = self.options.provider.stream(&snapshot, options);
-                self.phase = Phase::Streaming { stream, reply: StepReply::default(), wrap_up, request };
+                self.phase = Phase::Streaming { stream, reply: StepReply::default(), wrap_up, request, permit };
             }
-            Phase::Streaming { mut stream, mut reply, wrap_up, request } => {
+            Phase::Streaming { mut stream, mut reply, wrap_up, request, permit } => {
                 // The wrap-up time came while the reply has only reasoned: drop it and ask again with the note.
                 let warn_at = self.wrap_up_at(&reply, wrap_up.is_some());
                 if warn_at.is_some_and(|at| std::time::Instant::now() >= at) {
@@ -1465,7 +1480,7 @@ impl LoopState {
                         if reply.looped {
                             self.decide(reply, wrap_up);
                         } else {
-                            self.phase = Phase::Streaming { stream, reply, wrap_up, request };
+                            self.phase = Phase::Streaming { stream, reply, wrap_up, request, permit };
                         }
                     }
                     Next::Event(None) => self.decide(reply, wrap_up),
@@ -3070,6 +3085,63 @@ mod tests {
         let h = history(vec![user("go")]);
         collect(options(provider, &h, plain())).await;
         assert_eq!(snapshot(&h), [user(&format!("go\n\n{EMPTY_REPLY_NOTE}")), said("Done.")]);
+    }
+
+    /// The host's permits (Flologix/marv-os#6) as one semaphore, recording what each step asked for.
+    struct Slots {
+        slots: Arc<tokio::sync::Semaphore>,
+        asked: std::sync::Mutex<Vec<marv_core::permits::Need>>,
+    }
+    impl marv_core::permits::Permits for Slots {
+        fn acquire(&self, need: marv_core::permits::Need) -> marv_core::permits::PermitFuture {
+            self.asked.lock().unwrap().push(need);
+            let slots = self.slots.clone();
+            Box::pin(async move { marv_core::permits::Permit::holding(slots.acquire_owned().await.unwrap()) })
+        }
+    }
+    fn slots(n: usize) -> Arc<Slots> {
+        Arc::new(Slots { slots: Arc::new(tokio::sync::Semaphore::new(n)), asked: Default::default() })
+    }
+
+    #[tokio::test]
+    async fn each_request_waits_for_the_hosts_permit_and_gives_it_back_when_its_reply_is_done() {
+        let provider = Arc::new(ScriptedProvider::new(vec![use_tools(&[call("c1", "a.ts")]), say("Read.")]));
+        let h = history(vec![user("read a")]);
+        let host = slots(1);
+        // Someone else holds the only permit: nothing is sent.
+        let other = host.slots.clone().acquire_owned().await.unwrap();
+        let run = tokio::spawn(collect(AgentOptions {
+            permits: marv_core::permits::Gate::new(host.clone()),
+            ..options(provider.clone(), &h, plain())
+        }));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(provider.requests().is_empty(), "waits for the permit");
+        drop(other);
+        // One permit, two requests: the first reply gave it back.
+        let events = tokio::time::timeout(Duration::from_secs(5), run).await.expect("not stuck").unwrap();
+        assert_eq!(end(&events), Some(StopReason::End));
+        assert_eq!(provider.requests().len(), 2);
+        let scripted = marv_core::permits::Need::ModelRequest { provider: "scripted".into() };
+        assert_eq!(*host.asked.lock().unwrap(), [scripted.clone(), scripted]);
+        assert_eq!(host.slots.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_stop_while_waiting_for_a_permit_ends_the_run_unsent() {
+        let provider = Arc::new(ScriptedProvider::new(vec![say("never asked")]));
+        let h = history(vec![user("go")]);
+        let host = slots(0);
+        let cancel = CancellationToken::new();
+        let run = tokio::spawn(collect(AgentOptions {
+            permits: marv_core::permits::Gate::new(host.clone()),
+            ..AgentOptions::new(provider.clone(), h.clone(), "S".into(), specs(), Arc::new(plain()), cancel.clone())
+        }));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel.cancel();
+        let events = tokio::time::timeout(Duration::from_secs(5), run).await.expect("not stuck").unwrap();
+        assert_eq!(end(&events), Some(StopReason::Aborted));
+        assert_eq!(host.asked.lock().unwrap().len(), 1);
+        assert!(provider.requests().is_empty() || provider.requests()[0].1.cancel.is_cancelled());
     }
 
     #[tokio::test]

@@ -567,6 +567,9 @@ pub struct SessionInit {
     /// Extra writable sandbox folders (#98): the config's `"writable"`, resolved (`writable::resolve`) and
     /// canonical, bound read-write into every command's sandbox. Empty: the project is the only writable place.
     pub writable: Vec<PathBuf>,
+    /// The host's permits (`marv_core::permits`, Flologix/marv-os#6): each model request and command, the subagents'
+    /// and the checks' too, waits for one. Default: no host policy (`marv`, `marv -p`), nothing waits.
+    pub permits: marv_core::permits::Gate,
     /// Session-start hooks (#108): the user's own config's only (`crate::hooks::session_start_hooks`), never a project's. Run
     /// for each conversation (the first, after `clear()`, on `resume()`), their output sent once at the start of its
     /// first message. Never in subagents. Default: none.
@@ -671,6 +674,7 @@ impl SessionInit {
             process_manager: None,
             pre_approved: Vec::new(),
             writable: Vec::new(),
+            permits: Default::default(),
             hooks: Vec::new(),
             event_hooks: Arc::default(),
             one_shot: false,
@@ -2723,6 +2727,7 @@ impl MarvSession {
         ctx.added = added;
         // The conversation's own /tmp, kept between its commands and gone with the conversation.
         sandbox.scratch = self.scratch_dir();
+        sandbox.permits = init.permits.clone();
         ctx.sandbox = Arc::new(sandbox);
         ctx.home = ctx.sandbox.home.clone();
         ctx.cancel = stop.clone();
@@ -2832,6 +2837,7 @@ impl MarvSession {
         let runner = Arc::new(runner);
 
         let mut options = AgentOptions::new(provider.clone(), history, system, specs, runner.clone(), stop.clone());
+        options.permits = init.permits.clone();
         options.max_steps = max_steps.unwrap_or(marv_agent::agent::DEFAULT_MAX_STEPS);
         // #90: with debug recording on, the providers collect the raw response payloads for the trajectory.
         options.debug_raw = crate::config::debug_raw();
@@ -3099,6 +3105,7 @@ impl MarvSession {
                     record(check_record(&turn, kind.source(), &result, |added| kind.note(added), size));
                     emit(SessionEvent::Check { label: kind.label(), result });
                 }),
+                permits: self.inner.init.permits.clone(),
             }));
         }
         // The languages' notes share one step's budget (#187 §6.7); the project checks keep their own.
@@ -3116,6 +3123,7 @@ impl MarvSession {
                     record(check_record(&turn, kind.source(), &result, |added| kind.note(added), None));
                     emit(SessionEvent::Checks(result));
                 }),
+                permits: self.inner.init.permits.clone(),
             }));
         }
         combine_checks(parts)
