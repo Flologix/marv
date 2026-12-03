@@ -340,6 +340,26 @@ fn sweep_dead(dir: &Path) {
     }
 }
 
+/// How often [`open_door`] sweeps a folder's dead sockets, per process.
+const SWEEP_EVERY: Duration = Duration::from_secs(60);
+
+/// Whether [`open_door`] sweeps `dir` now: once per [`SWEEP_EVERY`] per folder in this process. A sweep connects to
+/// every socket in the folder, so a process opening many doors (Marv OS with 1,000 chats on the mesh: 999 connects for
+/// the last, about 500,000 for them all, each waking that chat's door) swept for every door; a dead socket stays at most
+/// a minute longer, and [`list`] skips it meanwhile. The door's own name is still checked and a dead one replaced.
+fn sweep_due(dir: &Path, now: std::time::Instant) -> bool {
+    static LAST: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, std::time::Instant>>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let last = last.get_or_insert_with(Default::default);
+    match last.get(dir) {
+        Some(at) if now.saturating_duration_since(*at) < SWEEP_EVERY => false,
+        _ => {
+            last.insert(dir.to_path_buf(), now);
+            true
+        }
+    }
+}
+
 /// [`sweep_dead`] with the folder's lock held, as [`open_door`] does it: the radio's re-list, and a link that was
 /// lost (#124). Blocks while another Marv holds the lock. The lock file is never made here: a door opened in the folder
 /// made it, and a folder on its way out isn't filled again.
@@ -380,7 +400,9 @@ pub fn open_door(sb: Arc<Switchboard>, dir: &Path, info: DoorInfo, approver: Arc
         .open(dir.join(".lock"))
         .map_err(|e| io("the mesh folder's lock", e))?;
     lock.lock().map_err(|e| io("the mesh folder's lock", e))?;
-    sweep_dead(dir);
+    if sweep_due(dir, std::time::Instant::now()) {
+        sweep_dead(dir);
+    }
     if std::fs::symlink_metadata(&socket).is_ok() {
         if !nobody_listens(&socket) {
             return Err(MeshError::Io(format!("a Marv named \"{name}\" is already on the mesh (set MARV_MESH_NAME)")));
@@ -841,17 +863,39 @@ mod tests {
         })
     }
 
+    /// A folder is swept at most once a minute per process: opening many doors (Marv OS's chats) doesn't connect to
+    /// every socket in the folder for each one. Another folder has its own minute.
+    #[test]
+    fn a_folder_is_swept_at_most_once_a_minute() {
+        let t = std::time::Instant::now();
+        let (a, b) = (Path::new("/sweep-due/a"), Path::new("/sweep-due/b"));
+        assert!(sweep_due(a, t));
+        assert!(!sweep_due(a, t + Duration::from_secs(1)));
+        assert!(!sweep_due(a, t + Duration::from_secs(59)));
+        assert!(sweep_due(b, t + Duration::from_secs(1)), "another folder");
+        assert!(sweep_due(a, t + Duration::from_secs(61)));
+    }
+
     #[tokio::test]
     async fn opening_a_door_sweeps_dead_marvs_sockets_only() {
         let mesh = Runtime::new();
-        let _alpha = marv("alpha", &mesh.0, Person::new(None));
+        std::fs::create_dir_all(&mesh.0).unwrap();
+        std::fs::set_permissions(&mesh.0, std::fs::Permissions::from_mode(0o700)).unwrap();
         drop(std::os::unix::net::UnixListener::bind(mesh.0.join("dead.sock")).unwrap());
         assert!(gone_soon(&mesh.0.join("dead.sock")));
         std::fs::write(mesh.0.join("notes.sock"), "not a socket").unwrap();
-        let beta = marv("beta", &mesh.0, Person::new(None));
+        let alpha = marv("alpha", &mesh.0, Person::new(None));
         assert!(!mesh.0.join("dead.sock").exists(), "nothing listens there: swept");
         assert!(mesh.0.join("alpha.sock").exists() && mesh.0.join("notes.sock").exists());
-        assert_eq!(beta.sb.peer_dir(), Some(mesh.0.clone()));
+        assert_eq!(alpha.sb.peer_dir(), Some(mesh.0.clone()));
+        // A second door in the same process within the minute doesn't sweep again (`sweep_due`); `list` skips the dead
+        // socket meanwhile.
+        drop(std::os::unix::net::UnixListener::bind(mesh.0.join("later.sock")).unwrap());
+        assert!(gone_soon(&mesh.0.join("later.sock")));
+        let _beta = marv("beta", &mesh.0, Person::new(None));
+        assert!(mesh.0.join("later.sock").exists(), "swept at most once a minute");
+        let listed: Vec<String> = list(&mesh.0).await.unwrap().into_iter().map(|p| p.session).collect();
+        assert_eq!(listed, ["alpha", "beta"]);
         // A Marv that takes no connections (a listener nobody accepts on) is busy, not gone.
         let busy = std::os::unix::net::UnixListener::bind(mesh.0.join("busy.sock")).unwrap();
         assert!(!nobody_listens(&mesh.0.join("busy.sock")));

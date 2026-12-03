@@ -241,11 +241,22 @@ impl Tool for EditFile {
             Some(problem) => format!("\n\n{}", syntax_note(&planned.shown, &problem, &formatted.content, true)),
             None => String::new(),
         };
+        // #187: what the language servers now see that they didn't before.
+        let lsp = crate::lsp::after_edit(
+            ctx,
+            &[crate::lsp::Edited {
+                shown: &planned.shown,
+                absolute: &planned.absolute,
+                before: Some(&planned.before),
+                after: &formatted.content,
+            }],
+        )
+        .await;
         let plural = if planned.count == 1 { "" } else { "s" };
         let summary = change_summary(&diff);
         let mut result = ToolOutput::ok(
             format!(
-                "Edited {}: replaced {} occurrence{} ({summary} lines).{fuzzy}{notes}{broken}",
+                "Edited {}: replaced {} occurrence{} ({summary} lines).{fuzzy}{notes}{broken}{lsp}",
                 planned.shown, planned.count, plural
             ),
             summary,
