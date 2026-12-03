@@ -38,6 +38,7 @@ pub mod notify;
 pub mod output;
 pub mod plan;
 pub mod process;
+pub mod python;
 pub mod read_file;
 pub mod recall;
 pub mod registry;
