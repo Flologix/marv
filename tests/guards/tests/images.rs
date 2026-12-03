@@ -128,3 +128,69 @@ async fn in_describe_mode_the_main_model_never_gets_the_raw_image() {
     assert_eq!(session.tainted(), [Provenance::Image]);
     session.close().await;
 }
+
+/// A tool that says it saved `figure`, with the given source: the browser's shape (#320), or python's (#321).
+struct Saves {
+    name: &'static str,
+    source: Provenance,
+    figure: std::path::PathBuf,
+}
+
+#[async_trait::async_trait]
+impl marv_tools::Tool for Saves {
+    type Input = serde_json::Value;
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn description(&self) -> &str {
+        "saves an image"
+    }
+    fn schema(&self) -> serde_json::Value {
+        json!({"type": "object"})
+    }
+    fn kind(&self) -> marv_core::ToolKind {
+        marv_core::ToolKind::Read
+    }
+    fn provenance(&self) -> Provenance {
+        self.source
+    }
+    fn label(&self, _input: &serde_json::Value) -> String {
+        self.name.into()
+    }
+    async fn run(
+        &self,
+        _input: &serde_json::Value,
+        _ctx: &marv_tools::ToolContext,
+    ) -> Result<marv_tools::ToolOutput, marv_tools::ToolError> {
+        let mut out = marv_tools::ToolOutput::ok(format!("saved as {}", self.figure.display()), "saved");
+        out.figures = vec![self.figure.clone()];
+        Ok(out)
+    }
+}
+
+/// **A browser screenshot goes the figures' way, and taints as an image** (#320). The browser tool's saved PNG
+/// becomes an image through the same route as python's figures (re-encoded), and since a screenshot is the page's
+/// outside content (`Provenance::Web`), sending it marks the session tainted by an image; a python figure (the
+/// project's provenance) doesn't. One mechanism: the difference is the run's provenance.
+///
+/// Proven: removed `self.ctx.taint.mark(Provenance::Image)` from `SessionToolRunner::run` → the browser case stayed
+/// without the image taint; dropped BROWSER from the tools whose figures are routed → no image was sent.
+#[tokio::test]
+async fn a_screenshot_goes_as_a_figure_and_taints() {
+    use marv_agent::ToolRunner;
+    for (name, source, image_taint) in [("browser", Provenance::Web, true), ("python", Provenance::Project, false)] {
+        let dir = TempDir::new("images-screenshot");
+        let figure = dir.path().join("shot.png");
+        std::fs::write(&figure, png(2, 2, (2, 2), "planted-metadata")).unwrap();
+        let tools: Vec<marv_tools::ToolRef> = vec![std::sync::Arc::new(Saves { name, source, figure })];
+        let mut runner =
+            marv_session::runner::SessionToolRunner::new(marv_tools::ToolContext::new(dir.path()), std::sync::Arc::new(tools));
+        runner.figures = Some(marv_session::runner::FigureRoute::default());
+        let run = runner.run(tool_call("s1", name, json!({})), tokio_util::sync::CancellationToken::new()).await.unwrap();
+        assert_eq!(run.images.len(), 1, "{name}: {}", run.result.output);
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(run.images[0].data.as_bytes()).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("planted-metadata"), "re-encoded");
+        assert_eq!(runner.ctx.taint.sources().contains(&Provenance::Image), image_taint, "{name}");
+    }
+}

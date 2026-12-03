@@ -849,8 +849,10 @@ fn url_host(url: &str) -> String {
 /// The MCP manager, as startup makes it: always (so `/mcp add` can start the first server), starting in the
 /// background. The config's problems are for the startup notice.
 pub fn start_mcp(root: &Path, home: &Path, config_dir: &Path, env: &Env) -> (McpHandle, Vec<String>) {
-    let loaded =
+    let mut loaded =
         marv_mcp::config::load_mcp_config(root, config_dir, env, marv_mcp::config::Include { personal: true, project: true });
+    // #313: installed plugins' servers, after the person's own.
+    marv_session::plugins::merge_mcp(&mut loaded, marv_session::plugins::load_mcp(config_dir, root, env));
     let mcp = marv_mcp::manager::McpManager::new(
         loaded.servers,
         marv_mcp::manager::ManagerOptions {
@@ -1313,6 +1315,9 @@ struct MentionPaths {
     listing: bool,
 }
 
+/// How often the TUI looks for its session's due wake-ups (#327).
+const WAKEUP_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// The `@` list's paths are listed again when they're older than this (files come and go during a session).
 const MENTION_PATHS_FRESH: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -1479,7 +1484,7 @@ impl Bridge {
         let hooks_refused;
         (init.hooks, hooks_refused) = marv_session::hooks::session_start_hooks(&s.root, &s.store.path, s.file.as_ref());
         // Lifecycle hooks (#304): the same file, the same rule.
-        init.event_hooks = Arc::new(marv_session::hooks::event_hooks(s.file.as_ref()));
+        init.event_hooks = Arc::new(marv_session::hooks::event_hooks(&s.store.path, s.file.as_ref()));
         let on_warning = tx.clone();
         // The model's info arrived (its context window): the status bar is asked again via `status_info`, below.
         // Through `emit`, so a status line command (#312) hears of it too (a process started or ended).
@@ -1510,6 +1515,11 @@ impl Bridge {
             notifier
         });
         init.notify = notifier.clone();
+        // #327: wake_me's wake-ups, kept in Marv's folder; this TUI fires its own session's while it runs
+        // (`watch_wakeups`), and Marv's OS timer, if installed, the rest.
+        init.wakeups = Some(marv_session::schedule::ScheduleStore::new(&s.config_dir));
+        init.wakeups_held = true;
+        init.wakeups_timer = crate::schedule_cmd::timer_installed(&s.home, &s.env);
         // #312: like the hooks, only the user's own config names a status line (a project's is refused with them).
         let status_line = marv_session::statusline::status_line_command(s.file.as_ref());
         let session = MarvSession::new(init)?;
@@ -2723,10 +2733,12 @@ impl Bridge {
                 Err(why) => self.emit(system(why, true)),
             },
             CommandAction::McpAdd { args } => self.add_mcp(&args).await,
+            CommandAction::Plugin(command) => self.plugin(command).await,
             CommandAction::McpSearch { words } => self.find_mcp(&words).await,
             CommandAction::McpRemove { name } => self.remove_mcp(&name).await,
             CommandAction::McpLogin { server } => self.login_mcp(&server).await,
             CommandAction::McpLogout { server } => self.logout_mcp(&server).await,
+            CommandAction::Wakeups { cancel } => self.wakeups(cancel),
             CommandAction::Exit => self.emit(UiEvent::Exit),
         }
     }
@@ -3048,6 +3060,97 @@ impl Bridge {
         gate.closing = true;
         gate.queued.clear();
         self.mesh_watch.cancel();
+        drop(gate);
+        // #327: from now on Marv's OS timer may fire this session's wake-ups.
+        let _ = self.wakeup_store().release(&self.session.id());
+    }
+
+    // ---- Wake-ups (#327) ----
+
+    fn wakeup_store(&self) -> marv_session::schedule::ScheduleStore {
+        marv_session::schedule::ScheduleStore::new(&self.config_dir)
+    }
+
+    /// Looks for this session's due wake-ups every [`WAKEUP_EVERY`] until the App leaves (`mesh_watch`, as the mesh's
+    /// watch), holding them meanwhile so `marv schedule run-due` leaves them to this Marv.
+    pub fn watch_wakeups(self: &Arc<Self>) {
+        let (me, stop) = (Arc::downgrade(self), self.mesh_watch.clone());
+        tokio::spawn(async move {
+            loop {
+                let Some(bridge) = me.upgrade() else { return };
+                bridge.wake_due();
+                drop(bridge);
+                tokio::select! {
+                    _ = tokio::time::sleep(WAKEUP_EVERY) => {}
+                    _ = stop.cancelled() => return,
+                }
+            }
+        });
+    }
+
+    /// Starts the turn of this session's wake-up that's due, if nothing is running and no approval waits; otherwise
+    /// only holds them (it starts at the next look once idle). The turn runs with the saved grants only
+    /// (`MarvSession::wake_up`): nothing in it waits for the person.
+    fn wake_due(self: &Arc<Self>) {
+        let (store, session, now) = (self.wakeup_store(), self.session.id(), marv_session::time::now_ms());
+        let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if gate.closing {
+            return;
+        }
+        if gate.turn || self.activity.busy.load(Ordering::SeqCst) || self.activity.waiting() || self.session.busy() {
+            let _ = store.hold(&session, now);
+            return;
+        }
+        let Ok(Some(wakeup)) = store.hold_and_claim(&session, now) else { return };
+        (gate.turn, gate.woken) = (true, true);
+        self.activity.set_busy(true);
+        drop(gate);
+        self.stop_suggesting();
+        match self.session.wake_up(&wakeup) {
+            Ok(turn) => {
+                self.emit(system(
+                    format!("✻ {}: {}", marv_session::schedule::wake_line(&wakeup), printable(&wakeup.note)),
+                    false,
+                ));
+                self.forward(turn);
+            }
+            Err(_) => self.finished(Ended::Quiet),
+        }
+    }
+
+    /// `/wakeups`: this session's wake-ups, or cancels one (or all).
+    fn wakeups(&self, cancel: Option<String>) {
+        let (store, session) = (self.wakeup_store(), self.session.id());
+        let text = match cancel.as_deref() {
+            Some(which) => match store.cancel(&session, (which != "all").then_some(which)) {
+                Ok(0) => Err(format!("No wake-up {} in this conversation (/wakeups lists them).", printable(which))),
+                Ok(1) => Ok("Cancelled 1 wake-up.".to_string()),
+                Ok(n) => Ok(format!("Cancelled {n} wake-ups.")),
+                Err(e) => Err(e),
+            },
+            None => store.for_session(&session).map(|list| {
+                let now = marv_session::time::now_ms();
+                if list.is_empty() {
+                    return "No wake-ups in this conversation. Marv sets one with wake_me to check back later.".to_string();
+                }
+                let mut text =
+                    String::from("Wake-ups (each starts a turn with only what you approved ahead; /wakeups cancel <id>):");
+                for w in &list {
+                    let when = marv_session::schedule::shown_time(w.at_ms);
+                    text.push_str(&format!(
+                        "\n  {}  {when} ({})  {}",
+                        w.id,
+                        marv_session::schedule::shown_in(w.at_ms, now),
+                        printable(&w.note)
+                    ));
+                }
+                text
+            }),
+        };
+        match text {
+            Ok(text) => self.emit(system(text, false)),
+            Err(e) => self.emit(system(e, true)),
+        }
     }
 
     // ---- MCP (Marv #6, #18, #46) ----
@@ -3146,6 +3249,43 @@ impl Bridge {
                 self.emit(system(lines.join("\n"), failed));
             }
             Err(e) => self.emit(system(format!("Couldn't trust the servers: {e}"), true)),
+        }
+    }
+
+    /// /plugin (#313). `add`: the plugin is copied (or cloned) and read first, then shown in one approval with
+    /// everything it adds; on a yes that exact copy is installed. Nothing of it loads before the next start (the
+    /// system prompt and tool list stay as they are).
+    async fn plugin(&self, command: marv_session::plugins::PluginCommand) {
+        use marv_session::plugins::{self, PluginCommand};
+        let result = match command {
+            PluginCommand::Add { source, .. } => {
+                let label = format!("Looking up {}…", printable(&source));
+                let prepared = self
+                    .busy_with(label, async |_cancel: CancellationToken| {
+                        plugins::prepare(&self.config_dir, &source, &self.root, &|text| self.emit(system(text, false))).await
+                    })
+                    .await;
+                match prepared {
+                    Err(e) => Err(format!("Couldn't add the plugin: {e}")),
+                    Ok(prepared) => {
+                        let request = plugins::add_request(&prepared);
+                        let asked = marv_tools::Approver::approve(&TuiApprover(self.activity.clone()), request).await;
+                        if asked == marv_tools::Decision::Yes {
+                            plugins::install(&self.config_dir, prepared).await
+                        } else {
+                            Ok(format!("Not installed: {}.", prepared.name()))
+                        }
+                    }
+                }
+            }
+            other => {
+                let say = |text: String| self.emit(system(text, false));
+                plugins::run(&self.config_dir, &other, &self.root, &say).await
+            }
+        };
+        match result {
+            Ok(text) => self.emit(UiEvent::Message(view::Message { markdown: true, ..message(Role::System, text) })),
+            Err(text) => self.emit(system(text, true)),
         }
     }
 
@@ -4014,6 +4154,7 @@ pub async fn run(
     bridge.watch_mcp();
     // With `mesh.wake` on (#78), a message on a wired inbox starts a turn while Marv is idle.
     bridge.watch_mesh();
+    bridge.watch_wakeups();
     // Wires other processes ask for (`marv mesh wire`, another Marv) wait in the same approval queue, for a person.
     if let Some(mesh) = &mut mesh {
         let person = marv_session::mesh::PersonWires {
@@ -4487,6 +4628,55 @@ mod tests {
     }
 
     // marv-rs #78: an idle Marv starts a turn when a wired inbox gets a message (opt-in `mesh.wake`).
+    /// #327: the TUI fires its own session's due wake-up, with the saved grants only: the woken write that would ask
+    /// the person is refused instead, and no approval ever shows.
+    mod wakeups {
+        use super::undo::is_message;
+        use super::*;
+
+        #[tokio::test]
+        async fn a_due_wake_up_starts_a_turn_that_never_asks() {
+            let dirs = Dirs::new();
+            let replies = vec![write("c1", "new.txt", "x\n"), say("Left the write for you.")];
+            let (tx, mut rx) = unbounded_channel();
+            let port = Port(Bridge::start(startup(&dirs, Some(asks()), replies, None), tx).unwrap());
+            let bridge = port.0.clone();
+            let store = marv_session::schedule::ScheduleStore::new(&dirs.config);
+            let now = marv_session::time::now_ms();
+            store
+                .update(|all| {
+                    all.wakeups.push(marv_session::schedule::Wakeup {
+                        id: "w1".into(),
+                        session: bridge.session.id(),
+                        dir: dirs.project.clone(),
+                        at_ms: now - 1000,
+                        note: "Check CI and merge if green.".into(),
+                        created_ms: now - 60_000,
+                        chain: 0,
+                        held_ms: None,
+                    });
+                    Ok(())
+                })
+                .unwrap();
+            port.run_command("/wakeups".into());
+            until(&mut rx, |e| is_message(e, "w1")).await;
+            bridge.wake_due();
+            let seen = until(&mut rx, |e| matches!(e, UiEvent::TurnEnd { .. })).await;
+            assert!(
+                texts(&seen).iter().any(|t| t.contains("Woken by a wake-up") && t.contains("Check CI")),
+                "{:?}",
+                texts(&seen)
+            );
+            assert!(!seen.iter().any(|e| matches!(e, UiEvent::Approval { .. })), "the woken turn asked the person");
+            assert!(!dirs.project.join("new.txt").exists(), "the write ran without a grant");
+            assert_eq!(store.load().unwrap().wakeups, [], "the wake-up was taken");
+            port.run_command("/wakeups".into());
+            until(&mut rx, |e| is_message(e, "No wake-ups")).await;
+            port.run_command("/wakeups cancel w9".into());
+            until(&mut rx, |e| is_message(e, "No wake-up w9")).await;
+        }
+    }
+
     mod mesh_wake {
         use super::*;
         use marv_mesh::approval::WireRequest;

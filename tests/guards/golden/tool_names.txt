@@ -25,3 +25,5 @@ python
 codemod
 db
 notebook_edit
+wake_me
+browser

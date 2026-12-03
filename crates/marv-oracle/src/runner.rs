@@ -379,6 +379,7 @@ pub const MARV_RS_TOOLS: &[&str] = &[
     "secret_request",
     "recall",
     "wait",
+    "wake_me",
     "notify",
     "send_to_agent",
     "code",
@@ -387,6 +388,7 @@ pub const MARV_RS_TOOLS: &[&str] = &[
     "codemod",
     "db",
     "notebook_edit",
+    "browser",
 ];
 
 /// System-prompt sections marv-rs adds and Marv doesn't (deliberate differences, one place for all scenarios): the
@@ -441,10 +443,14 @@ pub const MARV_RS_TEXT: &[(&str, &str)] = &[
     (", test, bash,", ", bash,"),
     // #321: `python`, after bash in the tool list the prompt names.
     (", bash, python,", ", bash,"),
+    // #320: `browser`, after process in the tool list the prompt names.
+    (", browser,", ","),
     // `codemod` (#326), after grep (and `code`, where offered) in the tool list the prompt names.
     (", codemod,", ","),
     // #314: `notebook_edit`, after write_file in the tool list the prompt names.
     (", notebook_edit,", ","),
+    // `wake_me` (#327), after wait in the tool list the prompt names (where the session offers it).
+    (", wake_me,", ","),
     // #319: `send_to_agent` after recall, last in the tool list the prompt names; when to delegate, in the Agents section
     // (`marv_session::prompt::AGENTS_DIVERGENCE`) and the agent tool's description
     // (`marv_tools::agent::DIVERGENCE_SENTENCE`).

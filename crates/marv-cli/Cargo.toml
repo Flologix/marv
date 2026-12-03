@@ -37,8 +37,8 @@ clap = { version = "4.6", features = ["derive"] }
 # The mesh's switchboard is served until its token is cancelled (`mesh_cmd::Mesh`).
 tokio-util.workspace = true
 # `marv __guard` (#165): its session, its parent's pid and the signals it sends its process group.
-# `marv login` names the device after the machine (`hostname`).
-nix = { version = "0.31.3", features = ["signal", "process", "hostname"] }
+# `marv login` names the device after the machine (`hostname`). `marv acp` keeps stdin/stdout for the protocol (`fs`: dup).
+nix = { version = "0.31.3", features = ["signal", "process", "hostname", "fs"] }
 # The update check and `marv update` (`update`): the same rustls-only reqwest marv-provider builds.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 # `marv update`'s downloaded installer, in a private temporary file.
@@ -52,6 +52,9 @@ marv-fs.workspace = true
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
+# `marv schedule` (#317): the local zone's offset for cron lines (already built for ratatui; read before the runtime
+# starts, while the process has one thread, which `local-offset` requires on Unix).
+time = { version = "0.3", features = ["local-offset"] }
 
 [dev-dependencies]
 # The two-Marv mesh test (tests/mesh.rs): the oracle's fake OpenAI-compatible server.

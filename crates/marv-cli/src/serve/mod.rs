@@ -530,7 +530,7 @@ async fn build_session(
     // Hooks from the user's own config file only (#108, #304); a project's are never run.
     let refused;
     (o.hooks, refused) = marv_session::hooks::session_start_hooks(root, &user_config, file.as_ref());
-    o.event_hooks = marv_session::hooks::event_hooks(file.as_ref());
+    o.event_hooks = marv_session::hooks::event_hooks(&user_config, file.as_ref());
     if let Some(refused) = refused {
         live.publish(json!({"type": "warning", "text": refused}));
     }

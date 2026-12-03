@@ -551,6 +551,41 @@ pub struct HeadlessOptions {
     pub images: Vec<std::path::PathBuf>,
     /// `--answer-checkpoint` (#289), over the config's `answerCheckpoint`.
     pub answer_checkpoint: Option<u32>,
+    /// `--session <id>`: continue that saved session (over `resume_latest`).
+    pub session: Option<String>,
+    /// #327: this run is a wake-up's (`marv __wake`): the turn is `MarvSession::wake_up`'s (saved grants only), not
+    /// the prompt's. Its session is `session`.
+    pub wakeup: Option<marv_session::schedule::Wakeup>,
+    /// #317: this run is a scheduled task's (`marv __run-schedule <id>`): its notifications say so, and how it ended
+    /// is recorded with the schedule.
+    pub schedule: Option<String>,
+}
+
+impl HeadlessOptions {
+    /// `prompt` with every flag at its default (text output, the config's settings).
+    pub fn new(prompt: String) -> Self {
+        Self {
+            prompt,
+            output: OutputFormat::Text,
+            resume_latest: false,
+            model: None,
+            local_model: None,
+            max_steps: None,
+            approve: Vec::new(),
+            must_ask: MustAsk::default(),
+            trust_project: false,
+            time_limit: None,
+            add_dir: Vec::new(),
+            answers: None,
+            plan: false,
+            style: None,
+            images: Vec::new(),
+            answer_checkpoint: None,
+            session: None,
+            wakeup: None,
+            schedule: None,
+        }
+    }
 }
 
 /// #289: the answer checkpoint for `marv -p`: the flag, else the config's `answerCheckpoint`, else off. Unattended runs
@@ -790,6 +825,14 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
     // #324: the user's own notification sinks. Nobody is at a terminal: every event goes out (no bell), and the
     // model is offered notify (rate-limited; harmless) for a long run's milestones.
     builder.options.notify = config.notify.clone().map(|settings| marv_session::notify::Notifier::new(settings, false));
+    // #317, #327: a scheduled task's or a wake-up's run says which in its notifications (Marv's words and the id).
+    if let Some(notifier) = &builder.options.notify {
+        match (&options.schedule, &options.wakeup) {
+            (Some(id), _) => notifier.set_run(format!("scheduled task {id}")),
+            (_, Some(w)) => notifier.set_run(format!("wake-up {}", w.id)),
+            _ => {}
+        }
+    }
     (builder.options.compaction, builder.options.compact_tail_tokens) = (config.compaction, config.compact_tail_tokens);
     // The mesh, when asked for (`--approve mesh:<r>` or `MARV_MESH_NAME`): otherwise a one-off `marv -p` isn't on it
     // and its model isn't offered the mesh tools. Wires are granted only for the listed receptacles, from this run's
@@ -816,13 +859,18 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
             Err(e) => eprintln!("marv: the mesh: {}", printable(&e)),
         }
     }
-    if options.resume_latest {
+    if let Some(id) = &options.session {
+        builder = builder.resume(marv_session::ResumeTarget::Id(id.clone()));
+    } else if options.resume_latest {
         builder = builder.resume(marv_session::ResumeTarget::Latest);
     }
+    // #327: wake_me only where something will carry the wake-up out: Marv's OS timer (`marv schedule install`).
+    // Without it a wake-up set here would never fire, so the model isn't offered one.
+    builder.options.wakeups = crate::schedule_cmd::timer_installed(&home, &env);
     let user_config = ConfigStore::new(&config_dir).path;
     let o = &mut builder.options;
     (o.sandbox, o.thinking, o.diagnostics, o.checks, o.mcp_tools, o.config_dir) =
-        (config.sandbox, config.thinking, config.diagnostics, config.checks, config.mcp_tools, Some(config_dir));
+        (config.sandbox, config.thinking, config.diagnostics, config.checks, config.mcp_tools, Some(config_dir.clone()));
     if options.must_ask.unsandboxed {
         eprintln!("{UNSANDBOXED_NOTICE}");
         o.sandbox = false;
@@ -849,7 +897,7 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
     let refused;
     (o.hooks, refused) = marv_session::hooks::session_start_hooks(&root, &user_config, file.as_ref());
     // Lifecycle hooks (#304): the same file, the same rule. They run in `-p` too (stop, preToolUse, …).
-    o.event_hooks = marv_session::hooks::event_hooks(file.as_ref());
+    o.event_hooks = marv_session::hooks::event_hooks(&user_config, file.as_ref());
     if let Some(refused) = refused {
         eprintln!("marv: {refused}");
     }
@@ -893,7 +941,11 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
     }
     // With -c the totals include the resumed conversation's: the turn's usage is what this turn added.
     let before = session.usage().totals;
-    let code = match session.send(&options.prompt, marv_session::SendOptions { images, ..Default::default() }) {
+    let started = match &options.wakeup {
+        Some(wakeup) => session.wake_up(wakeup),
+        None => session.send(&options.prompt, marv_session::SendOptions { images, ..Default::default() }),
+    };
+    let code = match started {
         Ok(turn) => {
             let (after_session, context_session) = (session.clone(), session.clone());
             let collected = collect_and_output(
@@ -914,6 +966,12 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
             ExitCode::Error
         }
     };
+    // #317: how the scheduled run ended, and the session it saved, for `marv schedule list`.
+    if let Some(id) = &options.schedule
+        && let Err(e) = marv_session::schedule::ScheduleStore::new(&config_dir).record_run(id, code as i32, Some(&session.id()))
+    {
+        eprintln!("marv: {}", printable(&e));
+    }
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), session.close()).await;
     drop(mesh);
     code
