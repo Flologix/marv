@@ -323,12 +323,22 @@ impl Hooks {
     }
 }
 
-/// The lifecycle hooks (#304) a client runs: from `user`, the user's own config file, and from nowhere else (a
+/// The lifecycle hooks (#304) a client runs: from `user`, the user's own config file (`user_config`), then from the
+/// plugins the user installed and approved beside it (#313, `crate::plugins::load_hooks`), and from nowhere else (a
 /// project's `.marv/config.json` naming `hooks` gets [`project_hooks_refusal`]'s note and is never run). The TUI and
 /// `marv -p` both start here.
-pub fn event_hooks(user: Option<&crate::config::FileConfig>) -> Hooks {
+pub fn event_hooks(user_config: &Path, user: Option<&crate::config::FileConfig>) -> Hooks {
     let events = user.and_then(|f| f.hooks.as_ref()).map(|h| h.events.clone()).unwrap_or_default();
-    Hooks { session_start: Vec::new(), events }
+    let plugins = plugin_hooks(user_config).0;
+    crate::plugins::with_plugin_hooks(Hooks { session_start: Vec::new(), events }, Hooks { session_start: Vec::new(), ..plugins })
+}
+
+/// The installed plugins' hooks, from the config folder holding `user_config`.
+fn plugin_hooks(user_config: &Path) -> (Hooks, Vec<String>) {
+    match user_config.parent() {
+        Some(config_dir) => crate::plugins::load_hooks(config_dir),
+        None => Default::default(),
+    }
 }
 
 /// What a client starting in `root` runs (#108), and the startup note when the project tried to add some: the hooks
@@ -339,8 +349,12 @@ pub fn session_start_hooks(
     user_config: &Path,
     user: Option<&crate::config::FileConfig>,
 ) -> (Vec<HookCommand>, Option<String>) {
-    let hooks = user.and_then(|f| f.hooks.as_ref()).map(|h| h.session_start.clone()).unwrap_or_default();
-    (hooks, project_hooks_refusal(root, user_config))
+    let mut hooks = user.and_then(|f| f.hooks.as_ref()).map(|h| h.session_start.clone()).unwrap_or_default();
+    // #313: then the installed, approved plugins' (their problems are notes too).
+    let (plugins, problems) = plugin_hooks(user_config);
+    hooks.extend(plugins.session_start);
+    let notes: Vec<String> = project_hooks_refusal(root, user_config).into_iter().chain(problems).collect();
+    (hooks, (!notes.is_empty()).then(|| notes.join("\n")))
 }
 
 /// How one hook went.

@@ -31,6 +31,8 @@ pub enum AgentSource {
     BuiltIn,
     Project,
     Personal,
+    /// An installed plugin's (#313, `crate::plugins`).
+    Plugin,
 }
 
 impl AgentSource {
@@ -39,6 +41,7 @@ impl AgentSource {
             Self::BuiltIn => "built-in",
             Self::Project => "project",
             Self::Personal => "personal",
+            Self::Plugin => "plugin",
         }
     }
 }
