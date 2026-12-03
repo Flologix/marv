@@ -54,6 +54,7 @@ pub mod skill;
 pub mod swap;
 pub mod syntax;
 pub mod table;
+pub mod test_runner;
 pub mod types;
 pub mod wait;
 pub mod web;

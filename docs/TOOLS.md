@@ -28,6 +28,7 @@ approved and how its output is treated. A tool change shows up here as a diff.
 | `skill` | read | project | workspace | no | no |
 | `edit_file` | write | project | workspace | yes | no |
 | `write_file` | write | project | workspace | yes | no |
+| `test` | execute | project | workspace | yes | no |
 | `bash` | execute | project | workspace | yes | no |
 | `python` | execute | project | workspace | yes | no |
 | `process` | execute | project | workspace | yes | no |
@@ -88,6 +89,8 @@ person approved ("always" on a tainted fetch) runs without asking, in a turn wit
 | `edit_file {"new_string":"b","old_string":"a","path":"src/main.rs"}` | asks | asks | every time | every time | asks | no | project (workspace) | no | - |
 | `write_file {"content":"hi","path":"notes.txt"}` | asks | asks | every time | every time | asks | no | project (workspace) | no | - |
 | `write_file {"content":"true","path":".git/hooks/pre-commit"}` | asks | asks | every time | every time | asks | no | project (workspace) | no | - |
+| `test {}` | asks | asks | every time | every time | asks | no | project (workspace) | no | - |
+| `test {"failed":true,"network":true}` | asks | asks | every time | every time | asks | yes | network (outside) | no | - |
 | `bash {"command":"cargo test"}` | asks | asks | every time | every time | asks | no | project (workspace) | no | - |
 | `bash {"command":"cargo fetch","network":true}` | asks | asks | every time | every time | asks | yes | network (outside) | no | - |
 | `bash {"command":"git commit -m x","git_write":true}` | asks | asks | every time | every time | asks | no | project (workspace) | no | - |
@@ -126,6 +129,7 @@ the network, so its output is outside text. These calls differ:
 
 | Call | Person | Headless | Woken | Radio | Subagent | Network | Source | Persists | Door |
 |---|---|---|---|---|---|---|---|---|---|
+| `test {}` | asks | asks | every time | every time | asks | yes | network (outside) | no | - |
 | `bash {"command":"cargo test"}` | asks | asks | every time | every time | asks | yes | network (outside) | no | - |
 | `bash {"command":"git commit -m x","git_write":true}` | asks | asks | every time | every time | asks | yes | network (outside) | no | - |
 | `bash {"command":"ls ~","sandbox":false}` | asks | asks | every time | every time | asks | yes | network (outside) | no | - |
