@@ -93,6 +93,11 @@ pub enum CommandAction {
     AddDir {
         path: Option<String>,
     },
+    /// `/wakeups` (#327): list this conversation's wake-ups (`cancel: None`), or cancel one by id or all
+    /// (`Some("all")`).
+    Wakeups {
+        cancel: Option<String>,
+    },
     /// `/remove-dir <path>` (#307): take an added folder out of the session.
     RemoveDir {
         path: String,
@@ -181,6 +186,8 @@ pub enum CommandAction {
     Plan {
         manage: bool,
     },
+    /// `/plugin …` (#313): the client runs it (`crate::plugins`); `add` shows the plugin and asks first.
+    Plugin(crate::plugins::PluginCommand),
     /// The user ran a skill: `/<name> <args>`.
     Skill {
         name: String,
@@ -253,6 +260,9 @@ pub struct Command {
     pub description: &'static str,
     pub run: fn(&str, &CommandContext) -> CommandAction,
 }
+
+/// `/wakeups` with anything else after it.
+pub const WAKEUPS_USAGE: &str = "Usage: /wakeups, /wakeups cancel <id>, or /wakeups cancel all";
 
 fn on_off(args: &str, usage: &str) -> Result<Option<bool>, CommandAction> {
     match args.to_lowercase().as_str() {
@@ -393,6 +403,15 @@ pub fn commands() -> &'static [Command] {
             },
         },
         Command {
+            name: "plugin",
+            while_busy: true,
+            description: "Installed plugins: skills, commands, agents, hooks and MCP servers in one package (/plugin add, remove, enable, disable, marketplace)",
+            run: |args, _| match crate::plugins::parse_command(args) {
+                Some(command) => CommandAction::Plugin(command),
+                None => error(crate::plugins::USAGE),
+            },
+        },
+        Command {
             name: "sandbox",
             while_busy: true,
             description: "Show or set the bash sandbox (/sandbox on, /sandbox off)",
@@ -444,6 +463,20 @@ pub fn commands() -> &'static [Command] {
                         };
                         markdown(crate::permissions::permissions_text(p, Some(saved), ctx.mcp.map(|m| m.0)))
                     }
+                }
+            },
+        },
+        Command {
+            name: "wakeups",
+            // Only reads or edits Marv's own schedule file, never the conversation: fine while a reply streams.
+            while_busy: true,
+            description: "The wake-ups Marv set to check back later (/wakeups cancel <id>, /wakeups cancel all)",
+            run: |args, _| {
+                let mut words = args.split_whitespace();
+                match (words.next(), words.next(), words.next()) {
+                    (None, _, _) => CommandAction::Wakeups { cancel: None },
+                    (Some("cancel"), Some(id), None) => CommandAction::Wakeups { cancel: Some(id.to_string()) },
+                    _ => error(WAKEUPS_USAGE),
                 }
             },
         },
@@ -1423,6 +1456,7 @@ fn skills_text(skills: &[LoadedSkill], problems: &[String]) -> String {
                         (Some(link), _) => format!(" *(personal: {})*", printable(link)),
                         (None, SkillSource::Personal) => " *(personal)*".to_string(),
                         (None, SkillSource::Project) => String::new(),
+                        (None, SkillSource::Plugin) => " *(plugin)*".to_string(),
                     };
                     format!("- `/{}`: {}{note}", s.skill.name, printable(&s.skill.description))
                 })
@@ -1541,6 +1575,20 @@ mod tests {
         });
     }
 
+    /// #313: `/plugin` parses to an action the client runs.
+    #[test]
+    fn plugin_parses_its_subcommands() {
+        use crate::plugins::PluginCommand;
+        with(|ctx| {
+            assert_eq!(run_command("/plugin", ctx), CommandAction::Plugin(PluginCommand::List));
+            assert_eq!(
+                run_command("/plugin add kit@tools", ctx),
+                CommandAction::Plugin(PluginCommand::Add { source: "kit@tools".into(), yes: false })
+            );
+            assert!(matches!(run_command("/plugin frobnicate", ctx), CommandAction::Print { is_error: true, .. }));
+        });
+    }
+
     /// #309: `/skills add` installs a built-in skill set (the TUI does the writing).
     #[test]
     fn skills_add_names_a_set() {
@@ -1622,6 +1670,17 @@ mod tests {
             assert_eq!(run_command("/plan manage", ctx), CommandAction::Plan { manage: true });
             assert_eq!(run_command("/plan --manage", ctx), CommandAction::Plan { manage: true });
             assert!(matches!(run_command("/plan cancel", ctx), CommandAction::Print { is_error: true, .. }));
+        });
+    }
+
+    #[test]
+    fn wakeups_lists_or_cancels() {
+        with(|ctx| {
+            assert_eq!(run_command("/wakeups", ctx), CommandAction::Wakeups { cancel: None });
+            assert_eq!(run_command("/wakeups cancel w1a2b3", ctx), CommandAction::Wakeups { cancel: Some("w1a2b3".into()) });
+            assert_eq!(run_command("/wakeups cancel all", ctx), CommandAction::Wakeups { cancel: Some("all".into()) });
+            assert_eq!(run_command("/wakeups cancel", ctx), error(WAKEUPS_USAGE));
+            assert_eq!(run_command("/wakeups now", ctx), error(WAKEUPS_USAGE));
         });
     }
 

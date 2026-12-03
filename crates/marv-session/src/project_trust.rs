@@ -173,9 +173,20 @@ struct Gathered {
     style_problems: Vec<String>,
 }
 
-fn gather(root: &Path, home: &Path, personal: bool, project: bool) -> Gathered {
+fn gather(root: &Path, home: &Path, config_dir: &Path, personal: bool, project: bool) -> Gathered {
     let (instructions, instruction_problems) = instruction_files(root, home, personal, project);
-    let (personal_skills, mut skill_problems) = if personal { load_skills(None, Some(home)) } else { (Vec::new(), Vec::new()) };
+    let (mut personal_skills, mut skill_problems) =
+        if personal { load_skills(None, Some(home)) } else { (Vec::new(), Vec::new()) };
+    // #313: installed plugins' skills and agent types are the person's too; a personal one with the same name wins.
+    let (plugin_skills, plugin_agents, plugin_problems) =
+        if personal { crate::plugins::load_skills_and_agents(config_dir) } else { Default::default() };
+    skill_problems.extend(plugin_problems);
+    for skill in plugin_skills {
+        if !personal_skills.iter().any(|s| s.skill.name == skill.skill.name) {
+            personal_skills.push(skill);
+        }
+    }
+    personal_skills.sort_by(|a, b| a.skill.name.cmp(&b.skill.name));
     // Started in ~, the project's .marv folders are the person's own: loaded as personal, never twice.
     let project_skills = if project && !(personal && same_dir(&skills_dir(root), &skills_dir(home))) {
         let (skills, problems) = load_skills(Some(root), None);
@@ -184,7 +195,16 @@ fn gather(root: &Path, home: &Path, personal: bool, project: bool) -> Gathered {
     } else {
         Vec::new()
     };
-    let (personal_agents, mut agent_problems) = load_agents(None, personal.then_some(home));
+    let (mut personal_agents, mut agent_problems) = load_agents(None, personal.then_some(home));
+    for agent in plugin_agents {
+        // A built-in type is replaced by a plugin's, as by a personal file; a personal file wins over both.
+        match personal_agents.iter_mut().find(|a| a.name == agent.name) {
+            Some(a) if a.source == AgentSource::BuiltIn => *a = agent,
+            Some(_) => {}
+            None => personal_agents.push(agent),
+        }
+    }
+    personal_agents.sort_by(|a, b| a.name.cmp(&b.name));
     let project_agents = if project && !(personal && same_dir(&agents_dir(root), &agents_dir(home))) {
         let (agents, problems) = load_agents(Some(root), None);
         agent_problems.extend(problems);
@@ -218,7 +238,7 @@ fn gather(root: &Path, home: &Path, personal: bool, project: bool) -> Gathered {
 
 /// The project's instruction files, skills and agent types, each hashed as loaded.
 pub fn project_files(root: &Path, home: &Path) -> ProjectFiles {
-    let g = gather(root, home, false, true);
+    let g = gather(root, home, home, false, true);
     hash_loaded(&g.instructions, &g.project_skills, &g.project_agents, &g.project_styles).0
 }
 
@@ -397,7 +417,7 @@ pub fn load_project(
     project: bool,
     trust: Option<bool>,
 ) -> ProjectLoad {
-    let g = gather(root, home, personal, project);
+    let g = gather(root, home, config_dir, personal, project);
     let (files, skill_files) = hash_loaded(&g.instructions, &g.project_skills, &g.project_agents, &g.project_styles);
     let stored = ProjectTrust::in_config(config_dir).read().remove(&crate::paths::project_key(root));
     let status = status_of(stored.as_ref(), &files);

@@ -1,0 +1,3 @@
+### Added
+
+- **Wake-ups: the agent schedules itself to check back later (#327).** The new `wake_me {in | at, note}` tool ends the turn and has Marv start a new turn in the same conversation later, with the note as its prompt: a running TUI fires its own session's, and the OS timer from `marv schedule install` fires the rest (resuming the session as a `marv -p`). A woken turn runs with your saved grants only (the config's `"approve"`): no yolo, no remembered "always", nothing asked, so it never waits for you; what it can't do is refused and left to you, and your notification sinks report the result. Limits: 3 waiting per conversation, 1 minute to 7 days ahead, 12 in a row set by woken turns. `/wakeups` lists them and `/wakeups cancel <id|all>` cancels.

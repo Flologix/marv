@@ -47,6 +47,8 @@ pub fn examples() -> Vec<Example> {
         ex("grep", json!({"pattern": "fn main"})),
         ex("code", json!({"action": "references", "path": "src/main.rs", "line": 1, "symbol": "main"})),
         ex("code", json!({"action": "rename", "path": "src/main.rs", "line": 1, "symbol": "main", "new_name": "run"})),
+        ex("codemod", json!({"action": "search", "pattern": "foo($A, $B)", "lang": "rust"})),
+        ex("codemod", json!({"action": "rewrite", "pattern": "foo($A, $B)", "replacement": "foo($B, $A)", "lang": "rust"})),
         ex("web_fetch", json!({"url": "https://example.com/"})),
         ex("web_fetch", json!({"url": "https://example.com/", "offset": 2000})),
         ex("web_search", json!({"query": "ripgrep latest release"})),
@@ -57,6 +59,9 @@ pub fn examples() -> Vec<Example> {
         ex("edit_file", json!({"path": "src/main.rs", "old_string": "a", "new_string": "b"})),
         ex("write_file", json!({"path": "notes.txt", "content": "hi"})),
         ex("write_file", json!({"path": ".git/hooks/pre-commit", "content": "true"})),
+        ex("notebook_edit", json!({"path": "analysis.ipynb", "cell": 2, "source": "df.head()"})),
+        ex("test", json!({})),
+        ex("test", json!({"failed": true, "network": true})),
         ex("bash", json!({"command": "cargo test"})),
         ex("bash", json!({"command": "cargo fetch", "network": true})),
         ex("bash", json!({"command": "git commit -m x", "git_write": true})),
@@ -76,6 +81,7 @@ pub fn examples() -> Vec<Example> {
         ex("wait", json!({"conditions": [{"type": "command", "cmd": "curl -sf localhost:3000/health"}]})),
         ex("wait", json!({"conditions": [{"type": "http", "url": "https://example.com/"}]})),
         ex("wait", json!({"conditions": [{"type": "github_check", "pr": 12}]})),
+        ex("wake_me", json!({"in": "15m", "note": "Check CI on #12; merge if green."})),
         ex("memory", json!({"action": "add", "scope": "project", "text": "Tests run with cargo nextest."})),
         ex("memory", json!({"action": "remove", "scope": "project", "text": "nextest"})),
         ex("plan", json!({"items": [{"text": "Write the test", "status": "in_progress"}]})),
@@ -92,6 +98,9 @@ pub fn examples() -> Vec<Example> {
         ex("agent", json!({"description": "side question", "prompt": "Find it.", "type": "explore", "run_in_background": true})),
         ex("recall", json!({"page": 1})),
         ex("send_to_agent", json!({"id": "agent-1", "message": "And the tests?"})),
+        ex("db", json!({"action": "schema"})),
+        ex("db", json!({"action": "query", "sql": "SELECT count(*) FROM users"})),
+        ex("db", json!({"action": "query", "sql": "DELETE FROM users WHERE id = 1", "write": true})),
     ]
 }
 

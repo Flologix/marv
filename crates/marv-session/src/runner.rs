@@ -64,7 +64,7 @@ pub fn tool_run_from(outcome: ToolOutcome, note: Option<&str>) -> ToolRun {
     let ToolOutcome { result, label } = outcome;
     let display = ToolDisplay { diff: result.diff.clone(), plan: result.plan.clone() };
     let (declined, provenance, changed, door) = (result.declined, result.provenance, result.changed.clone(), result.door);
-    let invalid = result.invalid.clone();
+    let (invalid, ends_turn) = (result.invalid.clone(), result.ends_turn);
     let approval = approval_record(result.approval.clone());
     let mut core = result.into_core();
     // Tainting sources are data, fenced (docs/SECURITY.md); mesh envelopes are fenced by the switchboard already. An
@@ -84,6 +84,7 @@ pub fn tool_run_from(outcome: ToolOutcome, note: Option<&str>) -> ToolRun {
         approval,
         door,
         invalid,
+        ends_turn,
         display: Some(Arc::new(display)),
         images: Vec::new(),
     }

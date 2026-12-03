@@ -50,16 +50,27 @@ fn the_oracles_reworded_text_matches_what_marv_rs_sends() {
     assert!(bash.contains(&format!("\n\n{}\n", marv_session::prompt::ACCESS_HEADING)), "{bash}");
     // #305: `ask_user`, named between plan and agent (the built-in order); #323/#324: `wait` and `notify` taken out
     // before it (the pairs just before the last).
-    let names: Vec<String> = marv_tools::tool_specs_for(true, true, true).into_iter().map(|s| s.name).collect();
+    // #329: `db` is offered only where a connection is configured (none in the oracle's scenarios).
+    let names: Vec<String> =
+        marv_tools::tool_specs_for(true, true, true).into_iter().map(|s| s.name).filter(|n| n != "db").collect();
     let asks = system_prompt(&PromptInput { tools: names, ..Default::default() });
+    // #325: `test`, named just before bash (the built-in order), before #319's pairs.
+    let (test_listed, _) = MARV_RS_TEXT[9];
+    assert!(test_listed == ", test, bash," && asks.contains(test_listed), "{asks}");
     // #321: `python`, named after bash.
-    let (python_listed, _) = MARV_RS_TEXT[9];
+    let (python_listed, _) = MARV_RS_TEXT[10];
     assert!(python_listed == ", bash, python," && asks.contains(python_listed), "{asks}");
+    // #314: notebook_edit, named after write_file.
+    let notebook = MARV_RS_TEXT.iter().find(|(ours, _)| *ours == ", notebook_edit,").expect("notebook_edit's pair");
+    assert!(asks.contains(", write_file, notebook_edit, test, bash,") && asks.contains(notebook.0), "{asks}");
     let (wait_listed, _) = MARV_RS_TEXT[MARV_RS_TEXT.len() - 3];
     let (notify_listed, _) = MARV_RS_TEXT[MARV_RS_TEXT.len() - 2];
-    assert!(asks.contains(", process, browser, wait, memory,") && asks.contains(wait_listed), "{asks}");
+    assert!(asks.contains(", process, browser, wait, wake_me, memory,") && asks.contains(wait_listed), "{asks}");
+    // #327: wake_me after wait, taken out by its own pair (before send_to_agent's).
+    let (wake_listed, _) = MARV_RS_TEXT[MARV_RS_TEXT.len() - 7];
+    assert!(asks.contains(wake_listed), "{asks}");
     // #320: `browser`, named after process.
-    let (browser_listed, _) = MARV_RS_TEXT[10];
+    let (browser_listed, _) = MARV_RS_TEXT[11];
     assert_eq!(browser_listed, ", browser,");
     assert!(asks.contains(browser_listed), "{asks}");
     assert!(asks.contains(", secret_request, notify, agent,") && asks.contains(notify_listed), "{asks}");

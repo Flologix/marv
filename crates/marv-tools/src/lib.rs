@@ -18,6 +18,9 @@ pub mod ask_user;
 pub mod bash;
 pub mod browser;
 pub mod code;
+#[cfg(feature = "codemod")]
+pub mod codemod;
+pub mod db;
 pub mod diff;
 pub mod documents;
 pub mod edit_file;
@@ -34,6 +37,7 @@ pub mod grep;
 pub mod guard;
 pub mod lsp;
 pub mod memory;
+pub mod notebook_edit;
 pub mod notify;
 pub mod output;
 pub mod plan;
@@ -54,8 +58,10 @@ pub mod skill;
 pub mod swap;
 pub mod syntax;
 pub mod table;
+pub mod test_runner;
 pub mod types;
 pub mod wait;
+pub mod wake_me;
 pub mod web;
 pub mod web_fetch;
 pub mod web_search;
@@ -76,7 +82,7 @@ pub use types::{
     Decision, DiffKind, DiffLine, DiffShown, DynTool, HookPermission, MemoryPaths, NetworkFailures, NotifyHost, NotifyLevel,
     PlanHost, PlanItem, PlanStatus, Preview, PreviewFile, ProcessForward, ProcessForwards, ProcessHost, ProcessInfo,
     ProcessState, Question, QuestionOption, Repaired, Scope, SecretAnswer, SecretAsk, SecretValue, Skill, StartResult, Tool,
-    ToolContext, ToolError, ToolOutput, ToolProgress,
+    ToolContext, ToolError, ToolOutput, ToolProgress, WakeHost,
 };
 
 #[cfg(test)]

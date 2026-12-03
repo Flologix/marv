@@ -506,6 +506,14 @@ pub trait NotifyHost: Send + Sync {
     fn notify(&self, title: &str, body: &str, level: NotifyLevel, remote: bool) -> Result<String, String>;
 }
 
+/// Where `wake_me` keeps the wake-ups it sets (#327): the session's, kept with its id in Marv's own folder. Only the
+/// main agent's context has one, and only where the conversation is saved (a wake-up resumes it).
+pub trait WakeHost: Send + Sync {
+    /// Sets a wake-up `at_ms` (milliseconds since the epoch) with the model's `note`. The host enforces the limits
+    /// (how many wait, how soon, how far ahead). `Ok`: what was set, in Marv's words, for the model; `Err`: why not.
+    fn set(&self, at_ms: u64, note: &str) -> Result<String, String>;
+}
+
 /// Everything a tool call may use. Cheap to clone (paths and `Arc`s); `run_tool` clones it per call to set
 /// `call_id` and `confined`.
 #[derive(Clone)]
@@ -611,14 +619,22 @@ pub struct ToolContext {
     /// Where `web_search` sends a query (#302): the user's search settings and keys, from their config and
     /// environment. Default: none configured (DuckDuckGo's page).
     pub web_search: Arc<crate::web::search::SearchSettings>,
+    /// The user's own database connections (#329, `"databases"` in their config) for the `db` tool; the project's
+    /// `.marv/db.json` is read per call. Default: none.
+    pub databases: Arc<crate::db::config::Databases>,
     /// The session's notifier (#324), for the `notify` tool: the main agent's, where the user configured a sink.
     pub notify: Option<Arc<dyn NotifyHost>>,
+    /// The session's wake-ups (#327), for `wake_me`: the main agent's, where the conversation is saved.
+    pub wake: Option<Arc<dyn WakeHost>>,
     /// What the user's `preToolUse` hooks said about this call (#304), set by the session's runner per call. It can
     /// lower an ordinary ask to a run, the way the user's own `"approve"` config does, or make a call ask; never more
     /// (see [`HookPermission`]). A hook's "deny" never reaches here: the runner answers the call itself.
     pub hook_permission: HookPermission,
     /// #320: the session's browser, for the `browser` tool. The main agent's only (None in a subagent's context).
     pub browser: Option<Arc<crate::browser::BrowserSlot>>,
+    /// The `test` tool's last run (#325): its failures, for `failed: true`. The session keeps one across its turns and
+    /// a new conversation forgets it; a subagent gets its own.
+    pub test_runs: Arc<crate::test_runner::TestRuns>,
     /// The session's language servers (#187, #322), for the `code` tool and the diagnostics after an edit: the main
     /// agent's only. None: no code navigation, and edits aren't checked by a server.
     pub lsp: Option<Arc<crate::lsp::Lsp>>,
@@ -707,9 +723,12 @@ impl ToolContext {
             secrets: Arc::default(),
             user_secrets: Arc::default(),
             web_search: Arc::default(),
+            databases: Arc::default(),
             notify: None,
+            wake: None,
             hook_permission: HookPermission::None,
             browser: None,
+            test_runs: Arc::default(),
             lsp: None,
             lsp_check: Vec::new(),
         }
@@ -754,6 +773,9 @@ pub struct ToolOutput {
     /// (serde, then `Tool::check`) refused them. The reason, as it follows "Invalid input for <tool>:". Set by
     /// `run_tool` only: the same arguments will always fail the same way, so the agent loop refuses a repeat.
     pub invalid: Option<String>,
+    /// The turn ends after this step (#327: `wake_me` set a wake-up, so there's nothing to do until it fires): no
+    /// further request is made, the step's other calls still finish.
+    pub ends_turn: bool,
     /// Figures the python tool saved (#321), and the browser's screenshots (#320), as host paths. The session makes
     /// images of them for a model that reads images, and only for those two tools' results; never sent as text (the
     /// output names them).
@@ -774,6 +796,7 @@ impl ToolOutput {
             provenance: Provenance::Project,
             door: None,
             invalid: None,
+            ends_turn: false,
             figures: Vec::new(),
         }
     }
@@ -827,6 +850,11 @@ pub trait Tool: Send + Sync + 'static {
     /// nothing in the project (MCP servers act outside it, memory writes ~/.marv, a subagent's own calls take it).
     fn checkpoint(&self) -> bool {
         matches!(self.kind(), ToolKind::Write | ToolKind::Execute)
+    }
+    /// `checkpoint` for one call (marv-rs #326: `codemod`'s search changes nothing, its rewrite does). Default:
+    /// `checkpoint`.
+    fn checkpoint_in(&self, _input: &Self::Input, _ctx: &ToolContext) -> bool {
+        self.checkpoint()
     }
     /// Checks serde can't express (zod's `.min()`, `.max()`, `.int()` ranges). The message follows "Invalid input for <tool>:".
     fn check(&self, _input: &Self::Input) -> Result<(), String> {
@@ -946,6 +974,7 @@ pub trait DynTool: Send + Sync {
     fn provenance_in(&self, input: In<'_>, ctx: &ToolContext) -> Provenance;
     fn parallel(&self) -> bool;
     fn checkpoint(&self) -> bool;
+    fn checkpoint_in(&self, input: In<'_>, ctx: &ToolContext) -> bool;
     /// Deserialize and check; the error is the text after "Invalid input for <tool>:".
     fn parse(&self, raw: Value) -> Result<ParsedInput, String>;
     fn label(&self, input: In<'_>) -> String;
@@ -997,6 +1026,9 @@ impl<T: Tool> DynTool for T {
     }
     fn checkpoint(&self) -> bool {
         Tool::checkpoint(self)
+    }
+    fn checkpoint_in(&self, input: In<'_>, ctx: &ToolContext) -> bool {
+        Tool::checkpoint_in(self, typed::<T>(input), ctx)
     }
     fn parse(&self, raw: Value) -> Result<ParsedInput, String> {
         let input: T::Input = serde_json::from_value(raw).map_err(|e| e.to_string())?;

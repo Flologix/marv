@@ -486,6 +486,11 @@ fn build_profile(plan: &Plan, run: &Invocation, fs: &dyn FsProbe, allow_links: b
         if fs.entry_kind(&skills) == Some(EntryKind::Dir) {
             b.paths(read, &["subpath"], "SKILLS", &skills, None);
         }
+        // Installed plugins (#313), read-only like skills, so a plugin skill's scripts can run.
+        let plugins = config.join("plugins");
+        if fs.entry_kind(&plugins) == Some(EntryKind::Dir) {
+            b.paths(read, &["subpath"], "PLUGINS", &plugins, None);
+        }
     }
     for (i, dir) in runtime.iter().enumerate() {
         b.paths("deny file-read*", &["subpath"], &format!("RUNTIME_{i}"), dir, None);
@@ -931,6 +936,9 @@ mod tests {
         assert!(at(t, "(allow file-read* file-map-executable (subpath (param \"SKILLS\")))") > config_read);
         assert!(at(t, "(deny file-write* (subpath (param \"CONFIG\")))") > at(t, "; 7."));
         assert!(!rules(t, "SKILLS").iter().any(|l| l.contains("file-write")), "skills read-only");
+        // #313: installed plugins the same way, read-only.
+        assert!(at(t, "(allow file-read* file-map-executable (subpath (param \"PLUGINS\")))") > config_read);
+        assert!(!rules(t, "PLUGINS").iter().any(|l| l.contains("file-write")), "plugins read-only");
         // A config folder holding the project isn't hidden (it would hide the project).
         let holding = Plan { config_dir: Some("/Users/me".into()), ..base() };
         assert!(build(&holding, &fs).param("CONFIG").is_none());
@@ -1478,7 +1486,7 @@ mod tests {
     }
 
     /// For every credential, home mask, runtime and config deny, no later allow of the same operation names a path
-    /// equal to it, inside it or around it (`SKILLS` after the config's read deny is the one intended exception).
+    /// equal to it, inside it or around it (`SKILLS` and `PLUGINS` after the config's read deny are the intended exceptions).
     #[test]
     fn no_allow_reopens_a_hidden_path() {
         let mut fs = mac_fs(|p| p.contains("marv") || p.starts_with("/srv"));
@@ -1555,9 +1563,9 @@ mod tests {
                                 continue;
                             }
                             for other in keys_in(later) {
-                                // Intended: skills shown again inside the config; the private TMPDIR inside the user's.
-                                // And the folders above what's shown, by their own metadata only.
-                                if (key == "CONFIG" && other == "SKILLS" && op == "file-read")
+                                // Intended: skills and plugins (#313) shown again inside the config; the private
+                                // TMPDIR inside the user's. And the folders above what's shown, by their own metadata.
+                                if (key == "CONFIG" && (other == "SKILLS" || other == "PLUGINS") && op == "file-read")
                                     || (key == "USER_TEMP" && other == "TMP")
                                     || (other.starts_with("PARENT_") && later.starts_with("(allow file-read-metadata (literal"))
                                 {

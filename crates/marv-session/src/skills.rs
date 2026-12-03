@@ -31,6 +31,8 @@ pub const MAX_FILES: usize = 50;
 pub enum SkillSource {
     Project,
     Personal,
+    /// An installed plugin's (#313, `crate::plugins`): the person's own, like a personal skill.
+    Plugin,
 }
 
 /// A loaded skill: what the `skill` tool needs, and where it came from.
@@ -211,13 +213,18 @@ pub fn load_skills_with(
     (by_name.into_values().collect(), problems)
 }
 
-/// The user ran `/<skill> <args>`: one message with the skill's instructions and what they asked.
+/// The user ran `/<skill> <args>`: one message with the skill's instructions and what they asked. A body naming
+/// `$ARGUMENTS` (Claude Code's commands and skills, #313) gets the request there instead.
 pub fn skill_message(skill: &Skill, args: &str) -> String {
     let files = if skill.files.is_empty() {
         String::new()
     } else {
         format!("\n\n(Its files are in {}: {}.)", skill.dir.display(), skill.files.join(", "))
     };
+    if skill.body.contains("$ARGUMENTS") {
+        let body = skill.body.replace("$ARGUMENTS", args);
+        return format!("The user ran the \"{}\" skill. Follow its instructions:\n\n{body}{files}", skill.name);
+    }
     let request = if args.is_empty() { "They gave no further details.".to_string() } else { format!("Their request: {args}") };
     format!("The user ran the \"{}\" skill. Follow its instructions:\n\n{}{files}\n\n{request}", skill.name, skill.body)
 }
