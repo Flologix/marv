@@ -78,6 +78,7 @@ pub fn declined_because(reason: &str) -> String {
 /// marv-rs #319's `send_to_agent` comes after `recall`, last, for the same reason as `recall`. #322's `code` follows
 /// grep: the model reads the ways to find code together.
 /// marv-rs #329's `db` comes last; the session offers it only where a database connection is configured.
+/// marv-rs #314's `notebook_edit` follows write_file, with the other tools that change files.
 /// `github` is offered only where the session has it ([`tool_specs_for`]). `apply_patch` (#66) isn't registered until
 /// it's built.
 pub fn builtin_tools() -> &'static [ToolRef] {
@@ -99,6 +100,8 @@ pub fn builtin_tools() -> &'static [ToolRef] {
             Arc::new(crate::skill::SkillTool),
             Arc::new(crate::edit_file::EditFile),
             Arc::new(crate::write_file::WriteFile),
+            // #314: after the other file editors.
+            Arc::new(crate::notebook_edit::NotebookEdit),
             // #325: just before bash, the tool it stands in for when running tests (process stays right after bash).
             Arc::new(crate::test_runner::TestTool),
             Arc::new(crate::bash::Bash),
@@ -945,6 +948,8 @@ mod tests {
                 "skill",
                 "edit_file",
                 "write_file",
+                // marv-rs #314: after write_file.
+                "notebook_edit",
                 // marv-rs (#325): just before bash.
                 "test",
                 "bash",
@@ -972,10 +977,10 @@ mod tests {
             ]
         );
         assert!(!tool_specs_for(false, true, true).iter().any(|s| s.name == "skill"));
-        assert_eq!(tool_specs_for(true, true, true).len(), 25);
+        assert_eq!(tool_specs_for(true, true, true).len(), 26);
         assert!(!tool_specs_for(true, true, true).iter().any(|s| s.name == "exit_plan"));
         assert!(!tool_specs_for(true, false, true).iter().any(|s| s.name == "plan"));
-        assert_eq!(tool_specs_for(true, false, true).len(), 24);
+        assert_eq!(tool_specs_for(true, false, true).len(), 25);
         // github only where it's offered (#47), the same values every time (cache).
         assert!(!tool_specs_for(true, true, false).iter().any(|s| s.name == "github"));
         assert_eq!(tool_specs_for(true, true, true), tool_specs_for(true, true, true));
@@ -1159,6 +1164,9 @@ mod tests {
             ("skill", json!({"name": "s"})),
             ("edit_file", json!({"path": "a.txt", "old_string": "a", "new_string": ""})),
             ("write_file", json!({"path": "a.txt", "content": ""})),
+            ("notebook_edit", json!({"path": "a.ipynb", "cell": 1, "source": ""})),
+            ("notebook_edit", json!({"path": "a.ipynb", "action": "insert", "source": "", "cell_type": "code"})),
+            ("notebook_edit", json!({"path": "a.ipynb", "action": "delete", "cell": "4f2a9c1e", "source": ""})),
             ("bash", json!({"command": "ls"})),
             ("test", json!({})),
             ("python", json!({"code": "1"})),

@@ -24,3 +24,4 @@ test
 python
 codemod
 db
+notebook_edit

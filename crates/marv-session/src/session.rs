@@ -6276,7 +6276,7 @@ mod turn_tests {
         let session = scripted(&dirs, &provider, |init| init.mode = SessionMode::Plan);
         let events = collect(go(&session, "plan it")).await;
         let offered = offered_names(&provider, 0);
-        for gone in ["edit_file", "write_file", "test", "bash", "process", "memory", "agent"] {
+        for gone in ["edit_file", "write_file", "notebook_edit", "test", "bash", "process", "memory", "agent"] {
             assert!(!offered.contains(&gone.to_string()), "{gone} offered in plan mode: {offered:?}");
         }
         for kept in ["read_file", "glob", "grep", "code", "plan", "ask_user", "exit_plan", "recall"] {

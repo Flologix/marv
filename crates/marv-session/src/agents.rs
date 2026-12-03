@@ -20,7 +20,7 @@ use crate::skills::{cap_body, valid_name};
 /// What subagents may use. Never `agent` (no subagents of subagents: no runaway recursion) or `memory` (memory
 /// outlives the session, so only the main agent changes it, with the user's approval). Every other built-in tool is
 /// in `marv_tools::MAIN_AGENT_ONLY`, which `run_tool` refuses in a subagent's call (`marv_tools::floor`).
-pub const SUBAGENT_TOOLS: [&str; 12] = [
+pub const SUBAGENT_TOOLS: [&str; 13] = [
     "read_file",
     "glob",
     "grep",
@@ -31,6 +31,7 @@ pub const SUBAGENT_TOOLS: [&str; 12] = [
     "skill",
     "edit_file",
     "write_file",
+    "notebook_edit",
     "test",
     "bash",
 ];
@@ -87,6 +88,7 @@ fn alias(name: &str) -> &str {
         "WebSearch" => "web_search",
         "Edit" | "MultiEdit" => "edit_file",
         "Write" => "write_file",
+        "NotebookEdit" => "notebook_edit",
         "Bash" => "bash",
         "Skill" => "skill",
         other => other,
@@ -260,7 +262,7 @@ mod tests {
         assert!(parse_tools(Some(&json!(["agent"])), "f").unwrap_err().contains("subagents can't use \"agent\""));
         assert!(parse_tools(Some(&json!("memory")), "f").is_err());
         assert!(parse_tools(Some(&json!(3)), "f").unwrap_err().contains("should be a list"));
-        assert_eq!(parse_tools(None, "f").unwrap().len(), 12);
+        assert_eq!(parse_tools(None, "f").unwrap().len(), 13);
     }
 
     #[test]

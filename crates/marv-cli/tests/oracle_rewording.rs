@@ -60,6 +60,9 @@ fn the_oracles_reworded_text_matches_what_marv_rs_sends() {
     // #321: `python`, named after bash.
     let (python_listed, _) = MARV_RS_TEXT[10];
     assert!(python_listed == ", bash, python," && asks.contains(python_listed), "{asks}");
+    // #314: notebook_edit, named after write_file.
+    let notebook = MARV_RS_TEXT.iter().find(|(ours, _)| *ours == ", notebook_edit,").expect("notebook_edit's pair");
+    assert!(asks.contains(", write_file, notebook_edit, test, bash,") && asks.contains(notebook.0), "{asks}");
     let (wait_listed, _) = MARV_RS_TEXT[MARV_RS_TEXT.len() - 3];
     let (notify_listed, _) = MARV_RS_TEXT[MARV_RS_TEXT.len() - 2];
     assert!(asks.contains(", process, wait, memory,") && asks.contains(wait_listed), "{asks}");

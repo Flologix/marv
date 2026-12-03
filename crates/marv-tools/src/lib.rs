@@ -36,6 +36,7 @@ pub mod grep;
 pub mod guard;
 pub mod lsp;
 pub mod memory;
+pub mod notebook_edit;
 pub mod notify;
 pub mod output;
 pub mod plan;
