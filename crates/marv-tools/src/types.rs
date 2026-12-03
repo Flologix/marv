@@ -615,6 +615,9 @@ pub struct ToolContext {
     /// lower an ordinary ask to a run, the way the user's own `"approve"` config does, or make a call ask; never more
     /// (see [`HookPermission`]). A hook's "deny" never reaches here: the runner answers the call itself.
     pub hook_permission: HookPermission,
+    /// The `test` tool's last run (#325): its failures, for `failed: true`. The session keeps one across its turns and
+    /// a new conversation forgets it; a subagent gets its own.
+    pub test_runs: Arc<crate::test_runner::TestRuns>,
 }
 
 /// A `preToolUse` hook's answer about a call that may run (#304). The hooks run outside the sandbox from the user's
@@ -698,6 +701,7 @@ impl ToolContext {
             web_search: Arc::default(),
             notify: None,
             hook_permission: HookPermission::None,
+            test_runs: Arc::default(),
         }
     }
 
