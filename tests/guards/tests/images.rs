@@ -4,7 +4,7 @@
 
 use futures::StreamExt;
 use marv_core::{ChatTurn, ImagePart, Provenance};
-use marv_guards::{Scripted, TempDir, say, tool_call, use_tools};
+use marv_guards::{Scripted, TempDir, png, say, tool_call, use_tools};
 use marv_session::images::{ImagesSetting, prepare};
 use serde_json::json;
 
@@ -15,62 +15,6 @@ use serde_json::json;
 #[test]
 fn an_image_taints() {
     assert!(Provenance::Image.taints());
-}
-
-// ---- a PNG made by hand (the guards don't link an image encoder) ----
-
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            crc = if crc & 1 == 1 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
-        }
-    }
-    !crc
-}
-
-fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
-    let mut out = (data.len() as u32).to_be_bytes().to_vec();
-    let mut body = kind.to_vec();
-    body.extend_from_slice(data);
-    out.extend_from_slice(&body);
-    out.extend_from_slice(&crc32(&body).to_be_bytes());
-    out
-}
-
-/// An RGBA PNG of `w`×`h` pixels, its IHDR claiming `claimed` (a lying header), with a `tEXt` chunk holding `text`.
-fn png(w: u32, h: u32, claimed: (u32, u32), text: &str) -> Vec<u8> {
-    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
-    let mut ihdr = claimed.0.to_be_bytes().to_vec();
-    ihdr.extend_from_slice(&claimed.1.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
-    out.extend(chunk(b"IHDR", &ihdr));
-    out.extend(chunk(b"tEXt", format!("Comment\0{text}").as_bytes()));
-    let mut raw = Vec::new();
-    for _ in 0..h {
-        raw.push(0);
-        raw.extend(std::iter::repeat_n(0x80u8, w as usize * 4));
-    }
-    // zlib with stored (uncompressed) deflate blocks.
-    let mut zlib = vec![0x78, 0x01];
-    let blocks: Vec<&[u8]> = raw.chunks(65_535).collect();
-    for (i, block) in blocks.iter().enumerate() {
-        zlib.push(u8::from(i + 1 == blocks.len()));
-        let len = block.len() as u16;
-        zlib.extend_from_slice(&len.to_le_bytes());
-        zlib.extend_from_slice(&(!len).to_le_bytes());
-        zlib.extend_from_slice(block);
-    }
-    let (mut a, mut b) = (1u32, 0u32);
-    for &byte in &raw {
-        a = (a + u32::from(byte)) % 65_521;
-        b = (b + a) % 65_521;
-    }
-    zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
-    out.extend(chunk(b"IDAT", &zlib));
-    out.extend(chunk(b"IEND", &[]));
-    out
 }
 
 fn images_in(history: &[ChatTurn]) -> Vec<ImagePart> {

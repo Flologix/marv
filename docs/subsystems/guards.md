@@ -199,6 +199,8 @@ Each guard's doc comment says how it was proven: the guard was reverted, and the
 | Images: in describe mode the main model never gets the raw image; the reader has no tools | `images.rs::in_describe_mode_the_main_model_never_gets_the_raw_image` | Proven (#175: the describe route made raw) |
 | Images: only the person's; an MCP image is named, a tool's output never becomes an image part | `images.rs::images_come_only_from_the_user` | Not reverted by hand (#175) |
 | Images: checked before decoding (20 MB, 50 MP, the format by content), re-encoded without metadata | `images.rs::images_are_checked_decoded_with_limits_and_stripped_of_metadata` | Not reverted by hand (#175) |
+| Images: the python tool's figures become images only from that tool, only for a model that reads images, re-encoded | `python.rs::figures_become_images_only_from_python_and_only_for_a_model_that_reads_images` | Proven (#321: the `call.name == PYTHON` check dropped; figures sent whatever the route) |
+| Images: a figure is never read through a link | `python.rs::a_figure_is_never_read_through_a_link` | Proven (#321: `read_figure` made `read_file`) |
 | `docs/TOOLS.md` is generated from the tools' code and current | `tools.rs::tools_md_matches_the_code` | Proven (`Glob::kind` changed to `Write`) |
 | The built-in specs' bytes (names, order, descriptions, schemas) change only on purpose | `tools.rs::builtin_specs_match_the_golden` | Proven (a word added to `glob`'s description) |
 | A session's tool list keeps the specs' order | `tools.rs::every_tool_list_keeps_the_specs_order` | Holds by construction (`tool_specs_for` filters) |

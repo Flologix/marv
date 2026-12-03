@@ -17,6 +17,10 @@
 //!   quarantined reader when it can't but `imageModel` can, or when `"images": "describe"` asks for it. Either way
 //!   the session is tainted (`Provenance::Image`), so egress asks from then on. Neither: a plain message, never a
 //!   silent drop.
+//! - **One exception to "only the person": the python tool's figures** (#321, [`read_figure`]), drawn in the sandbox
+//!   by the session's interpreter. They go to the session's model only when it reads images (and `images` is `auto`),
+//!   checked and re-encoded like an attachment, and carry the provenance of the run that drew them, as its printed
+//!   text does (`marv_session::runner`).
 //! - **The quarantined reader** ([`describe`]): one tools-less request with the images and [`READER_PROMPT`]. Its
 //!   answer reaches the main model fenced as `Provenance::Image` data, and the transcript shows it.
 
@@ -67,6 +71,34 @@ pub fn read_file(path: &Path) -> Result<ImagePart, String> {
         return Err(format!("{shown} is {}; images can be at most 20 MB.", marv_core::human_size(meta.len())));
     }
     let bytes = std::fs::read(path).map_err(|e| format!("Can't read {shown}: {e}"))?;
+    let name = path.file_name().map_or_else(|| shown.to_string(), |n| n.to_string_lossy().into_owned());
+    prepare(&bytes, &name)
+}
+
+/// The most figures one python call sends to the model as images (#321); the rest are named in its result only.
+pub const MAX_FIGURES: usize = 4;
+
+/// #321: reads a figure the python tool saved, under [`read_file`]'s limits, then [`prepare`]s it. Never through a
+/// link, and only a plain file: the sandbox can write the figures' folder, and a link there could point at a picture
+/// of the person's that the sandbox can't see.
+pub fn read_figure(path: &Path) -> Result<ImagePart, String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let shown = path.display();
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits() | nix::fcntl::OFlag::O_NONBLOCK.bits())
+        .open(path)
+        .map_err(|e| format!("Can't read {shown}: {e}"))?;
+    let meta = file.metadata().map_err(|e| format!("Can't read {shown}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{shown} isn't a file."));
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(format!("{shown} is {}; images can be at most 20 MB.", marv_core::human_size(meta.len())));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).map_err(|e| format!("Can't read {shown}: {e}"))?;
     let name = path.file_name().map_or_else(|| shown.to_string(), |n| n.to_string_lossy().into_owned());
     prepare(&bytes, &name)
 }

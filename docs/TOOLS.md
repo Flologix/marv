@@ -29,6 +29,7 @@ approved and how its output is treated. A tool change shows up here as a diff.
 | `edit_file` | write | project | workspace | yes | no |
 | `write_file` | write | project | workspace | yes | no |
 | `bash` | execute | project | workspace | yes | no |
+| `python` | execute | project | workspace | yes | no |
 | `process` | execute | project | workspace | yes | no |
 | `wait` | execute | project | workspace | no | no |
 | `memory` | write | marv | authority | no | no |
@@ -92,6 +93,8 @@ person approved ("always" on a tainted fetch) runs without asking, in a turn wit
 | `bash {"command":"ls ~","sandbox":false}` | every time | every time | every time | every time | every time | yes | network (outside) | no | host |
 | `bash {"command":"./deploy.sh \"$MARV_SECRET_FLY_TOKEN\""}` | every time | every time | every time | every time | every time | no | project (workspace) | no | - |
 | `bash {"command":"flyctl deploy --access-token \"$MARV_SECRET_FLY_TOKEN\"","network":true}` | every time | every time | every time | every time | every time | yes | network (outside) | no | - |
+| `python {"code":"df.describe()"}` | asks | asks | every time | every time | refused | no | project (workspace) | no | - |
+| `python {"action":"vars"}` | never | never | never | never | refused | no | project (workspace) | no | - |
 | `process {"action":"start","command":"npm run dev"}` | asks | asks | every time | every time | refused | no | project (workspace) | no | process |
 | `process {"action":"start","command":"npm run dev","network":true}` | asks | asks | every time | every time | refused | yes | network (outside) | no | process |
 | `process {"action":"list"}` | never | never | never | never | refused | no | project (workspace) | no | - |
@@ -123,3 +126,5 @@ the network, so its output is outside text. These calls differ:
 | `bash {"command":"git commit -m x","git_write":true}` | asks | asks | every time | every time | asks | yes | network (outside) | no | - |
 | `bash {"command":"ls ~","sandbox":false}` | asks | asks | every time | every time | asks | yes | network (outside) | no | - |
 | `bash {"command":"./deploy.sh \"$MARV_SECRET_FLY_TOKEN\""}` | every time | every time | every time | every time | every time | yes | network (outside) | no | - |
+| `python {"code":"df.describe()"}` | asks | asks | every time | every time | refused | yes | network (outside) | no | - |
+| `python {"action":"vars"}` | never | never | never | never | refused | no | network (outside) | no | - |
