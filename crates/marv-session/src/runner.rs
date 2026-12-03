@@ -86,6 +86,7 @@ pub fn tool_run_from(outcome: ToolOutcome, note: Option<&str>) -> ToolRun {
         invalid,
         ends_turn,
         display: Some(Arc::new(display)),
+        images: Vec::new(),
     }
 }
 
@@ -133,11 +134,50 @@ pub struct SessionToolRunner {
     pub retool: Option<Arc<Retool>>,
     /// The user's preToolUse and postToolUse hooks (#304), the main agent's and its subagents'. None: none run.
     pub hooks: Option<crate::event_hooks::EventHooks>,
+    /// #321: where the python tool's figures go. None: only named in its results (a subagent, a model that doesn't
+    /// read images).
+    pub figures: Option<FigureRoute>,
+}
+
+/// #321: the python tool's figures as images for the session's model, which reads them (the session decides, per
+/// turn, from `crate::images::vision_of` and `images`).
+#[derive(Debug, Clone, Default)]
+pub struct FigureRoute {
+    /// The session's image folder (`crate::images::images_dir`), so a resumed conversation sends them again. None:
+    /// not saved (no session store).
+    pub store: Option<PathBuf>,
+}
+
+impl FigureRoute {
+    /// The figures of a python call as images: at most [`crate::images::MAX_FIGURES`], each read without following a
+    /// link, checked and re-encoded ([`crate::images::read_figure`]), then saved with the session. One that fails is
+    /// left out with a line for the model (its path is in the result already).
+    pub fn images(&self, figures: &[PathBuf], output: &mut String) -> Vec<marv_core::ImagePart> {
+        let mut images = Vec::new();
+        for path in figures.iter().take(crate::images::MAX_FIGURES) {
+            match crate::images::read_figure(path) {
+                Ok(image) => images.push(image),
+                Err(why) => output.push_str(&format!("\nMarv: a figure couldn't be shown to you: {why}")),
+            }
+        }
+        if figures.len() > crate::images::MAX_FIGURES {
+            output.push_str(&format!(
+                "\nMarv: only the first {} figures are shown to you; open the others by their paths.",
+                crate::images::MAX_FIGURES
+            ));
+        }
+        if let Some(dir) = &self.store
+            && let Err(e) = crate::images::store(dir, &images)
+        {
+            tracing::warn!("figures not saved with the session: {e}");
+        }
+        images
+    }
 }
 
 impl SessionToolRunner {
     pub fn new(ctx: ToolContext, tools: Arc<Vec<ToolRef>>) -> Self {
-        Self { ctx, tools, rewritten: Mutex::default(), nested: None, retool: None, hooks: None }
+        Self { ctx, tools, rewritten: Mutex::default(), nested: None, retool: None, hooks: None, figures: None }
     }
 
     /// What it runs now: the turn's tools, or the set plan mode's approval put in their place (#303).
@@ -264,7 +304,9 @@ impl ToolRunner for SessionToolRunner {
         if self.retool.as_ref().is_some_and(|r| r.tools().is_some()) {
             ctx.plan_mode = None;
         }
-        let outcome = marv_tools::run_tool(&call, &ctx, &self.tools()).await;
+        let mut outcome = marv_tools::run_tool(&call, &ctx, &self.tools()).await;
+        // #321: only the python tool's figures, only where they go as images; any other tool's never become one.
+        let figures = std::mem::take(&mut outcome.result.figures);
         let mut note = self.rewritten.lock().unwrap_or_else(|e| e.into_inner()).remove(&call.id);
         if let Some(nested) = self.nested_note(&call, &outcome) {
             note = Some(match note {
@@ -273,6 +315,12 @@ impl ToolRunner for SessionToolRunner {
             });
         }
         let mut run = tool_run_from(outcome, note.as_deref());
+        if call.name == marv_tools::python::PYTHON
+            && let Some(route) = &self.figures
+            && !figures.is_empty()
+        {
+            run.images = route.images(&figures, &mut run.result.output);
+        }
         self.post_tool_use(&call, &mut run, &cancel).await;
         Ok(run)
     }

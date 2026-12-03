@@ -595,6 +595,59 @@ pub fn headless_answer_checkpoint(flag: Option<u32>, config: Option<u32>) -> u32
     flag.or(config).unwrap_or(0)
 }
 
+/// The SDK's provider option for the resolved config (shared with `marv acp`), or why there's none.
+/// The SDK takes each provider's own options: Ollama's endpoint is `host` and it has a context length.
+pub fn provider_option(config: &marv_session::config::Config) -> Result<marv_provider::ProviderOption, String> {
+    Ok(match config.provider {
+        marv_provider::ProviderKind::Ollama => marv_provider::ProviderOption::Ollama {
+            model: config.model.clone(),
+            host: Some(config.base_url.clone()),
+            context_length: Some(config.context_length),
+        },
+        marv_provider::ProviderKind::OpenRouter => marv_provider::ProviderOption::OpenRouter {
+            api_key: config.api_key.clone().unwrap_or_default(),
+            model: Some(config.model.clone()),
+            base_url: Some(config.base_url.clone()),
+        },
+        // #159: the saved sign-in; without one, the first request says to sign in with /setup.
+        marv_provider::ProviderKind::ChatGpt => match config.auth_file.clone() {
+            Some(auth_file) => marv_provider::ProviderOption::ChatGpt { model: config.model.clone(), auth_file },
+            None => return Err("ChatGPT: Marv doesn't know where the sign-in is kept: set HOME or MARV_CONFIG_DIR.".into()),
+        },
+        marv_provider::ProviderKind::Zai => marv_provider::ProviderOption::Zai {
+            api_key: config.api_key.clone().unwrap_or_default(),
+            model: Some(config.model.clone()),
+            base_url: Some(config.base_url.clone()),
+        },
+        marv_provider::ProviderKind::Kimi => marv_provider::ProviderOption::Kimi {
+            api_key: config.api_key.clone().unwrap_or_default(),
+            model: Some(config.model.clone()),
+            base_url: Some(config.base_url.clone()),
+        },
+        marv_provider::ProviderKind::DeepSeek => marv_provider::ProviderOption::DeepSeek {
+            api_key: config.api_key.clone().unwrap_or_default(),
+            model: Some(config.model.clone()),
+            base_url: Some(config.base_url.clone()),
+        },
+        // #275: the endpoint from the user's config, its key read; #278: the llama-server Marv started.
+        kind @ (marv_provider::ProviderKind::Custom | marv_provider::ProviderKind::LlamaCpp) => match config.endpoint.clone() {
+            Some(endpoint) => marv_provider::ProviderOption::Endpoint { kind, endpoint, model: config.model.clone() },
+            None => {
+                return Err("The custom provider isn't in ~/.marv/config.json's \"providers\": pick another with /setup.".into());
+            }
+        },
+        marv_provider::ProviderKind::Qwen => marv_provider::ProviderOption::Qwen {
+            api_key: config.api_key.clone().unwrap_or_default(),
+            model: Some(config.model.clone()),
+            base_url: Some(config.base_url.clone()),
+        },
+        marv_provider::ProviderKind::Anthropic => marv_provider::ProviderOption::Anthropic {
+            api_key: config.api_key.clone().unwrap_or_default(),
+            model: Some(config.model.clone()),
+        },
+    })
+}
+
 /// Runs one headless turn and writes the result to stdout. Returns the exit code.
 /// A provider whose terms rule out a non-interactive turn, with why. Alibaba Cloud's Coding Plan is for interactive
 /// coding tools only: its FAQ says a plan key used from "automated scripts" or "non-interactive" calls breaks its terms
@@ -684,58 +737,12 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
     if !seeds.is_empty() {
         eprintln!("Pre-approved for this session (config): {}", seeds.join(", "));
     }
-    // The SDK takes each provider's own options: Ollama's endpoint is `host` and it has a context length.
-    let provider = match config.provider {
-        marv_provider::ProviderKind::Ollama => marv_provider::ProviderOption::Ollama {
-            model: config.model.clone(),
-            host: Some(config.base_url.clone()),
-            context_length: Some(config.context_length),
-        },
-        marv_provider::ProviderKind::OpenRouter => marv_provider::ProviderOption::OpenRouter {
-            api_key: config.api_key.clone().unwrap_or_default(),
-            model: Some(config.model.clone()),
-            base_url: Some(config.base_url.clone()),
-        },
-        // #159: the saved sign-in; without one, the first request says to sign in with /setup.
-        marv_provider::ProviderKind::ChatGpt => match config.auth_file.clone() {
-            Some(auth_file) => marv_provider::ProviderOption::ChatGpt { model: config.model.clone(), auth_file },
-            None => {
-                eprintln!("ChatGPT: Marv doesn't know where the sign-in is kept: set HOME or MARV_CONFIG_DIR.");
-                return ExitCode::Error;
-            }
-        },
-        marv_provider::ProviderKind::Zai => marv_provider::ProviderOption::Zai {
-            api_key: config.api_key.clone().unwrap_or_default(),
-            model: Some(config.model.clone()),
-            base_url: Some(config.base_url.clone()),
-        },
-        marv_provider::ProviderKind::Kimi => marv_provider::ProviderOption::Kimi {
-            api_key: config.api_key.clone().unwrap_or_default(),
-            model: Some(config.model.clone()),
-            base_url: Some(config.base_url.clone()),
-        },
-        marv_provider::ProviderKind::DeepSeek => marv_provider::ProviderOption::DeepSeek {
-            api_key: config.api_key.clone().unwrap_or_default(),
-            model: Some(config.model.clone()),
-            base_url: Some(config.base_url.clone()),
-        },
-        // #275: the endpoint from the user's config, its key read; #278: the llama-server Marv started.
-        kind @ (marv_provider::ProviderKind::Custom | marv_provider::ProviderKind::LlamaCpp) => match config.endpoint.clone() {
-            Some(endpoint) => marv_provider::ProviderOption::Endpoint { kind, endpoint, model: config.model.clone() },
-            None => {
-                eprintln!("The custom provider isn't in ~/.marv/config.json's \"providers\": pick another with /setup.");
-                return ExitCode::Error;
-            }
-        },
-        marv_provider::ProviderKind::Qwen => marv_provider::ProviderOption::Qwen {
-            api_key: config.api_key.clone().unwrap_or_default(),
-            model: Some(config.model.clone()),
-            base_url: Some(config.base_url.clone()),
-        },
-        marv_provider::ProviderKind::Anthropic => marv_provider::ProviderOption::Anthropic {
-            api_key: config.api_key.clone().unwrap_or_default(),
-            model: Some(config.model.clone()),
-        },
+    let provider = match provider_option(&config) {
+        Ok(p) => p,
+        Err(why) => {
+            eprintln!("{why}");
+            return ExitCode::Error;
+        }
     };
     let root = match std::env::current_dir() {
         Ok(r) => r,
@@ -890,7 +897,7 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
     let refused;
     (o.hooks, refused) = marv_session::hooks::session_start_hooks(&root, &user_config, file.as_ref());
     // Lifecycle hooks (#304): the same file, the same rule. They run in `-p` too (stop, preToolUse, …).
-    o.event_hooks = marv_session::hooks::event_hooks(file.as_ref());
+    o.event_hooks = marv_session::hooks::event_hooks(&user_config, file.as_ref());
     if let Some(refused) = refused {
         eprintln!("marv: {refused}");
     }

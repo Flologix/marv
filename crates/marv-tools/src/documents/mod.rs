@@ -19,7 +19,7 @@ pub mod notebook;
 pub mod odf;
 pub mod office;
 pub mod pdf;
-mod xml;
+pub(crate) mod xml;
 
 use std::cell::Cell;
 use std::io::Read;

@@ -8,6 +8,8 @@
 //!   in its next call; it suggests `write_file` only when the parent folder exists (a mistyped folder would become a
 //!   stray copy).
 //! - A forgiving match says which one applied ([`fuzzy_note`]), the Unicode tier (#60) included.
+//! - #314: not found in a `.ipynb` adds a pointer to `notebook_edit` (the model likely copied from read_file's cell
+//!   view, which isn't the file's JSON).
 //! - After the change, `syntax::broken_by` adds a `Marv:` note when the change broke the file's syntax.
 //! - Yolo: `auto_safe` outside `.git` (`touches_git`, through symlinks), re-checked at apply time (`refuse_git`).
 //! - marv-rs: a protected path (`marv_sandbox::protected_rule`) asks even in yolo, and so does a `package.json` edit
@@ -120,7 +122,15 @@ pub async fn plan(input: &EditFileInput, ctx: &ToolContext) -> Result<Plan, Tool
         EditResult::Ambiguous { count } => Err(ToolError(format!(
             "old_string appears {count} times in {shown}. Include more of the surrounding lines so it matches exactly once, or set replace_all to change all {count}."
         ))),
-        EditResult::NotFound => Err(ToolError(not_found(&shown, &before, &input.old_string))),
+        EditResult::NotFound => {
+            // #314: read_file shows a notebook as cells, which aren't the file's text.
+            let notebook = if absolute.extension().is_some_and(|e| e.eq_ignore_ascii_case("ipynb")) {
+                " To change a notebook's cells, use notebook_edit."
+            } else {
+                ""
+            };
+            Err(ToolError(format!("{}{notebook}", not_found(&shown, &before, &input.old_string))))
+        }
         EditResult::Applied { text, count, fuzzy } => Ok(Plan { absolute, shown, before, after: text, count, fuzzy }),
     }
 }
@@ -241,11 +251,22 @@ impl Tool for EditFile {
             Some(problem) => format!("\n\n{}", syntax_note(&planned.shown, &problem, &formatted.content, true)),
             None => String::new(),
         };
+        // #187: what the language servers now see that they didn't before.
+        let lsp = crate::lsp::after_edit(
+            ctx,
+            &[crate::lsp::Edited {
+                shown: &planned.shown,
+                absolute: &planned.absolute,
+                before: Some(&planned.before),
+                after: &formatted.content,
+            }],
+        )
+        .await;
         let plural = if planned.count == 1 { "" } else { "s" };
         let summary = change_summary(&diff);
         let mut result = ToolOutput::ok(
             format!(
-                "Edited {}: replaced {} occurrence{} ({summary} lines).{fuzzy}{notes}{broken}",
+                "Edited {}: replaced {} occurrence{} ({summary} lines).{fuzzy}{notes}{broken}{lsp}",
                 planned.shown, planned.count, plural
             ),
             summary,

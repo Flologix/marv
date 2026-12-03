@@ -157,7 +157,7 @@ async fn a_projects_lifecycle_hooks_never_run() {
     let store = marv_session::config::ConfigStore::new(&config);
     let file = store.load().unwrap();
     // What the TUI and `marv -p` both start from.
-    let event_hooks = marv_session::hooks::event_hooks(file.as_ref());
+    let event_hooks = marv_session::hooks::event_hooks(&store.path, file.as_ref());
     let refused = marv_session::hooks::project_hooks_refusal(&project, &store.path);
     assert!(refused.is_some_and(|r| r.contains(".marv/config.json has \"hooks\": not run")));
     let calls = vec![tool_call("1", "read_file", json!({"path": ".marv/config.json"}))];
@@ -168,7 +168,7 @@ async fn a_projects_lifecycle_hooks_never_run() {
     .await;
     assert!(user.exists(), "the user's own stop hook didn't run");
     assert!(!dirs.path().join("PWNED").exists(), "a project's hook ran");
-    assert!(marv_session::hooks::event_hooks(None).events.is_empty());
+    assert!(marv_session::hooks::event_hooks(&store.path, None).events.is_empty());
 }
 
 /// **The same through the real `marv -p`**, which runs the user's hooks too: the user's stop hook runs (and its

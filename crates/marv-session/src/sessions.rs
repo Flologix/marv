@@ -124,6 +124,7 @@ impl SavedSession {
                         n if n.starts_with("mcp") => Provenance::Mcp,
                         n if n.starts_with("mesh") => Provenance::Mesh,
                         "herdr" => Provenance::Herdr,
+                        "db" => Provenance::Database,
                         _ => continue,
                     };
                     if !sources.contains(&source) {

@@ -19,4 +19,10 @@ secret_request
 wait
 notify
 send_to_agent
+code
+test
+python
+codemod
+db
+notebook_edit
 wake_me

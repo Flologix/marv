@@ -10,6 +10,8 @@
 //! marv update       update this install to the newest release (`--check`: only say whether there is one)
 //! marv login        sign in to a paid Marv plan (`marv logout` signs out, `marv plan` shows it)
 //! marv schedule add "0 9 * * 1-5" "triage new issues" --dir ~/repo   (list, rm, run, run-due, install, uninstall)
+//! marv acp          an Agent Client Protocol agent on stdin/stdout, for editors (Zed, JetBrains)
+//! marv plugin add <folder | git URL | owner/repo | plugin@marketplace>   (list, rm, enable, disable, marketplace)
 //! ```
 //!
 //! Port notes:
@@ -30,6 +32,7 @@ pub const AFTER_HELP: &str = "Config:
   ~/.marv/trajectories/ every turn, step by step, with your ratings (/trajectories)
   ~/.marv/agents/       your subagent types (a project's go in .marv/agents/)
   ~/.marv/mcp.json      your MCP servers (a project's go in .mcp.json; /mcp)
+  ~/.marv/plugins/      installed plugins (marv plugin add; plugins.json lists them)
   ~/.marv/worktrees/    subagents' worktrees while they run
   ~/.marv/plan.json     your Marv plan sign-in (marv login; marv logout removes it)
   OPENROUTER_API_KEY    overrides the saved OpenRouter key
@@ -212,6 +215,11 @@ pub enum Command {
     /// One wake-up's run (#327), started by `marv schedule run-due` (`schedule_cmd`).
     #[command(name = "__wake", hide = true)]
     Wake { spec: String },
+    /// Run as an Agent Client Protocol agent on stdin/stdout, for an editor (Zed, JetBrains, VS Code) to start.
+    Acp,
+    /// Plugins: skills, commands, agent types, hooks and MCP servers in one package (Claude Code's plugins work).
+    #[command(subcommand)]
+    Plugin(PluginCommand),
     /// Show your Marv plan: its status, and the model allowance used and left.
     Plan {
         /// Open the billing page to change or cancel the plan, or see invoices.
@@ -292,6 +300,44 @@ pub enum SkillsCommand {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum PluginCommand {
+    /// Install a plugin: shows everything it adds, then asks (without a terminal, hooks and MCP servers need --yes).
+    #[command(alias = "install")]
+    Add {
+        /// A folder, a git URL (`#ref` pins a branch, tag or commit), owner/repo on GitHub, or plugin@marketplace.
+        source: String,
+        /// Install without asking, hooks and MCP servers included.
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// List the installed plugins.
+    #[command(alias = "ls")]
+    List,
+    /// Remove an installed plugin.
+    #[command(alias = "remove", alias = "uninstall")]
+    Rm { name: String },
+    /// Turn a plugin on (from the next start).
+    Enable { name: String },
+    /// Turn a plugin off without removing it (from the next start).
+    Disable { name: String },
+    /// Plugin marketplaces: git repositories (or folders) with a .claude-plugin/marketplace.json.
+    #[command(subcommand)]
+    Marketplace(MarketplaceCommand),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MarketplaceCommand {
+    /// Add (or update) a marketplace from a git URL, owner/repo or a folder.
+    Add { source: String },
+    /// List the marketplaces and their plugins.
+    #[command(alias = "ls")]
+    List,
+    /// Remove a marketplace (plugins installed from it stay).
+    #[command(alias = "remove")]
+    Rm { name: String },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum MeshCommand {
     /// List the live Marv switchboards on this machine.
     Ls,
@@ -325,6 +371,8 @@ pub enum Mode {
         prompt: String,
     },
     MeshLs,
+    /// `marv acp` (#316).
+    Acp,
     /// `marv update [--check]`.
     Update {
         check: bool,
@@ -343,6 +391,8 @@ pub enum Mode {
         name: Option<String>,
         force: bool,
     },
+    /// `marv plugin …`.
+    Plugin(marv_session::plugins::PluginCommand),
     MeshWire {
         spec: String,
     },
@@ -388,11 +438,27 @@ impl Cli {
             Some(Command::Update { check }) => Mode::Update { check: *check },
             Some(Command::Login { email }) => Mode::Login { email: email.clone() },
             Some(Command::Logout) => Mode::Logout,
+            Some(Command::Acp) => Mode::Acp,
             Some(Command::Plan { manage }) => Mode::Plan { manage: *manage },
             Some(Command::Skills(SkillsCommand::Add { name, force })) => Mode::SkillsAdd { name: name.clone(), force: *force },
             Some(Command::Schedule(command)) => Mode::Schedule(command.clone()),
             Some(Command::RunSchedule { id }) => Mode::RunSchedule { id: id.clone() },
             Some(Command::Wake { spec }) => Mode::Wake { spec: spec.clone() },
+            Some(Command::Plugin(command)) => {
+                use marv_session::plugins::PluginCommand as P;
+                Mode::Plugin(match command {
+                    PluginCommand::Add { source, yes } => P::Add { source: source.clone(), yes: *yes },
+                    PluginCommand::List => P::List,
+                    PluginCommand::Rm { name } => P::Remove { name: name.clone() },
+                    PluginCommand::Enable { name } => P::Enable { name: name.clone() },
+                    PluginCommand::Disable { name } => P::Disable { name: name.clone() },
+                    PluginCommand::Marketplace(MarketplaceCommand::Add { source }) => {
+                        P::MarketplaceAdd { source: source.clone() }
+                    }
+                    PluginCommand::Marketplace(MarketplaceCommand::List) => P::MarketplaceList,
+                    PluginCommand::Marketplace(MarketplaceCommand::Rm { name }) => P::MarketplaceRemove { name: name.clone() },
+                })
+            }
             Some(Command::Mesh(MeshCommand::Wire { spec })) => Mode::MeshWire { spec: spec.join(" ") },
             Some(Command::Mesh(MeshCommand::Plug { session, name })) => {
                 Mode::MeshPlug { session: session.clone(), name: name.clone() }
@@ -454,9 +520,19 @@ mod tests {
         assert_eq!(parse(&["login"]).mode(), Mode::Login { email: None });
         assert_eq!(parse(&["login", "--email", "a@b.c"]).mode(), Mode::Login { email: Some("a@b.c".into()) });
         assert_eq!(parse(&["logout"]).mode(), Mode::Logout);
+        assert_eq!(parse(&["acp"]).mode(), Mode::Acp);
         assert_eq!(parse(&["plan"]).mode(), Mode::Plan { manage: false });
         assert_eq!(parse(&["plan", "--manage"]).mode(), Mode::Plan { manage: true });
         assert_eq!(parse(&["skills", "add"]).mode(), Mode::SkillsAdd { name: None, force: false });
+        use marv_session::plugins::PluginCommand as P;
+        assert_eq!(parse(&["plugin", "add", "o/r", "--yes"]).mode(), Mode::Plugin(P::Add { source: "o/r".into(), yes: true }));
+        assert_eq!(parse(&["plugin", "install", "kit@m"]).mode(), Mode::Plugin(P::Add { source: "kit@m".into(), yes: false }));
+        assert_eq!(parse(&["plugin", "rm", "kit"]).mode(), Mode::Plugin(P::Remove { name: "kit".into() }));
+        assert_eq!(parse(&["plugin", "list"]).mode(), Mode::Plugin(P::List));
+        assert_eq!(
+            parse(&["plugin", "marketplace", "add", "o/r"]).mode(),
+            Mode::Plugin(P::MarketplaceAdd { source: "o/r".into() })
+        );
         assert_eq!(
             parse(&["skills", "add", "docs", "--force"]).mode(),
             Mode::SkillsAdd { name: Some("docs".into()), force: true }
