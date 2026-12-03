@@ -221,10 +221,21 @@ impl Tool for WriteFile {
             Some(problem) => format!("\n\n{}", syntax_note(&planned.shown, &problem, after, planned.before.is_some())),
             None => String::new(),
         };
+        // #187: what the language servers now see that they didn't before.
+        let lsp = crate::lsp::after_edit(
+            ctx,
+            &[crate::lsp::Edited {
+                shown: &planned.shown,
+                absolute: &planned.absolute,
+                before: planned.before.as_deref(),
+                after,
+            }],
+        )
+        .await;
         let mut result = if planned.before.is_none() {
             let n = line_count(after);
             let mut result = ToolOutput::ok(
-                format!("Created {} ({n} lines).{notes}{broken}", planned.shown),
+                format!("Created {} ({n} lines).{notes}{broken}{lsp}", planned.shown),
                 format!("created · {n} line{}", if n == 1 { "" } else { "s" }),
             );
             result.diff = Some(shown_diff(&added_lines(after)));
@@ -234,8 +245,10 @@ impl Tool for WriteFile {
             let nl = if planned.new_line_missing { "; added a newline to its last line first" } else { "" };
             let crlf_note = if planned.crlf { "; kept its CRLF line endings" } else { "" };
             let summary = change_summary(&diff);
-            let mut result =
-                ToolOutput::ok(format!("{what} {} ({summary} lines{nl}{crlf_note}).{notes}{broken}", planned.shown), summary);
+            let mut result = ToolOutput::ok(
+                format!("{what} {} ({summary} lines{nl}{crlf_note}).{notes}{broken}{lsp}", planned.shown),
+                summary,
+            );
             result.diff = Some(shown_diff(&diff.lines));
             result
         };

@@ -45,6 +45,8 @@ pub fn examples() -> Vec<Example> {
         ex("read_file", json!({"path": "src/main.rs"})),
         ex("glob", json!({"pattern": "**/*.rs"})),
         ex("grep", json!({"pattern": "fn main"})),
+        ex("code", json!({"action": "references", "path": "src/main.rs", "line": 1, "symbol": "main"})),
+        ex("code", json!({"action": "rename", "path": "src/main.rs", "line": 1, "symbol": "main", "new_name": "run"})),
         ex("web_fetch", json!({"url": "https://example.com/"})),
         ex("web_fetch", json!({"url": "https://example.com/", "offset": 2000})),
         ex("web_search", json!({"query": "ripgrep latest release"})),
