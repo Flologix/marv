@@ -246,6 +246,9 @@ pub struct FileConfig {
     /// custom provider's key), `env:NAME`, or the value. Read only from this file, the user's own: no project file ever
     /// fills it.
     pub secrets: Option<BTreeMap<String, String>>,
+    /// `databases` (#329): the db tool's connections, by name (`marv_tools::db::config`), as written (checked on
+    /// load). Only here may one carry a `password` (`env:…`, `command:…`); a project's `.marv/db.json` can't.
+    pub databases: Option<Value>,
 }
 
 /// `"webSearch": {"provider": "brave", "searxngUrl": "http://localhost:8888"}` (#302). Both optional: without a
@@ -734,6 +737,16 @@ impl FileConfig {
                 None
             }
         };
+        let databases = match map.get("databases") {
+            None | Some(Value::Null) => None,
+            Some(v) => match marv_tools::db::config::parse(v, false) {
+                Ok(_) => Some(v.clone()),
+                Err(found) => {
+                    problems.extend(found.into_iter().map(|p| format!("databases.{p}")));
+                    None
+                }
+            },
+        };
         let mcp_tools = match map.get("mcpTools") {
             None | Some(Value::Null) => None,
             Some(v) => match serde_json::from_value::<McpToolsSetting>(v.clone()) {
@@ -904,6 +917,7 @@ impl FileConfig {
             images,
             answer_checkpoint,
             secrets,
+            databases,
         };
         if problems.is_empty() { Ok(config) } else { Err(problems.join("\n")) }
     }
@@ -983,6 +997,7 @@ impl FileConfig {
             "secrets",
             self.secrets.as_ref().map(|s| Value::Object(s.iter().map(|(k, v)| (k.clone(), Value::from(v.clone()))).collect())),
         );
+        put("databases", self.databases.clone());
         put("providers", self.providers.as_ref().map(crate::providers::to_value));
         put("llamaCpp", self.llama_cpp.as_ref().map(crate::local_model::LlamaCppSetting::to_value));
         put("braveApiKey", self.brave_api_key.clone().map(Value::from));
@@ -1294,6 +1309,19 @@ pub fn configured_secrets(file: Option<&FileConfig>, env: &Env, config: Option<&
         }
         out.extend(custom.headers.iter().map(|(_, value)| value.clone()));
     }
+    // The db tool's passwords (#329), written in the entry or the `env:` variable it names.
+    for entry in file
+        .and_then(|f| f.databases.as_ref())
+        .and_then(|v| marv_tools::db::config::parse(v, false).ok())
+        .into_iter()
+        .flat_map(|d| d.into_values())
+    {
+        match entry.password.as_deref() {
+            Some(p) if p.starts_with("command:") => {}
+            Some(p) => out.extend(p.strip_prefix("env:").map_or(Some(p.to_string()), |var| env.get(var.trim()).cloned())),
+            None => {}
+        }
+    }
     // web_search's keys (#302), the file's and the environment's both.
     out.extend(file.and_then(|f| f.brave_api_key.clone()));
     out.extend(file.and_then(|f| f.tavily_api_key.clone()));
@@ -1319,6 +1347,12 @@ pub fn user_secrets(file: Option<&FileConfig>, env: &Env) -> Arc<marv_tools::sec
         crate::providers::resolve_key("the secret", spec, &lookup, &crate::providers::run_key_command)
     });
     Arc::new(marv_tools::secrets::SecretStore::new(configured, env, Some(resolve)))
+}
+
+/// The db tool's connections from the user's own file (#329): none without one.
+pub fn databases(file: Option<&FileConfig>) -> Arc<marv_tools::db::config::Databases> {
+    let entries = file.and_then(|f| f.databases.as_ref()).and_then(|v| marv_tools::db::config::parse(v, false).ok());
+    Arc::new(marv_tools::db::config::Databases(entries.unwrap_or_default()))
 }
 
 /// The key a provider option carries (an SDK caller's, or `marv -p`'s resolved one), for the same redaction.

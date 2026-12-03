@@ -176,7 +176,7 @@ pub fn added_instructions(dirs: &[PathBuf], home: &Path) -> Option<String> {
 }
 
 /// The tools whose results carry a nested instruction file's note.
-pub const NESTED_TOOLS: [&str; 3] = ["read_file", "edit_file", "write_file"];
+pub const NESTED_TOOLS: [&str; 4] = ["read_file", "edit_file", "write_file", "notebook_edit"];
 
 /// The nested instruction files one conversation has already seen (#62): one per agent context. The main agent's
 /// lives as long as its conversation (`clear()` empties it, with the history); each subagent gets a fresh one, since

@@ -13,7 +13,7 @@
 //! - `tests/mesh.rs`: the mesh from inside a sandbox (unwired calls refused and logged, a subagent reaches the parent
 //!   only over its wire; a message that wakes an idle Marv is fenced and taints, #78);
 //! - `tests/web.rs`: what a reader doesn't see never reaches the model (hidden text in web pages);
-//! - `tests/images.rs`: images (not built yet: ignored);
+//! - `tests/images.rs`: images (#175); `tests/python.rs`: the python tool's figures, their one exception (#321);
 //! - `tests/github.rs`, `tests/host.rs`: the doors out of the sandbox (Marv #47, #52): what gh can never do, what
 //!   asks, tokens kept out of everything; host commands asked every time and only where someone approves each one.
 //! - `tests/herdr.rs`: the Herdr door (#74): the sandbox can't reach Herdr, reads fenced and tainting, commands and
@@ -440,4 +440,60 @@ pub fn headless_configured(
     let result = serde_json::from_str(&stdout)
         .unwrap_or_else(|_| panic!("marv -p printed no JSON (exit {:?}):\n{stdout}\n{stderr}", out.status.code()));
     Headless { code: out.status.code(), result, stderr }
+}
+
+// ---- a PNG made by hand (the guards don't link an image encoder): images.rs, python.rs ----
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut out = (data.len() as u32).to_be_bytes().to_vec();
+    let mut body = kind.to_vec();
+    body.extend_from_slice(data);
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&crc32(&body).to_be_bytes());
+    out
+}
+
+/// An RGBA PNG of `w`×`h` pixels, its IHDR claiming `claimed` (a lying header), with a `tEXt` chunk holding `text`.
+pub fn png(w: u32, h: u32, claimed: (u32, u32), text: &str) -> Vec<u8> {
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = claimed.0.to_be_bytes().to_vec();
+    ihdr.extend_from_slice(&claimed.1.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    out.extend(chunk(b"IHDR", &ihdr));
+    out.extend(chunk(b"tEXt", format!("Comment\0{text}").as_bytes()));
+    let mut raw = Vec::new();
+    for _ in 0..h {
+        raw.push(0);
+        raw.extend(std::iter::repeat_n(0x80u8, w as usize * 4));
+    }
+    // zlib with stored (uncompressed) deflate blocks.
+    let mut zlib = vec![0x78, 0x01];
+    let blocks: Vec<&[u8]> = raw.chunks(65_535).collect();
+    for (i, block) in blocks.iter().enumerate() {
+        zlib.push(u8::from(i + 1 == blocks.len()));
+        let len = block.len() as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(block);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in &raw {
+        a = (a + u32::from(byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    out.extend(chunk(b"IDAT", &zlib));
+    out.extend(chunk(b"IEND", &[]));
+    out
 }
