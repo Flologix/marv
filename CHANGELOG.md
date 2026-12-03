@@ -6,6 +6,10 @@ What counts as Marv's public API: the `marv` command's flags, subcommands and sl
 
 ## [Unreleased]
 
+### Changed
+
+- Mesh: opening a door sweeps the folder's dead sockets at most once a minute per process. A process with many doors (Marv OS with a thousand chats on the mesh) connected to every socket in the folder for each door it opened. A dead socket can stay up to a minute longer; `marv mesh ls` skips it meanwhile.
+
 ## [0.17.0] - 2026-12-02
 
 Marv as a general-purpose agent, not just a coding one (#318).
