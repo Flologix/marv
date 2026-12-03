@@ -5,6 +5,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["codemod"]
+# The `codemod` tool (#326, ~8 MB of grammars): `--no-default-features` builds Marv without it.
+codemod = ["marv-tools/codemod"]
+
 [dependencies]
 tokio-util.workspace = true
 marv-core.workspace = true

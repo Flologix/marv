@@ -9,6 +9,11 @@ license.workspace = true
 name = "marv"
 path = "src/main.rs"
 
+[features]
+default = ["codemod"]
+# The `codemod` tool (#326, ~8 MB of grammars): `--no-default-features` builds Marv without it.
+codemod = ["marv-session/codemod"]
+
 [dependencies]
 marv-core.workspace = true
 marv-session.workspace = true

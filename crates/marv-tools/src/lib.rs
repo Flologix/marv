@@ -17,6 +17,8 @@ pub mod apply_patch;
 pub mod ask_user;
 pub mod bash;
 pub mod code;
+#[cfg(feature = "codemod")]
+pub mod codemod;
 pub mod db;
 pub mod diff;
 pub mod documents;

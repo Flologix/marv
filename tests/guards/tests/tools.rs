@@ -184,6 +184,9 @@ impl marv_tools::DynTool for Probe {
     fn checkpoint(&self) -> bool {
         self.0.checkpoint()
     }
+    fn checkpoint_in(&self, input: Input<'_>, ctx: &marv_tools::ToolContext) -> bool {
+        self.0.checkpoint_in(input, ctx)
+    }
     fn parse(&self, raw: serde_json::Value) -> Result<Box<dyn std::any::Any + Send + Sync>, String> {
         self.0.parse(raw)
     }

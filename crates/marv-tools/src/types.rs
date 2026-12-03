@@ -832,6 +832,11 @@ pub trait Tool: Send + Sync + 'static {
     fn checkpoint(&self) -> bool {
         matches!(self.kind(), ToolKind::Write | ToolKind::Execute)
     }
+    /// `checkpoint` for one call (marv-rs #326: `codemod`'s search changes nothing, its rewrite does). Default:
+    /// `checkpoint`.
+    fn checkpoint_in(&self, _input: &Self::Input, _ctx: &ToolContext) -> bool {
+        self.checkpoint()
+    }
     /// Checks serde can't express (zod's `.min()`, `.max()`, `.int()` ranges). The message follows "Invalid input for <tool>:".
     fn check(&self, _input: &Self::Input) -> Result<(), String> {
         Ok(())
@@ -950,6 +955,7 @@ pub trait DynTool: Send + Sync {
     fn provenance_in(&self, input: In<'_>, ctx: &ToolContext) -> Provenance;
     fn parallel(&self) -> bool;
     fn checkpoint(&self) -> bool;
+    fn checkpoint_in(&self, input: In<'_>, ctx: &ToolContext) -> bool;
     /// Deserialize and check; the error is the text after "Invalid input for <tool>:".
     fn parse(&self, raw: Value) -> Result<ParsedInput, String>;
     fn label(&self, input: In<'_>) -> String;
@@ -1001,6 +1007,9 @@ impl<T: Tool> DynTool for T {
     }
     fn checkpoint(&self) -> bool {
         Tool::checkpoint(self)
+    }
+    fn checkpoint_in(&self, input: In<'_>, ctx: &ToolContext) -> bool {
+        Tool::checkpoint_in(self, typed::<T>(input), ctx)
     }
     fn parse(&self, raw: Value) -> Result<ParsedInput, String> {
         let input: T::Input = serde_json::from_value(raw).map_err(|e| e.to_string())?;
