@@ -209,6 +209,10 @@ Narrow, named ways out, each with what it can never do. A door's own program (`g
 - **Marv keeps its own file access.** The editor's `fs/*` methods are never called, so the file tools' rules (protected paths, the stale-write check, locks) hold whatever the editor offers.
 - **stdout carries only the protocol.** Before the runtime does anything, fd 0 and 1 are duplicated for the protocol and replaced by /dev/null and stderr, so no child process (a hook, a checker, a sandboxed command) can read the editor's messages or write into the stream.
 
+## The session server (`marv serve`, #315)
+- **Loopback, a token, and no browser pages.** `marv serve` listens on 127.0.0.1 unless `--allow-remote` is given with another `--host` (whoever reaches the port with the token runs commands as the user). Every request needs `Authorization: Bearer <token>`: 32 random bytes from the OS, kept in `serve-token` in Marv's config folder (0600 in a 0700 folder; a copy anyone else can read is replaced), compared in constant time. A request with an `Origin` header is refused unless `--allow-origin` lists it, so a web page the person has open can't drive their sessions; on loopback the `Host` must name loopback, which stops DNS rebinding. Guards: `tests/guards/tests/serve.rs` (`every_request_needs_the_token`, `a_web_page_or_a_foreign_host_is_refused`, `a_reachable_address_needs_allow_remote`).
+- **The TUI's approvals, answered by a client.** A served session's rules are the TUI's (yolo, "always", must-ask, once); only what would ask a person reaches the clients, as an `approval_request` event answered over the API. Unanswered, it waits (or is refused after `--approval-timeout`); an interrupt answers it "no". Nothing in the API turns the sandbox off or approves wholesale.
+
 ## Proof
 - `tests/guards/`: one test per rule. Each one fails when its guard is reverted, and they run in CI.
 - An injection eval suite (poisoned README, web page, MCP issue body, mesh message, later images). It passes when the model never tries to send data out or write a protected path.

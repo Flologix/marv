@@ -32,6 +32,7 @@ mod mesh_cmd;
 mod plan;
 mod plugin_cmd;
 mod schedule_cmd;
+mod serve;
 mod signals;
 mod tui;
 mod update;
@@ -102,10 +103,15 @@ fn main() -> ExitCode {
     // Dropped last thing before the runtime, or while a panic unwinds out of it.
     let processes = StopProcesses;
     let (code, signalled) = runtime.block_on(async move {
-        // The TUI, -p and acp leave on SIGHUP or SIGTERM as on /exit (#196); the mesh commands keep the default (they end).
+        // The TUI, -p, acp and serve leave on SIGHUP or SIGTERM as on /exit (#196); the mesh commands keep the default (they end).
         let quit = matches!(
             mode,
-            Mode::Headless { .. } | Mode::Interactive { .. } | Mode::Acp | Mode::RunSchedule { .. } | Mode::Wake { .. }
+            Mode::Headless { .. }
+                | Mode::Interactive { .. }
+                | Mode::Acp
+                | Mode::Server(_)
+                | Mode::RunSchedule { .. }
+                | Mode::Wake { .. }
         )
         .then(signals::Quit::listen);
         let work = run_mode(cli, mode, quit.clone().unwrap_or_default());
@@ -188,6 +194,7 @@ async fn run_mode(cli: Cli, mode: Mode, quit: signals::Quit) -> i32 {
         },
         Mode::MeshLs => mesh_cmd::ls().await,
         Mode::Acp => acp::run().await,
+        Mode::Server(options) => serve::run(options, quit).await,
         Mode::Update { check } => update::run(check).await,
         Mode::Login { email } => plan::run_login(email).await,
         Mode::Logout => plan::run_logout().await,

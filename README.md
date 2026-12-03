@@ -274,6 +274,7 @@ marv -c              continue the latest session in this folder (--continue)
 marv -r              pick an earlier session to resume (--resume)
 marv -m <model>      use a different model (--model)
 marv -p <prompt>     run one turn without the UI (see "Using Marv from scripts")
+marv serve           serve sessions over HTTP to a web chat, an app or Marv OS (see docs/SERVE.md)
 marv mesh ls         list the Marvs on this machine you can wire to (see "The mesh")
 marv mesh wire …     ask for a wire between agents
 marv mesh plug …     plug another agent into a Marv over stdin/stdout
@@ -695,6 +696,11 @@ Two kinds of call ask a person every time, even in yolo, so `--approve` alone do
 ### No more TypeScript SDK
 
 Marv 0.3.0 shipped its engine as a TypeScript library, `@flologixai/marv/sdk`. That's gone in 0.4.0: the npm package now holds only the `marv` command. Scripts and other agents drive Marv through `marv -p` (with `--output json` or `stream-json` for something to parse, above), or talk to a running Marv over [the mesh](#the-mesh-talking-to-other-agents).
+
+
+### A session server: `marv serve`
+
+`marv serve` keeps sessions running and lets a web chat, a mobile app, Marv OS or a script drive them over HTTP, with each session's events streamed as Server-Sent Events in stream-json's format. Approvals and the model's questions arrive as events and are answered over the API, so the safety model is the TUI's. It listens on 127.0.0.1:4096, and every request needs the token in `~/.marv/serve-token`. Endpoints and events: [docs/SERVE.md](docs/SERVE.md).
 
 ## Development
 

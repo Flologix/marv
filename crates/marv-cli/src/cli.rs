@@ -226,6 +226,27 @@ pub enum Command {
         #[arg(long)]
         manage: bool,
     },
+    /// Serve sessions over HTTP for a web chat, a mobile app or Marv OS (docs/SERVE.md). Listens on this machine only
+    /// unless --allow-remote; every request needs the token in serve-token in Marv's config folder.
+    #[command(name = "serve")]
+    Server {
+        /// The port (0: any free one; the first line on stdout says which).
+        #[arg(long, default_value_t = crate::serve::DEFAULT_PORT)]
+        port: u16,
+        /// The address to listen on.
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// Allow --host to be an address other machines can reach.
+        #[arg(long)]
+        allow_remote: bool,
+        /// A web page allowed to call the server from a browser, e.g. http://localhost:5173 (repeatable).
+        #[arg(long = "allow-origin", value_name = "ORIGIN")]
+        allow_origin: Vec<String>,
+        /// Refuse an approval or question nobody answered within this many seconds (default: wait until answered or
+        /// interrupted).
+        #[arg(long, value_name = "SECONDS")]
+        approval_timeout: Option<u64>,
+    },
     /// Converts one web page: `{html, url}` JSON on stdin, the result on stdout (the web reader's own process).
     #[command(name = "__html-convert", hide = true)]
     HtmlConvert,
@@ -410,6 +431,8 @@ pub enum Mode {
         session: String,
         name: Option<String>,
     },
+    /// `marv serve` (#315).
+    Server(crate::serve::ServeOptions),
     HtmlConvert,
     RunChecks {
         spec: String,
@@ -462,6 +485,15 @@ impl Cli {
             Some(Command::Mesh(MeshCommand::Wire { spec })) => Mode::MeshWire { spec: spec.join(" ") },
             Some(Command::Mesh(MeshCommand::Plug { session, name })) => {
                 Mode::MeshPlug { session: session.clone(), name: name.clone() }
+            }
+            Some(Command::Server { port, host, allow_remote, allow_origin, approval_timeout }) => {
+                Mode::Server(crate::serve::ServeOptions {
+                    host: host.clone(),
+                    port: *port,
+                    allow_remote: *allow_remote,
+                    allow_origins: allow_origin.clone(),
+                    approval_timeout: *approval_timeout,
+                })
             }
             Some(Command::HtmlConvert) => Mode::HtmlConvert,
             Some(Command::RunChecks { spec }) => Mode::RunChecks { spec: spec.clone() },

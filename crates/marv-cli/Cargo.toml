@@ -48,6 +48,10 @@ tempfile.workspace = true
 ring = "0.17"
 base64 = "0.22.1"
 marv-fs.workspace = true
+# `marv serve` (#315): the session server's HTTP/1.1 (hyper is already built for reqwest; this adds its server half).
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
 # `marv schedule` (#317): the local zone's offset for cron lines (already built for ratatui; read before the runtime
 # starts, while the process has one thread, which `local-offset` requires on Unix).
 time = { version = "0.3", features = ["local-offset"] }
