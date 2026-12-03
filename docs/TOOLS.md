@@ -28,6 +28,7 @@ approved and how its output is treated. A tool change shows up here as a diff.
 | `edit_file` | write | project | workspace | yes | no |
 | `write_file` | write | project | workspace | yes | no |
 | `bash` | execute | project | workspace | yes | no |
+| `python` | execute | project | workspace | yes | no |
 | `process` | execute | project | workspace | yes | no |
 | `wait` | execute | project | workspace | no | no |
 | `memory` | write | marv | authority | no | no |

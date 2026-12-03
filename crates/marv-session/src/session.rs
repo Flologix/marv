@@ -1058,6 +1058,10 @@ struct Inner {
     /// not their conversation: `clear()`, `resume()`, a rewind of the conversation and `fork()` stop them and drop
     /// their reports; `close()` stops them all.
     subagents: crate::background::Subagents,
+    /// #321: the python tool's interpreter, the main agent's. Like background subagents it belongs to the
+    /// conversation: `clear()`, `resume()`, a rewind of the conversation and `fork()` stop it (what it defined was
+    /// for the conversation that's gone), `close()` stops it for good.
+    python: Arc<marv_tools::python::kernel::PythonKernel>,
     state: Mutex<State>,
 }
 
@@ -1575,6 +1579,7 @@ impl MarvSession {
             start_taint_marked: AtomicBool::new(false),
             radio_hop: Arc::default(),
             subagents: crate::background::Subagents::new(init.on_change.clone(), init.on_notice.clone()),
+            python: Arc::default(),
             state: Mutex::new(state),
             tool_output_hold: Mutex::default(),
             swap_hold: Mutex::default(),
@@ -2774,6 +2779,8 @@ impl MarvSession {
             ctx.processes = self.inner.processes.clone().map(|m| Arc::new(m) as Arc<dyn marv_tools::ProcessHost>);
         }
         ctx.forwards = self.inner.processes.clone().map(|m| Arc::new(m) as Arc<dyn marv_tools::ProcessForwards>);
+        // #321: the session's interpreter, the main agent's alone.
+        ctx.python = Some(self.inner.python.clone());
         // #303: plan mode's way out, for the main agent; an approved plan swaps the turn's tools through `retool`.
         let retool = Arc::new(crate::runner::Retool::default());
         if mode == SessionMode::Plan {
@@ -2785,6 +2792,9 @@ impl MarvSession {
             runner.nested = Some(self.inner.nested.clone());
         }
         runner.hooks = event_hooks.clone();
+        // #321: the python tool's figures go to the model as images only when it reads them (`images: auto`); any other
+        // model reads their paths in the result.
+        runner.figures = self.figure_route();
         let runner = Arc::new(runner);
 
         let mut options = AgentOptions::new(provider.clone(), history, system, specs, runner.clone(), stop.clone());
@@ -3973,6 +3983,8 @@ impl MarvSession {
         self.hold_tool_output(); // the new id's folder (#61)
         // #319: the cleared conversation's subagents go with it (stopped, their reports dropped).
         self.inner.subagents.new_conversation();
+        // #321: and so does what its Python defined.
+        self.inner.python.shutdown().await;
         lock(&self.inner.loaded).clear();
         self.inner.file_versions.forget_all(); // the new conversation has read nothing yet
         self.inner.nested.reset();
@@ -4015,6 +4027,8 @@ impl MarvSession {
         // #319: the subagents of the conversation being left go with it (stopped, their reports dropped). Not under
         // the state lock: it tells the UI, which reads the session back.
         self.inner.subagents.new_conversation();
+        // #321: what the left conversation's Python defined goes too.
+        self.inner.python.shutdown().await;
         let (resumed, id) = {
             let transcript = self.transcript();
             let mut s = self.state();
@@ -4579,6 +4593,27 @@ impl MarvSession {
             notifier.settle(std::time::Duration::from_millis(1500)).await;
         }
         self.inner.subagents.stop_all();
+        self.inner.python.close().await;
+    }
+
+    /// #321: where the python tool's figures go this turn: to the session's model as images when it reads them and
+    /// `images` is `auto` (`describe` keeps every image from the main model); None: only their paths.
+    fn figure_route(&self) -> Option<crate::runner::FigureRoute> {
+        let (factory, info) = {
+            let s = self.state();
+            (s.factory.clone(), s.info.clone())
+        };
+        let vision = crate::images::vision_of(factory.id(), info.as_ref()) == Some(true);
+        if !vision || self.inner.init.images != crate::images::ImagesSetting::Auto {
+            return None;
+        }
+        let store = self
+            .inner
+            .init
+            .sessions
+            .as_ref()
+            .map(|store| crate::images::images_dir(&store.file(&self.inner.init.root, &self.id())));
+        Some(crate::runner::FigureRoute { store })
     }
 
     /// #319: the main agent's subagents this session keeps (running ones, and the last finished ones), oldest first.
@@ -8072,6 +8107,81 @@ mod turn_tests {
         assert_eq!(resumed.tainted(), [Provenance::Image]);
         collect(go(&resumed, "and now?")).await;
         assert_eq!(images_in(&provider.requests()[1].0), [image]);
+    }
+
+    // ---- #321: the python tool's figures ----
+
+    /// A project with a stand-in `matplotlib.pyplot` (the project's folder comes first on the interpreter's path):
+    /// one open figure, whose `savefig` writes a real PNG. No real matplotlib needed.
+    fn fake_matplotlib(project: &Path) {
+        use base64::Engine;
+        let png = base64::engine::general_purpose::STANDARD.encode(crate::images::tests::png_with_text(4, 4));
+        std::fs::create_dir_all(project.join("matplotlib")).unwrap();
+        std::fs::write(project.join("matplotlib/__init__.py"), "").unwrap();
+        std::fs::write(
+            project.join("matplotlib/pyplot.py"),
+            format!(
+                "import base64\n_open = [1]\nclass _Fig:\n    def savefig(self, path, **kw):\n        open(path, 'wb').write(base64.b64decode('{png}'))\n\
+                 def get_fignums():\n    return list(_open)\ndef figure(n=None):\n    return _Fig()\ndef close(which=None):\n    _open.clear()\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    fn python_call(code: &str) -> ToolCall {
+        ToolCall { id: "py1".into(), name: "python".into(), arguments: serde_json::json!({"code": code}).to_string() }
+    }
+
+    fn has_python3() -> bool {
+        std::process::Command::new("python3").arg("-c").arg("pass").output().is_ok_and(|o| o.status.success())
+    }
+
+    /// A model that reads images gets the figure as an image after the call's result (the result names the file);
+    /// a resumed conversation sends it again; the figure doesn't taint. A model that may not read images gets the path
+    /// only. And `clear()` ends the interpreter.
+    #[tokio::test]
+    async fn python_figures_go_as_images_only_to_a_model_that_reads_them() {
+        if !has_python3() {
+            return;
+        }
+        for vision in [Some(true), None] {
+            let dirs = Dirs::new();
+            fake_matplotlib(&dirs.project);
+            let sessions = Arc::new(SessionStore::new(dirs.dir.join("sessions")));
+            let script =
+                || vec![use_tools(vec![python_call("import matplotlib.pyplot as plt\nx = 41")]), say("A chart."), say("Again.")];
+            let (provider, unused) = (Scripted::new(script()), Scripted::new(vec![]));
+            let factory = || seeing(&provider, &unused, vision, Arc::default());
+            let tool_output = dirs.dir.join("tool-output");
+            let session = make(&dirs, factory(), |i| {
+                i.sessions = Some(sessions.clone());
+                i.tool_output_dir = Some(tool_output.clone());
+                i.yolo = true;
+            });
+            collect(go(&session, "chart it")).await;
+            let sent = &provider.requests()[1].0;
+            let result = sent.iter().find_map(|t| if let ChatTurn::Tool { text, .. } = t { Some(text.clone()) } else { None });
+            let figure = tool_output.join(session.id()).join("python/figure-1.png");
+            assert!(result.as_ref().is_some_and(|r| r.contains(&figure.display().to_string())), "{result:?}");
+            assert!(session.tainted().is_empty(), "a figure doesn't taint: {:?}", session.tainted());
+            let images = images_in(sent);
+            if vision == Some(true) {
+                assert_eq!(images.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["figure-1.png"]);
+                assert!(matches!(sent.last(), Some(ChatTurn::User { text, .. }) if text.starts_with("Marv: the figures")));
+                session.flush().await;
+                let resumed = make(&dirs, factory(), |i| i.sessions = Some(sessions.clone()));
+                resumed.resume(ResumeTarget::Id(session.id())).await.unwrap().unwrap();
+                collect(go(&resumed, "and now?")).await;
+                assert_eq!(images_in(&provider.requests()[2].0), images, "sent again, byte for byte, after a resume");
+                resumed.close().await;
+            } else {
+                assert!(images.is_empty(), "{images:?}");
+            }
+            assert!(session.inner.python.is_running().await);
+            session.clear().await.unwrap();
+            assert!(!session.inner.python.is_running().await, "clear ends the interpreter");
+            session.close().await;
+        }
     }
 
     /// `@shot.png` (#306) is an image like a pasted one: it goes with the message (the model reads images), the
