@@ -54,7 +54,11 @@ fn the_oracles_reworded_text_matches_what_marv_rs_sends() {
     let asks = system_prompt(&PromptInput { tools: names, ..Default::default() });
     let (wait_listed, _) = MARV_RS_TEXT[MARV_RS_TEXT.len() - 3];
     let (notify_listed, _) = MARV_RS_TEXT[MARV_RS_TEXT.len() - 2];
-    assert!(asks.contains(", process, wait, memory,") && asks.contains(wait_listed), "{asks}");
+    assert!(asks.contains(", process, browser, wait, memory,") && asks.contains(wait_listed), "{asks}");
+    // #320: `browser`, named after process.
+    let (browser_listed, _) = MARV_RS_TEXT[9];
+    assert_eq!(browser_listed, ", browser,");
+    assert!(asks.contains(browser_listed), "{asks}");
     assert!(asks.contains(", secret_request, notify, agent,") && asks.contains(notify_listed), "{asks}");
     let mut unworded = asks.clone();
     for (ours, marvs) in &MARV_RS_TEXT[MARV_RS_TEXT.len() - 3..MARV_RS_TEXT.len() - 1] {

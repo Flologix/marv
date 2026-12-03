@@ -1047,6 +1047,9 @@ struct Inner {
     checkpoints: Arc<CheckpointStore>,
     /// The panes the Herdr door opened (#74). Like the processes, they outlive turns, `clear()` and `resume()`.
     peers: Arc<crate::herdr_door::Peers>,
+    /// #320: the browser tool's browser (where the process door is). It belongs to the conversation: `clear()`,
+    /// `resume()`, a rewind, a fork and `close()` kill it, so a new conversation never sees an old one's page.
+    browser: Arc<marv_tools::browser::BrowserSlot>,
     /// `tainted_at_start` was marked (at the first turn).
     start_taint_marked: AtomicBool,
     /// Nested instruction files the main agent's conversation has had (#62); emptied with it (`clear`, `resume`) and
@@ -1385,7 +1388,10 @@ impl MarvSession {
         let custom: Vec<ToolRef> = init
             .tools
             .iter()
-            .filter(|t| (process_on || t.name() != "process") && (notify_on || t.name() != marv_tools::notify::NOTIFY))
+            .filter(|t| {
+                (process_on || (t.name() != "process" && t.name() != marv_tools::browser::BROWSER))
+                    && (notify_on || t.name() != marv_tools::notify::NOTIFY)
+            })
             .cloned()
             .collect();
         check_tool_names(&custom, init.plan, init.github).map_err(SessionError::Invalid)?;
@@ -1419,7 +1425,8 @@ impl MarvSession {
         if init.files_anywhere && !init.sandbox {
             specs = specs.into_iter().map(marv_tools::bash::unsandboxed_spec).collect();
         }
-        specs.retain(|s| process_on || s.name != "process");
+        // #320: the browser runs in the sandbox and reaches the servers through the process door's relay: with it only.
+        specs.retain(|s| process_on || (s.name != "process" && s.name != marv_tools::browser::BROWSER));
         specs.retain(|s| notify_on || s.name != marv_tools::notify::NOTIFY);
         if let Some(notifier) = &init.notify {
             notifier.set_project(&init.root);
@@ -1572,6 +1579,7 @@ impl MarvSession {
             }),
             checkpoints,
             peers: Arc::default(),
+            browser: Arc::default(),
             start_taint_marked: AtomicBool::new(false),
             radio_hop: Arc::default(),
             subagents: crate::background::Subagents::new(init.on_change.clone(), init.on_notice.clone()),
@@ -2182,6 +2190,40 @@ impl MarvSession {
         }
     }
 
+    /// #320: what a tool's image (the browser's screenshot) goes through: routed as an attached image is (only to a
+    /// model that reads images itself: the quarantined reader takes the person's images, not a tool's), checked and
+    /// re-encoded by [`crate::images::prepare`], saved with the session so a resume sends it again, and the
+    /// conversation tainted (`Provenance::Image`), as every image does.
+    fn tool_image_gate(&self) -> crate::runner::ImageGate {
+        let (factory, info) = {
+            let s = self.state();
+            (s.factory.clone(), s.info.clone())
+        };
+        let init = &self.inner.init;
+        let vision = crate::images::vision_of(factory.id(), info.as_ref());
+        let route = crate::images::route(init.images, vision, factory.model(), init.image_model.as_deref());
+        let dir = init.sessions.as_ref().map(|store| crate::images::images_dir(&store.file(&init.root, &self.id())));
+        let taint = self.inner.taint.clone();
+        Arc::new(move |png: &[u8]| {
+            match &route {
+                crate::images::Route::Raw { .. } => {}
+                crate::images::Route::Describe { .. } => {
+                    return Err(
+                        "this session's images go to a model that describes them, which reads only the person's images".into()
+                    );
+                }
+                crate::images::Route::Refuse(why) => return Err(why.clone()),
+            }
+            let part = crate::images::prepare(png, "screenshot.png")?;
+            if let Some(dir) = &dir {
+                // A failure only costs a resumed session the image (it then says so).
+                let _ = crate::images::store(dir, std::slice::from_ref(&part));
+            }
+            taint.mark(Provenance::Image);
+            Ok(part)
+        })
+    }
+
     /// #175: saves the images the model is sent next to the session's file, so a resume sends them again. A failure is
     /// said once and the turn goes on (a resumed session then says the image can't be read any more).
     fn store_images(&self, images: &[marv_core::ImagePart], emit: &Emit) {
@@ -2772,6 +2814,8 @@ impl MarvSession {
         ctx.doors.process = self.inner.process_on;
         if self.inner.process_on {
             ctx.processes = self.inner.processes.clone().map(|m| Arc::new(m) as Arc<dyn marv_tools::ProcessHost>);
+            // #320: the session's browser, the main agent's alone (a subagent's context is built without it).
+            ctx.browser = Some(self.inner.browser.clone());
         }
         ctx.forwards = self.inner.processes.clone().map(|m| Arc::new(m) as Arc<dyn marv_tools::ProcessForwards>);
         // #303: plan mode's way out, for the main agent; an approved plan swaps the turn's tools through `retool`.
@@ -2781,6 +2825,7 @@ impl MarvSession {
         }
         let mut runner = SessionToolRunner::new(ctx, Arc::new(tools));
         runner.retool = Some(retool.clone());
+        runner.images = Some(self.tool_image_gate());
         if init.nested_instructions {
             runner.nested = Some(self.inner.nested.clone());
         }
@@ -3973,6 +4018,8 @@ impl MarvSession {
         self.hold_tool_output(); // the new id's folder (#61)
         // #319: the cleared conversation's subagents go with it (stopped, their reports dropped).
         self.inner.subagents.new_conversation();
+        // #320: and its browser (the page, and what it logged, were that conversation's).
+        self.inner.browser.close();
         lock(&self.inner.loaded).clear();
         self.inner.file_versions.forget_all(); // the new conversation has read nothing yet
         self.inner.nested.reset();
@@ -4014,6 +4061,7 @@ impl MarvSession {
         let Some(saved) = saved else { return Ok(None) };
         // #319: the subagents of the conversation being left go with it (stopped, their reports dropped). Not under
         // the state lock: it tells the UI, which reads the session back.
+        self.inner.browser.close();
         self.inner.subagents.new_conversation();
         let (resumed, id) = {
             let transcript = self.transcript();
@@ -4579,6 +4627,7 @@ impl MarvSession {
             notifier.settle(std::time::Duration::from_millis(1500)).await;
         }
         self.inner.subagents.stop_all();
+        self.inner.browser.close();
     }
 
     /// #319: the main agent's subagents this session keeps (running ones, and the last finished ones), oldest first.
@@ -4873,7 +4922,7 @@ impl MarvSession {
             .iter()
             .filter(|t| {
                 (init.plan || t.name() != "plan")
-                    && (self.inner.process_on || t.name() != "process")
+                    && (self.inner.process_on || (t.name() != "process" && t.name() != marv_tools::browser::BROWSER))
                     && (self.inner.notify_on || t.name() != marv_tools::notify::NOTIFY)
                     && (init.github || t.name() != "github")
                     && (init.web || !WEB_TOOLS.contains(&t.name()))

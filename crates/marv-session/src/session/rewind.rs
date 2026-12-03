@@ -318,6 +318,8 @@ impl MarvSession {
         if let Some(at) = cut {
             // #319: background subagents were started for messages that are now cut: stopped, their reports dropped.
             self.inner.subagents.new_conversation();
+            // #320: the browser's page belongs to the messages that were cut.
+            self.inner.browser.close();
             let files_note = match (&files, kind) {
                 (RewindFiles::Unchanged, _) => None,
                 (_, RewindKind::Conversation) => Some(FILES_CHANGED_NOTE.to_string()),
@@ -459,6 +461,8 @@ impl MarvSession {
         // #319: running background subagents aren't carried into the copy: their reports were for the original, which
         // is saved and can't receive them. Stopped, their reports dropped (the copy starts with none).
         self.inner.subagents.new_conversation();
+        // #320: nor is the browser (its page was the original's).
+        self.inner.browser.close();
         store.copy_pages(root, &from, &fresh.id);
         // #175: the copy's turns name the original's images: its own copies, so either can be deleted alone.
         store.copy_images(root, &from, &fresh.id);

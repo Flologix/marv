@@ -19,3 +19,4 @@ secret_request
 wait
 notify
 send_to_agent
+browser

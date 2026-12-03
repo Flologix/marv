@@ -615,6 +615,8 @@ pub struct ToolContext {
     /// lower an ordinary ask to a run, the way the user's own `"approve"` config does, or make a call ask; never more
     /// (see [`HookPermission`]). A hook's "deny" never reaches here: the runner answers the call itself.
     pub hook_permission: HookPermission,
+    /// #320: the session's browser, for the `browser` tool. The main agent's only (None in a subagent's context).
+    pub browser: Option<Arc<crate::browser::BrowserSlot>>,
 }
 
 /// A `preToolUse` hook's answer about a call that may run (#304). The hooks run outside the sandbox from the user's
@@ -698,6 +700,7 @@ impl ToolContext {
             web_search: Arc::default(),
             notify: None,
             hook_permission: HookPermission::None,
+            browser: None,
         }
     }
 
@@ -740,6 +743,9 @@ pub struct ToolOutput {
     /// (serde, then `Tool::check`) refused them. The reason, as it follows "Invalid input for <tool>:". Set by
     /// `run_tool` only: the same arguments will always fail the same way, so the agent loop refuses a repeat.
     pub invalid: Option<String>,
+    /// #320: an image for the model (the browser's screenshot, PNG bytes). The session checks and re-encodes it as it
+    /// does a pasted image and sends it after the step's results, or says why it couldn't; it taints like any image.
+    pub image: Option<Vec<u8>>,
 }
 
 impl ToolOutput {
@@ -756,6 +762,7 @@ impl ToolOutput {
             provenance: Provenance::Project,
             door: None,
             invalid: None,
+            image: None,
         }
     }
 

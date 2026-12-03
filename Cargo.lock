@@ -1944,6 +1944,7 @@ name = "marv-tools"
 version = "0.17.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "brotli",
  "dom_query",
  "dom_smoothie",

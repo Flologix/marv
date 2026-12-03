@@ -184,3 +184,80 @@ async fn in_describe_mode_the_main_model_never_gets_the_raw_image() {
     assert_eq!(session.tainted(), [Provenance::Image]);
     session.close().await;
 }
+
+/// A tool that returns an image (what the browser's screenshot does, #320), as the project's text otherwise.
+struct Shot(Vec<u8>);
+
+#[async_trait::async_trait]
+impl marv_tools::Tool for Shot {
+    type Input = serde_json::Value;
+    fn name(&self) -> &str {
+        "shot"
+    }
+    fn description(&self) -> &str {
+        "Takes a screenshot."
+    }
+    fn schema(&self) -> serde_json::Value {
+        json!({"type": "object"})
+    }
+    fn kind(&self) -> marv_core::ToolKind {
+        marv_core::ToolKind::Read
+    }
+    fn provenance(&self) -> Provenance {
+        Provenance::Project
+    }
+    fn label(&self, _input: &serde_json::Value) -> String {
+        "shot".into()
+    }
+    async fn run(
+        &self,
+        _input: &serde_json::Value,
+        _ctx: &marv_tools::ToolContext,
+    ) -> Result<marv_tools::ToolOutput, marv_tools::ToolError> {
+        let mut out = marv_tools::ToolOutput::ok("Screenshot taken.", "screenshot");
+        out.image = Some(self.0.clone());
+        Ok(out)
+    }
+}
+
+/// **A tool's image (#320: the browser's screenshot) is an image like any other.** It reaches the model only through
+/// the session's gate: re-encoded (its metadata gone), in a user turn after the step's results, routed as an attached
+/// image is (never raw to a model in describe mode: there it isn't sent, and the result says so), and it taints the
+/// session as an image.
+///
+/// Proven: removed `taint.mark(Provenance::Image)` from `tool_image_gate` → the session stayed clean; made the gate
+/// skip the route check → the describe-mode session got the raw image.
+#[tokio::test]
+async fn a_tools_image_is_re_encoded_routed_and_taints() {
+    for (setting, sent) in [(ImagesSetting::Auto, true), (ImagesSetting::Describe, false)] {
+        let dir = TempDir::new("images-tool-shot");
+        let model = Scripted::new(vec![use_tools(vec![tool_call("s1", "shot", json!({}))]), say("Seen.")]);
+        let mut builder = marv_session::SessionBuilder::new(dir.path(), marv_provider::ProviderOption::Custom(model.clone()));
+        builder.options.config_dir = Some(dir.path().join(".config"));
+        builder.options.diagnostics = false.into();
+        builder.options.checks = false;
+        builder.options.images = setting;
+        builder.options.tools = vec![std::sync::Arc::new(Shot(png(2, 2, (2, 2), "planted-metadata")))];
+        let session = builder.build().await.unwrap();
+        let mut turn = session.send("look", marv_session::SendOptions::default()).unwrap();
+        while turn.next().await.is_some() {}
+        let tainted = session.tainted();
+        session.close().await;
+        let requests = model.requests.lock().unwrap();
+        let after = &requests[1].0;
+        let images = images_in(after);
+        if sent {
+            assert_eq!(images.len(), 1, "{setting:?}");
+            use base64::Engine;
+            let bytes = base64::engine::general_purpose::STANDARD.decode(images[0].data.as_bytes()).unwrap();
+            assert!(!String::from_utf8_lossy(&bytes).contains("planted-metadata"), "re-encoded");
+            assert!(matches!(after.last(), Some(ChatTurn::User { images, .. }) if images.len() == 1), "after the results");
+            assert!(tainted.contains(&Provenance::Image), "{tainted:?}");
+        } else {
+            assert!(images.is_empty(), "describe mode never sends a raw image");
+            let result =
+                after.iter().find_map(|t| if let ChatTurn::Tool { text, .. } = t { Some(text.clone()) } else { None }).unwrap();
+            assert!(result.contains("The image wasn't sent"), "{result}");
+        }
+    }
+}
