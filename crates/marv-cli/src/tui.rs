@@ -439,6 +439,7 @@ pub fn tainted_text(source: marv_core::Provenance) -> String {
         marv_core::Provenance::Herdr => "what another Herdr pane shows",
         marv_core::Provenance::Github => "text from GitHub",
         marv_core::Provenance::Network => "a networked command's output",
+        marv_core::Provenance::Database => "rows read from a database",
         _ => "untrusted content",
     };
     format!(
@@ -1430,6 +1431,7 @@ impl Bridge {
         init.user_secrets = marv_session::config::user_secrets(s.file.as_ref(), &s.env);
         // Where web_search goes (#302); its keys are among the secrets above.
         init.web_search = Arc::new(config.web_search.clone());
+        init.databases = marv_session::config::databases(s.file.as_ref());
         // The CLI started them, so the CLI closes them (on the way out).
         init.owns_mcp = false;
         init.approve = Some(Arc::new(TuiApprover(activity.clone())));
