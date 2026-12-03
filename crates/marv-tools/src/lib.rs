@@ -17,6 +17,7 @@ pub mod apply_patch;
 pub mod ask_user;
 pub mod bash;
 pub mod code;
+pub mod db;
 pub mod diff;
 pub mod documents;
 pub mod edit_file;

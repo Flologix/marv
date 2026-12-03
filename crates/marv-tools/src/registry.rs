@@ -77,6 +77,7 @@ pub fn declined_because(reason: &str) -> String {
 /// marv-rs's `test` (#325) comes just before bash, whose test runs it replaces, so process still follows bash.
 /// marv-rs #319's `send_to_agent` comes after `recall`, last, for the same reason as `recall`. #322's `code` follows
 /// grep: the model reads the ways to find code together.
+/// marv-rs #329's `db` comes last; the session offers it only where a database connection is configured.
 /// `github` is offered only where the session has it ([`tool_specs_for`]). `apply_patch` (#66) isn't registered until
 /// it's built.
 pub fn builtin_tools() -> &'static [ToolRef] {
@@ -111,6 +112,8 @@ pub fn builtin_tools() -> &'static [ToolRef] {
             Arc::new(crate::agent::Agent),
             Arc::new(crate::recall::Recall),
             Arc::new(crate::send_to_agent::SendToAgent),
+            // #329: last, so the tools before it keep their places; offered only where a connection is configured.
+            Arc::new(crate::db::Db),
         ]
     })
 }
@@ -957,14 +960,16 @@ mod tests {
                 // marv-rs, after Marv #63: last, always offered.
                 "recall",
                 // marv-rs #319: after it, always offered.
-                "send_to_agent"
+                "send_to_agent",
+                // marv-rs #329: last; the session offers it only where a connection is configured.
+                "db"
             ]
         );
         assert!(!tool_specs_for(false, true, true).iter().any(|s| s.name == "skill"));
-        assert_eq!(tool_specs_for(true, true, true).len(), 23);
+        assert_eq!(tool_specs_for(true, true, true).len(), 24);
         assert!(!tool_specs_for(true, true, true).iter().any(|s| s.name == "exit_plan"));
         assert!(!tool_specs_for(true, false, true).iter().any(|s| s.name == "plan"));
-        assert_eq!(tool_specs_for(true, false, true).len(), 22);
+        assert_eq!(tool_specs_for(true, false, true).len(), 23);
         // github only where it's offered (#47), the same values every time (cache).
         assert!(!tool_specs_for(true, true, false).iter().any(|s| s.name == "github"));
         assert_eq!(tool_specs_for(true, true, true), tool_specs_for(true, true, true));
@@ -1171,6 +1176,7 @@ mod tests {
             ("recall", json!({"query": "q"})),
             ("recall", json!({"page": 1})),
             ("send_to_agent", json!({"id": "agent-1", "message": "m"})),
+            ("db", json!({"action": "schema"})),
         ];
         for tool in builtin_tools() {
             assert!(calls.iter().any(|(name, _)| *name == tool.name()), "no minimal call for {}", tool.name());

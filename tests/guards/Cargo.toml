@@ -22,6 +22,8 @@ serde_json.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 nix = { version = "0.31.3", features = ["signal"] }
+# db.rs: builds the SQLite files the db tool reads (the features marv-tools builds it with).
+rusqlite = { version = "0.37", features = ["bundled", "limits"] }
 # images.rs: reads back the bytes a request would carry.
 base64 = "0.22.1"
 

@@ -44,6 +44,13 @@ encoding_rs = "0.8"
 pdf-extract = "0.12.1"
 quick-xml = "0.37"
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+# The db tool (#329): SQLite compiled in (no system library to find), Postgres over the rustls (ring, webpki-roots)
+# stack reqwest already builds.
+rusqlite = { version = "0.37", features = ["bundled", "limits"] }
+tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
 
 [dev-dependencies]
 # The linearity test in `web::plain` times on the thread's CPU clock, which a busy runner can't inflate.

@@ -50,7 +50,9 @@ fn the_oracles_reworded_text_matches_what_marv_rs_sends() {
     assert!(bash.contains(&format!("\n\n{}\n", marv_session::prompt::ACCESS_HEADING)), "{bash}");
     // #305: `ask_user`, named between plan and agent (the built-in order); #323/#324: `wait` and `notify` taken out
     // before it (the pairs just before the last).
-    let names: Vec<String> = marv_tools::tool_specs_for(true, true, true).into_iter().map(|s| s.name).collect();
+    // #329: `db` is offered only where a connection is configured (none in the oracle's scenarios).
+    let names: Vec<String> =
+        marv_tools::tool_specs_for(true, true, true).into_iter().map(|s| s.name).filter(|n| n != "db").collect();
     let asks = system_prompt(&PromptInput { tools: names, ..Default::default() });
     // #325: `test`, named just before bash (the built-in order), before #319's pairs.
     let (test_listed, _) = MARV_RS_TEXT[9];
