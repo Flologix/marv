@@ -1084,7 +1084,7 @@ mod run_tests {
 
         assert_eq!(
             provider.tool_names(0),
-            ["read_file", "glob", "grep", "codemod", "web_fetch", "web_search", "edit_file", "write_file", "bash"]
+            ["read_file", "glob", "grep", "codemod", "web_fetch", "web_search", "edit_file", "write_file", "test", "bash"]
         );
         assert_eq!(provider.tool_names(1), ["read_file", "grep"]);
         assert!(provider.system(1).starts_with("You review code."));

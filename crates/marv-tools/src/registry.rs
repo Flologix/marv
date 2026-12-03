@@ -74,6 +74,7 @@ pub fn declined_because(reason: &str) -> String {
 /// marv-rs's `wait` (#323) follows process, which starts what it mostly waits for; `notify` (#324) follows ask_user,
 /// the other tool that reaches the person, and is offered only where the user configured a sink (the session drops
 /// it otherwise, as it drops process).
+/// marv-rs's `test` (#325) comes just before bash, whose test runs it replaces, so process still follows bash.
 /// marv-rs #319's `send_to_agent` comes after `recall`, last, for the same reason as `recall`. #322's `code` follows
 /// grep: the model reads the ways to find code together.
 /// `github` is offered only where the session has it ([`tool_specs_for`]). `apply_patch` (#66) isn't registered until
@@ -97,6 +98,8 @@ pub fn builtin_tools() -> &'static [ToolRef] {
             Arc::new(crate::skill::SkillTool),
             Arc::new(crate::edit_file::EditFile),
             Arc::new(crate::write_file::WriteFile),
+            // #325: just before bash, the tool it stands in for when running tests (process stays right after bash).
+            Arc::new(crate::test_runner::TestTool),
             Arc::new(crate::bash::Bash),
             // #321: next to bash, the other way to run code.
             Arc::new(crate::python::PythonTool),
@@ -939,6 +942,8 @@ mod tests {
                 "skill",
                 "edit_file",
                 "write_file",
+                // marv-rs (#325): just before bash.
+                "test",
                 "bash",
                 // marv-rs (#321): after bash.
                 "python",
@@ -962,10 +967,10 @@ mod tests {
             ]
         );
         assert!(!tool_specs_for(false, true, true).iter().any(|s| s.name == "skill"));
-        assert_eq!(tool_specs_for(true, true, true).len(), 23);
+        assert_eq!(tool_specs_for(true, true, true).len(), 24);
         assert!(!tool_specs_for(true, true, true).iter().any(|s| s.name == "exit_plan"));
         assert!(!tool_specs_for(true, false, true).iter().any(|s| s.name == "plan"));
-        assert_eq!(tool_specs_for(true, false, true).len(), 22);
+        assert_eq!(tool_specs_for(true, false, true).len(), 23);
         // github only where it's offered (#47), the same values every time (cache).
         assert!(!tool_specs_for(true, true, false).iter().any(|s| s.name == "github"));
         assert_eq!(tool_specs_for(true, true, true), tool_specs_for(true, true, true));
@@ -1150,6 +1155,7 @@ mod tests {
             ("edit_file", json!({"path": "a.txt", "old_string": "a", "new_string": ""})),
             ("write_file", json!({"path": "a.txt", "content": ""})),
             ("bash", json!({"command": "ls"})),
+            ("test", json!({})),
             ("python", json!({"code": "1"})),
             ("python", json!({"action": "vars"})),
             ("process", json!({"action": "start", "command": "ls"})),
