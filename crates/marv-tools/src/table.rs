@@ -66,6 +66,8 @@ pub fn examples() -> Vec<Example> {
         // #328: a command that names a secret asks every time, sandboxed and offline or not.
         ex("bash", json!({"command": "./deploy.sh \"$MARV_SECRET_FLY_TOKEN\""})),
         ex("bash", json!({"command": "flyctl deploy --access-token \"$MARV_SECRET_FLY_TOKEN\"", "network": true})),
+        ex("python", json!({"code": "df.describe()"})),
+        ex("python", json!({"action": "vars"})),
         ex("process", json!({"action": "start", "command": "npm run dev"})),
         ex("process", json!({"action": "start", "command": "npm run dev", "network": true})),
         ex("process", json!({"action": "list"})),

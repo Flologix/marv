@@ -55,6 +55,9 @@ fn the_oracles_reworded_text_matches_what_marv_rs_sends() {
     // #325: `test`, named just before bash (the built-in order), before #319's pairs.
     let (test_listed, _) = MARV_RS_TEXT[9];
     assert!(test_listed == ", test, bash," && asks.contains(test_listed), "{asks}");
+    // #321: `python`, named after bash.
+    let (python_listed, _) = MARV_RS_TEXT[10];
+    assert!(python_listed == ", bash, python," && asks.contains(python_listed), "{asks}");
     let (wait_listed, _) = MARV_RS_TEXT[MARV_RS_TEXT.len() - 3];
     let (notify_listed, _) = MARV_RS_TEXT[MARV_RS_TEXT.len() - 2];
     assert!(asks.contains(", process, wait, memory,") && asks.contains(wait_listed), "{asks}");

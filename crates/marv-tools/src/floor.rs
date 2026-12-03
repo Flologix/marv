@@ -24,10 +24,12 @@ use crate::types::{DynTool, ToolContext};
 /// (#305) reaches the person, whom a subagent can't, and so do `exit_plan` (#303), `secret_request` (#328) and
 /// `notify` (#324). `wait` (#323) waits on the main agent's processes and CI: a subagent's task is bounded, and it has
 /// neither. `send_to_agent` (#319) talks to the main agent's subagents, as `agent` starts them. `code` (#322) talks to the session's language
-/// servers, which belong to its project root (a worktree subagent has another).
-pub const MAIN_AGENT_ONLY: [&str; 12] = [
+/// servers, which belong to its project root (a worktree subagent has another). `python` (#321) is the session's one
+/// interpreter, which subagents running at once would trample.
+pub const MAIN_AGENT_ONLY: [&str; 13] = [
     "code",
     "process",
+    "python",
     "wait",
     "memory",
     "plan",
