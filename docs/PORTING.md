@@ -11,7 +11,7 @@ grep -rn 'todo!("port' crates/<crate>             # in one crate
 
 | Crate | Doc | Pure logic already ported, with tests | Left (`todo!`) |
 |---|---|---|---|
-| marv-core | — | All: types, `printable`, `estimate_tokens` (#63: the one copy) | — |
+| marv-core | — | All: types, `printable`, `estimate_tokens` (#63: the one copy), `permits` (Flologix/marv-os#6) | — |
 | marv-fs | [fs.md](subsystems/fs.md) | All: `write_private`, `with_file_lock` (cross-process) | — |
 | marv-provider | [provider.md](subsystems/provider.md) | All of Marv's provider: SSE/NDJSON, the OpenRouter and Ollama streaming loops with retries, `create_provider`, `ConfigFactory`, `list_models`, errors; cache breakpoints (#56), reasoning round-trip (#57), continue after a dropped stream and jitter (#64), context-overflow detection (#63) | — |
 | marv-agent | [agent.md](subsystems/agent.md) | The loop (`run_agent`, all of `agent.test.ts`), repetition guards, parallel reads (#58), wrap-up at the step limit (#59), compaction v1, compaction v2 (#63: template, tail, rolling, overflow recovery; default v1 until the eval) | Continue after a dropped stream (#64) |

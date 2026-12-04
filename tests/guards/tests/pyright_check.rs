@@ -54,6 +54,7 @@ fn turn(project: &Path, run: RunCheck) -> (TurnChecks, Arc<Mutex<Vec<CheckOutcom
             cancel: CancellationToken::new(),
             on_status: Arc::new(|_| {}),
             on_result: Arc::new(move |r| kept.lock().unwrap().push(r)),
+            permits: Default::default(),
         })
         .expect("a Python project gets pyright");
     (checks, told)

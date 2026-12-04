@@ -632,6 +632,8 @@ async fn drive(
     options.debug_raw = crate::config::debug_raw();
     // The parent's time limit holds for its subagents too (their tools had it already).
     options.deadline = ctx.deadline;
+    // The parent's permits (they ride in its sandbox, which its commands already share).
+    options.permits = ctx.sandbox.permits.clone();
     options.after_step = plug.as_ref().map(|p| p.after_step(None, taint));
 
     tally.report();

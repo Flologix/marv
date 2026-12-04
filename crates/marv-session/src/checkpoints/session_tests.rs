@@ -957,6 +957,32 @@ async fn a_fork_owns_copies_of_its_images() {
     assert_eq!(images_of(&other.conversation()), [image]);
 }
 
+/// Records every permit asked for, granting each at once.
+#[derive(Default)]
+struct Asked(Mutex<Vec<marv_core::permits::Need>>);
+impl marv_core::permits::Permits for Asked {
+    fn acquire(&self, need: marv_core::permits::Need) -> marv_core::permits::PermitFuture {
+        lock(&self.0).push(need);
+        Box::pin(std::future::ready(marv_core::permits::Permit::free()))
+    }
+}
+
+/// Flologix/marv-os#6: the host's permits reach the turn's model requests and its commands.
+#[tokio::test]
+async fn a_turns_requests_and_commands_ask_the_hosts_permits() {
+    use marv_core::permits::{Gate, Need};
+    let dirs = Dirs::new();
+    let asked = Arc::new(Asked::default());
+    let gate = Gate::new(asked.clone());
+    let session = scripted(&dirs, &Scripted::new(vec![use_tools(vec![bash("b", "echo hi")]), say("ran")]), |init| {
+        init.permits = gate;
+    });
+    let events = collect(go(&session, "run it")).await;
+    assert!(events.iter().any(|e| matches!(e, SessionEvent::TurnEnd { .. })), "{events:?}");
+    let request = Need::ModelRequest { provider: "scripted".into() };
+    assert_eq!(*lock(&asked.0), [request.clone(), Need::Command, request]);
+}
+
 /// #314: a notebook_edit is a file change like edit_file's: the turn's checkpoint covers it and /undo puts the
 /// notebook back byte for byte.
 #[tokio::test]

@@ -6,6 +6,10 @@ What counts as Marv's public API: the `marv` command's flags, subcommands and sl
 
 ## [Unreleased]
 
+### Added
+
+- Library: **permits before each model request and command** (`marv_core::permits`), for hosts running many agents at once. A host sets `SessionInit::permits` to its own admission policy; each request then waits for a permit, held while its reply streams, and each command (bash, the checks, subagents' too) waits for one after its approval and holds it until it ends. A stop while waiting ends the step unsent. Without a host policy (`marv`, `marv -p`) nothing waits.
+
 ## [0.18.0] - 2026-12-03
 
 Marv's tools for code, data and the rest of your setup (#318, tiers 2b and 3).
