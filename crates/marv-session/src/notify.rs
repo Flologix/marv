@@ -291,6 +291,9 @@ pub struct Notifier {
     sent: Mutex<Vec<&'static str>>,
     /// What's still being sent ([`Notifier::settle`]).
     pending: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// The unattended run this is (#317, #327: "scheduled task s1a2b3", "wake-up w4c5d6"), in Marv's own words: said
+    /// in each of Marv's own notes, so the person knows which run finished.
+    run: Mutex<Option<String>>,
 }
 
 impl Notifier {
@@ -309,6 +312,7 @@ impl Notifier {
             events: Mutex::default(),
             sent: Mutex::default(),
             pending: Mutex::default(),
+            run: Mutex::default(),
         })
     }
 
@@ -317,6 +321,12 @@ impl Notifier {
     }
 
     /// The project folder's name, for Marv's own texts (set by the session).
+    /// Names the unattended run this session is (a scheduled task's, a wake-up's): Marv's words only, never the
+    /// model's.
+    pub fn set_run(&self, what: String) {
+        *lock(&self.run) = Some(what);
+    }
+
     pub fn set_project(&self, root: &std::path::Path) {
         let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| root.display().to_string());
         *lock(&self.project) = clean(&name, 60);
@@ -364,7 +374,10 @@ impl Notifier {
             }
             events.insert(event.kind(), Instant::now());
         }
-        let note = event.note(&lock(&self.project));
+        let mut note = event.note(&lock(&self.project));
+        if let Some(run) = lock(&self.run).as_deref() {
+            note.title = clean(&format!("{} ({run})", note.title), MAX_TITLE_CHARS);
+        }
         self.deliver(&note, true);
     }
 

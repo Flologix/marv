@@ -330,6 +330,9 @@ pub enum Provenance {
     /// The output of a command that ran with the network (bash with `network: true` or on the host, a background
     /// process started with the network): it can print whatever a server sent it.
     Network,
+    /// What the db tool read from a database (#329): rows and names that an app's users, or whoever else can write to
+    /// that database, put there. Fenced as data and tainting, like a web page.
+    Database,
 }
 
 /// The three kinds of source a piece of text in a model's context can have (`docs/SECURITY.md`, "Provenance and
@@ -353,9 +356,15 @@ impl Provenance {
         match self {
             Self::User | Self::Marv => SourceClass::Authority,
             Self::Project | Self::Subagent => SourceClass::Workspace,
-            Self::Web | Self::Mcp | Self::Mesh | Self::Image | Self::Hook | Self::Herdr | Self::Github | Self::Network => {
-                SourceClass::Outside
-            }
+            Self::Web
+            | Self::Mcp
+            | Self::Mesh
+            | Self::Image
+            | Self::Hook
+            | Self::Herdr
+            | Self::Github
+            | Self::Network
+            | Self::Database => SourceClass::Outside,
         }
     }
 

@@ -25,12 +25,17 @@ use crate::types::{DynTool, ToolContext};
 /// `notify` (#324). `wait` (#323) waits on the main agent's processes and CI: a subagent's task is bounded, and it has
 /// neither. `send_to_agent` (#319) talks to the main agent's subagents, as `agent` starts them. `code` (#322) talks to the session's language
 /// servers, which belong to its project root (a worktree subagent has another). `python` (#321) is the session's one
-/// interpreter, which subagents running at once would trample.
-pub const MAIN_AGENT_ONLY: [&str; 13] = [
+/// interpreter, which subagents running at once would trample. `browser` (#320) is the session's one
+/// browser, which drives the main agent's dev servers. `db` (#329): a write needs the person, and a
+/// connection's approval is the main agent's. `wake_me` (#327) resumes the main conversation later; a subagent's task
+/// ends with its report.
+pub const MAIN_AGENT_ONLY: [&str; 16] = [
     "code",
     "process",
+    "browser",
     "python",
     "wait",
+    "wake_me",
     "memory",
     "plan",
     "ask_user",
@@ -40,6 +45,7 @@ pub const MAIN_AGENT_ONLY: [&str; 13] = [
     "agent",
     "recall",
     "send_to_agent",
+    "db",
 ];
 
 /// Who started the turn a call runs in. Set by the session; nothing a tool or the model sends changes it.

@@ -60,9 +60,11 @@ impl marv_tools::Tool for Declares {
 async fn every_tool_declares_a_source_class() {
     for tool in builtin_tools() {
         let expected = match tool.name() {
-            "web_fetch" | "web_search" | "github" => SourceClass::Outside,
-            "read_file" | "glob" | "grep" | "code" | "edit_file" | "write_file" | "bash" | "python" | "process" | "wait"
-            | "notify" | "skill" | "agent" | "send_to_agent" => SourceClass::Workspace,
+            "web_fetch" | "web_search" | "github" | "db" | "browser" => SourceClass::Outside,
+            "read_file" | "glob" | "grep" | "code" | "codemod" | "edit_file" | "write_file" | "notebook_edit" | "test"
+            | "bash" | "python" | "process" | "wait" | "notify" | "wake_me" | "skill" | "agent" | "send_to_agent" => {
+                SourceClass::Workspace
+            }
             "memory" | "plan" | "recall" | "ask_user" | "secret_request" | "exit_plan" => SourceClass::Authority,
             other => panic!("{other} is a new tool: add it here with the source of what it returns"),
         };

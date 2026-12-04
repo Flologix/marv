@@ -71,11 +71,15 @@ pub fn declined_because(reason: &str) -> String {
 /// marv-rs's `recall` (after Marv #63), last so the specs before it keep their places, and always there (offering it
 /// only after a compaction would change the tool list mid-session: the prompt cache). marv-rs's `web_search` (#302)
 /// sits next to web_fetch, where the model reads the web tools together; the session offers both or neither.
-/// marv-rs's `wait` (#323) follows process, which starts what it mostly waits for; `notify` (#324) follows ask_user,
+/// marv-rs's `wait` (#323) follows process, which starts what it mostly waits for, and `wake_me` (#327) follows wait
+/// (the session drops it where the conversation isn't saved); `notify` (#324) follows ask_user,
 /// the other tool that reaches the person, and is offered only where the user configured a sink (the session drops
 /// it otherwise, as it drops process).
+/// marv-rs's `test` (#325) comes just before bash, whose test runs it replaces, so process still follows bash.
 /// marv-rs #319's `send_to_agent` comes after `recall`, last, for the same reason as `recall`. #322's `code` follows
 /// grep: the model reads the ways to find code together.
+/// marv-rs #329's `db` comes last; the session offers it only where a database connection is configured.
+/// marv-rs #314's `notebook_edit` follows write_file, with the other tools that change files.
 /// `github` is offered only where the session has it ([`tool_specs_for`]). `apply_patch` (#66) isn't registered until
 /// it's built.
 pub fn builtin_tools() -> &'static [ToolRef] {
@@ -87,17 +91,29 @@ pub fn builtin_tools() -> &'static [ToolRef] {
             Arc::new(crate::grep::Grep),
             // #322: with the other ways to find code.
             Arc::new(crate::code::Code::default()),
+            // marv-rs #326: beside grep, the other search; its rewrite is a file change like edit_file's. Behind the
+            // default `codemod` feature (its grammars are ~8 MB of the binary).
+            #[cfg(feature = "codemod")]
+            Arc::new(crate::codemod::Codemod),
             Arc::new(crate::web_fetch::WebFetch::default()),
             Arc::new(crate::web_search::WebSearch::default()),
             Arc::new(crate::github::Github::default()),
             Arc::new(crate::skill::SkillTool),
             Arc::new(crate::edit_file::EditFile),
             Arc::new(crate::write_file::WriteFile),
+            // #314: after the other file editors.
+            Arc::new(crate::notebook_edit::NotebookEdit),
+            // #325: just before bash, the tool it stands in for when running tests (process stays right after bash).
+            Arc::new(crate::test_runner::TestTool),
             Arc::new(crate::bash::Bash),
             // #321: next to bash, the other way to run code.
             Arc::new(crate::python::PythonTool),
             Arc::new(crate::process::ProcessTool),
+            // #320: after process, whose servers it opens.
+            Arc::new(crate::browser::Browser),
             Arc::new(crate::wait::Wait::default()),
+            // #327: after wait, the other way to come back to something that isn't ready.
+            Arc::new(crate::wake_me::WakeMe),
             Arc::new(crate::memory::Memory),
             Arc::new(crate::plan::Plan),
             Arc::new(crate::ask_user::AskUser),
@@ -108,6 +124,8 @@ pub fn builtin_tools() -> &'static [ToolRef] {
             Arc::new(crate::agent::Agent),
             Arc::new(crate::recall::Recall),
             Arc::new(crate::send_to_agent::SendToAgent),
+            // #329: last, so the tools before it keep their places; offered only where a connection is configured.
+            Arc::new(crate::db::Db),
         ]
     })
 }
@@ -353,7 +371,7 @@ pub async fn run_tool(call: &ToolCall, ctx: &ToolContext, available: &[ToolRef])
         // The turn's checkpoint, before anything that can change files runs (approved, yolo, or a tool that asks no one):
         // whatever the call does, bash included, /undo can put back. It never fails the call; a stop meanwhile does.
         let checkpointed = || async {
-            if let Some(checkpoint) = ctx.checkpoint.as_ref().filter(|_| tool.checkpoint()) {
+            if let Some(checkpoint) = ctx.checkpoint.as_ref().filter(|_| tool.checkpoint_in(input, ctx)) {
                 checkpoint.checkpoint().await;
             }
             !ctx.aborted()
@@ -926,6 +944,8 @@ mod tests {
                 "grep",
                 // marv-rs (#322): with the other ways to find code.
                 "code",
+                // marv-rs #326: beside grep.
+                "codemod",
                 "web_fetch",
                 // marv-rs (#302): next to web_fetch.
                 "web_search",
@@ -933,12 +953,20 @@ mod tests {
                 "skill",
                 "edit_file",
                 "write_file",
+                // marv-rs #314: after write_file.
+                "notebook_edit",
+                // marv-rs (#325): just before bash.
+                "test",
                 "bash",
                 // marv-rs (#321): after bash.
                 "python",
                 "process",
+                // marv-rs (#320): after process, whose servers it opens.
+                "browser",
                 // marv-rs (#323): after process.
                 "wait",
+                // marv-rs (#327): after wait.
+                "wake_me",
                 "memory",
                 "plan",
                 // marv-rs #305 and #303 (exit_plan: never in a session's specs, only plan mode adds it).
@@ -952,14 +980,16 @@ mod tests {
                 // marv-rs, after Marv #63: last, always offered.
                 "recall",
                 // marv-rs #319: after it, always offered.
-                "send_to_agent"
+                "send_to_agent",
+                // marv-rs #329: last; the session offers it only where a connection is configured.
+                "db"
             ]
         );
         assert!(!tool_specs_for(false, true, true).iter().any(|s| s.name == "skill"));
-        assert_eq!(tool_specs_for(true, true, true).len(), 22);
+        assert_eq!(tool_specs_for(true, true, true).len(), 28);
         assert!(!tool_specs_for(true, true, true).iter().any(|s| s.name == "exit_plan"));
         assert!(!tool_specs_for(true, false, true).iter().any(|s| s.name == "plan"));
-        assert_eq!(tool_specs_for(true, false, true).len(), 21);
+        assert_eq!(tool_specs_for(true, false, true).len(), 27);
         // github only where it's offered (#47), the same values every time (cache).
         assert!(!tool_specs_for(true, true, false).iter().any(|s| s.name == "github"));
         assert_eq!(tool_specs_for(true, true, true), tool_specs_for(true, true, true));
@@ -1135,13 +1165,19 @@ mod tests {
             ("code", json!({"action": "symbols", "query": "q"})),
             ("code", json!({"action": "rename", "path": "a.rs", "line": 1, "symbol": "a", "new_name": "b"})),
             ("code", json!({"action": "call_hierarchy", "path": "a.rs", "line": 1, "symbol": "a", "direction": "outgoing"})),
+            ("codemod", json!({"action": "search", "pattern": "x", "lang": "rust"})),
+            ("codemod", json!({"action": "rule", "yaml": "language: rust\nrule:\n  pattern: x\n"})),
             ("web_fetch", json!({"url": "https://example.com"})),
             ("web_search", json!({"query": "q"})),
             ("github", json!({"args": ["pr", "list"]})),
             ("skill", json!({"name": "s"})),
             ("edit_file", json!({"path": "a.txt", "old_string": "a", "new_string": ""})),
             ("write_file", json!({"path": "a.txt", "content": ""})),
+            ("notebook_edit", json!({"path": "a.ipynb", "cell": 1, "source": ""})),
+            ("notebook_edit", json!({"path": "a.ipynb", "action": "insert", "source": "", "cell_type": "code"})),
+            ("notebook_edit", json!({"path": "a.ipynb", "action": "delete", "cell": "4f2a9c1e", "source": ""})),
             ("bash", json!({"command": "ls"})),
+            ("test", json!({})),
             ("python", json!({"code": "1"})),
             ("python", json!({"action": "vars"})),
             ("process", json!({"action": "start", "command": "ls"})),
@@ -1149,7 +1185,13 @@ mod tests {
             ("process", json!({"action": "stop", "name": "dev"})),
             ("process", json!({"action": "list"})),
             ("process", json!({"action": "serve", "path": "dist"})),
+            ("browser", json!({"action": "open", "url": "localhost:5173"})),
+            ("browser", json!({"action": "snapshot"})),
+            ("browser", json!({"action": "click", "ref": "e1"})),
+            ("browser", json!({"action": "type", "ref": "e1", "text": "x"})),
+            ("browser", json!({"action": "eval", "js": "1"})),
             ("wait", json!({"conditions": [{"type": "port", "port": 3000}]})),
+            ("wake_me", json!({"in": "15m", "note": "n"})),
             ("memory", json!({"action": "add", "scope": "project", "text": "t"})),
             ("memory", json!({"action": "remove", "scope": "personal", "text": "t"})),
             ("plan", json!({"items": []})),
@@ -1165,6 +1207,7 @@ mod tests {
             ("recall", json!({"query": "q"})),
             ("recall", json!({"page": 1})),
             ("send_to_agent", json!({"id": "agent-1", "message": "m"})),
+            ("db", json!({"action": "schema"})),
         ];
         for tool in builtin_tools() {
             assert!(calls.iter().any(|(name, _)| *name == tool.name()), "no minimal call for {}", tool.name());

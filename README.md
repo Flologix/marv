@@ -17,18 +17,22 @@ Marv is written in Rust and ships as one static binary. Nothing else runs it: no
 - **Web search.** `web_search` finds sources the model has no link for (about 10 results: title, address, snippet), then `web_fetch` reads them. It works without setup through DuckDuckGo's page (best-effort: DuckDuckGo refuses automated searches at times); for reliable results give it a Brave Search key (`braveApiKey` or `BRAVE_API_KEY`), a Tavily key (`tavilyApiKey` or `TAVILY_API_KEY`) or your own SearXNG (`"webSearch": {"searxngUrl": "http://localhost:8888"}`, with `json` in its `search.formats`). `"webSearch": {"provider": "brave"}` picks one when several are set. Results count as untrusted, like a page: a search runs without asking until the conversation holds outside content, then asks every time (the query itself leaves your machine).
 - **Guarded against prompt injection.** Once a web page, an MCP result, a message from another agent or an image is in the conversation, anything that could send data out asks you, even in yolo and even after "don't ask again". Text from outside is shown to the model as data, never in Marv's voice. See [Safety model](#safety-model).
 - **Dev servers you can open.** A command's processes end with it, and its `localhost` isn't yours, so Marv starts servers and watchers with its `process` tool instead: each keeps running in its own sandbox (same rules: only the project writable, no network unless asked) across turns until it's stopped or Marv exits, and the ports it listens on are forwarded to your `127.0.0.1`, so `http://localhost:5173` just works. You're asked before each start; `/processes` lists them, `/processes stop <name>` stops one, and the status bar shows how many run.
+- **Test results, not test logs.** The model runs tests with its `test` tool: it finds the runner (cargo, pytest, go test, vitest, jest, rspec) or takes the command from `.marv/test.json` (`{"command": "uv run pytest"}`), and reads back only the counts and each failing test with its file and line, message and the end of its output. `failed: true` runs just the tests that failed last time, and a test that fails and then passes when run again right away is marked flaky. It runs in the sandbox and asks like the same `bash` command.
 - **A live Python session for data.** "What's in this spreadsheet?", "chart signups by week": the `python` tool keeps one interpreter for the session, so a file is loaded once and every follow-up question reuses it. It runs in the same sandbox as `bash` (project writable, no network), uses the project's `.venv` when there is one, and saves matplotlib charts as PNG files you can open (a model that reads images sees them too). Missing packages are named with the command to install them.
+- **A browser to check its own work.** The `browser` tool runs a headless Chromium in the sandbox, so the model can open the dev server it started, read the page (its accessibility tree, as text with element refs), click, type, take a screenshot, and read the console errors and failed requests, then fix what it saw and look again. Pages from Marv's own processes open without asking; any other site asks like `web_fetch`, and running JavaScript in the page asks every time. It uses a Chromium or Chrome already installed (`chromium`, `google-chrome`, `chrome-headless-shell`, or `MARV_BROWSER=/path`); Marv doesn't download one. Linux only for now, like `process`.
 - **Waiting without polling.** Instead of a loop of `sleep`, `curl` and log reads (each one a step and a request), the model calls `wait` once: it returns as soon as a background process prints a line matching a pattern, something listens on a port, a URL answers, a file appears or changes, a check command passes, or a pull request's CI finishes, with what fired and how long it took. Esc stops it; it gives up after its timeout (at most 30 minutes). A check command runs like a sandboxed `bash` command (no network, the project read-only) and asks the same way; a URL on another site than localhost asks like `web_fetch`.
 - **Any model.** OpenRouter or a local Ollama model, with a searchable model picker showing prices. Switch with `/model`. A ChatGPT, Kimi Code or Qwen Coding Plan subscription can pay instead, or a DeepSeek key ([below](#a-plan-you-already-pay-for)). Models reason by default, at the highest effort each one offers (`max` for DeepSeek V4.1 Flash, `high` where that's the top), as Claude Code does: on Terminal-Bench 2.1 it took DeepSeek V4.1 Flash from 49% to 76%. Lower it with `reasoningEffort` in the config, or `/think off` for a model whose reasoning is optional.
 - **MCP servers.** Connect any [Model Context Protocol](https://modelcontextprotocol.io) server, local or remote, in `~/.marv/mcp.json` or `.mcp.json` (Claude Code's format). Its tools join Marv's; calls ask first unless the server marks a tool read-only, since servers run outside the sandbox. With many tools connected, the model sees only their names and loads a tool's parameters when it needs one, so they don't cost thousands of tokens on every request. A project's servers only start once you trust them (`/mcp trust`). `/mcp add <npm package | URL | GitHub repo>` sets one up for you: it pins the version, shows you exactly what it will write, and starts it without a restart (see [Add an MCP server](#add-an-mcp-server)).
 - **Screenshots and images.** ctrl+v pastes an image from the clipboard (`wl-paste`, `xclip`, or `pngpaste`/`osascript` on macOS); drag an image file onto the terminal, type its path or `@shot.png`, or use `/image <path>`; `marv -p --image shot.png` in scripts. It shows in the prompt as `[image: shot.png, 120 KB]` (Backspace removes it). A model that reads images sees it; for one that can't, set `"imageModel"` to a model that can and it describes the image instead (`"images": "describe"` always does that). PNG, JPEG, WebP or GIF up to 20 MB; Marv strips its metadata and scales it to 1568 px. An image counts as outside content: from then on, anything that could send data out asks.
 - **Output styles: not just code.** `/style general` turns Marv into a research and writing agent: it answers first, cites its sources with links, writes documents you can open, and stops assuming there's a repository to test. `/style explain` teaches as it works, saying why and adding short insights. Write your own as Markdown in `~/.marv/styles/` or `.marv/styles/` (Claude Code's output-style format); `"style"` in the config or `marv -p --style` picks one at start. See [Output styles](#output-styles).
 - **Skills.** Drop a `SKILL.md` into `.marv/skills/` (or `~/.marv/skills/`) and Marv loads it when a task matches, or run it yourself with `/<skill-name>`.
-- **PDFs and office files.** `read_file` reads a PDF page by page (`pages: "1-5"`), and the text of Word, Excel, PowerPoint, OpenDocument files and Jupyter notebooks. To make them, `marv skills add docs` adds skills that write `.docx`, `.xlsx`, `.pptx` and `.pdf` files with Python in the sandbox.
+- **Plugins.** `marv plugin add <folder | git URL | owner/repo | plugin@marketplace>` (or `/plugin add`) installs skills, slash commands, agent types, hooks and MCP servers as one package, in Claude Code's plugin format, so its plugins install as they are. Everything a plugin adds is shown first, hooks and MCP servers command by command, and installing asks; a git plugin is pinned to the commit it was installed at. `marv plugin marketplace add <git URL>` adds a catalog to install from (see [Plugins](#plugins)).
+- **PDFs and office files.** `read_file` reads a PDF page by page (`pages: "1-5"`), and the text of Word, Excel, PowerPoint, OpenDocument files and Jupyter notebooks; `notebook_edit` replaces, inserts or deletes a notebook cell. To make them, `marv skills add docs` adds skills that write `.docx`, `.xlsx`, `.pptx` and `.pdf` files with Python in the sandbox.
 - **GitHub with your `gh` login.** If you use the GitHub CLI, Marv runs it for you, outside the sandbox: reading PRs, CI runs and issues just works, anything that changes GitHub asks first, and `gh auth` and friends never run. See [Connect GitHub](#connect-github).
 - **Subagents.** Marv can hand a task to a fresh agent with its own context, which reports back when it's done, so the files it read don't fill up the conversation. Several can run in parallel, each in its own git worktree if they change files. Marv starts them on its own when a request branches off (a side question mid-task, several separate asks), and can run one in the background and keep working: its report arrives at Marv's next step, or with your next message, and a line above the prompt shows each one running. Marv can ask a finished one a follow-up (`send_to_agent`) without starting over. Click one to watch its own transcript live. Agent types are Markdown files, compatible with Claude Code's.
 - **The mesh.** Sandboxed agents can talk to each other, to other Marvs on your machine, to agents in [Herdr](https://herdr.dev) panes, and to Claude Code or opencode, over wires you approve. Nothing is wired by default. The opt-in [radio](#the-radio-who-else-is-up) shows your other Marvs above the prompt, passes short messages between them, and lets one ask another to do something (`/ask`) and report back. See [The mesh](#the-mesh-talking-to-other-agents).
 - **Memory.** Marv remembers your preferences and project facts across sessions. Every change it makes to its memory needs your approval.
+- **In your editor.** `marv acp` speaks the [Agent Client Protocol](https://agentclientprotocol.com), so Zed and JetBrains IDEs (and VS Code through community extensions) can run Marv in their agent panel, with edits as diffs and approvals in the editor ([setup](#using-marv-in-your-editor)).
 - **Sessions.** Every conversation is saved; `marv -c` continues the last one, `/resume` picks an earlier one.
 - **Long conversations.** When the conversation passes 100k tokens, or 85% of the model's context window if that comes first, Marv summarizes it and carries on (`/compact` does it on demand; `compactTokens` in the config file sets the size). Requests reuse the provider's prompt cache wherever possible.
 - **Trajectories and feedback.** Every turn is logged step by step (requests, replies, tool calls, subagents, timings, tokens) to `~/.marv/trajectories/`, with your ratings: `/good`, `/bad`, `/label`, and what your next message implies ("thanks, perfect" or "that's wrong").
@@ -36,7 +40,10 @@ Marv is written in Rust and ships as one static binary. Nothing else runs it: no
 - **Code navigation through language servers.** The `code` tool asks the project's language server (rust-analyzer, basedpyright or pyright, gopls, typescript-language-server: whichever is installed, the project's own `node_modules/.bin` or `.venv/bin` one first) where something is defined, who uses or calls it, what type it is, which symbols match a name, and renames a symbol across the project as one change you approve (one `/undo` takes it back). The server runs in the sandbox with the project read-only and no network, stays running for the session, and stops at `/clear`, `/resume`, `/fork` and exit; a cold one answers "still indexing, try again" rather than holding the turn. Marv never installs a server. Once a server is running, Marv's edits to that language's files also get its new errors appended to the edit's result (Go's gopls is started by the first edit, since no other checker covers Go); `/diagnostics` switches that per language. A language server can take a lot of memory (rust-analyzer: 1 to 4 GB on a big workspace).
 - **Your project's rules, as checks.** Rules from your instructions ("imports use `.ts` extensions", "never call X outside Y") can live in `.marv/checks/` as code: after a step that changed files, Marv runs the checks those files concern, in the sandbox, and tells the model only the violations its change added, with the reason. See [Checks](#checks).
 - **Questions instead of guesses.** When a wrong guess would be costly (the request can mean quite different things, or only you know the answer), the model asks with its `ask_user` tool: one to four multiple-choice questions, shown as a picker in place of the prompt. Pick with the arrows and Enter (space ticks several where it allows that), or just type your own answer. Esc stops the turn instead. `marv -p` never waits: it refuses the questions unless you give it `--answers <file.json>`.
+- **Databases.** With connections in `.marv/db.json` (`{"dev": "sqlite:./data.db", "app": "postgres://app@localhost/app"}`) or `"databases"` in your `~/.marv/config.json` (where a connection may take a `"password"`: `"env:APP_DB_PASSWORD"` or `"command:pass show app/db"`; a project's file can't), the `db` tool reads the schema and runs SQL. Queries are read-only (the database enforces it: a read-only SQLite file, a read-only Postgres transaction with a 30 s statement timeout); the first 50 rows come back as a table and every row fetched is saved as CSV. A change needs `write: true` and asks you every time, showing the statement. A Postgres connection asks once (it leaves your machine), and every time once the conversation holds outside content; what a database returns counts as outside content itself. Passwords never reach the model.
 - **Notifications when you're away.** With `"notify"` in your `~/.marv/config.json`, Marv tells you when a turn finishes, an approval or a question waits, or it stops on an error or a limit: `{"notify": {"desktop": true, "bell": true, "ntfy": "my-topic", "webhook": "https://…", "when": "unfocused"}}`. `desktop` uses `notify-send` (or macOS notifications), `bell` rings the terminal (and shows a notification where it supports one), `ntfy` posts to a topic on ntfy.sh (or a full ntfy URL) for your phone, and `webhook` gets a JSON POST. `when` is `unfocused` (only while the terminal isn't focused; the default), `always`, or `idle:5m`. The model can send one too (`notify`, at most one every 30 s and 20 per session), but once the conversation holds outside content its text goes only to the bell and the desktop. `marv -p` sends to your sinks as well (no bell). A project's config can't set any of this.
+- **Scheduled tasks.** `marv schedule add "0 9 * * 1-5" "triage new issues" --dir ~/repo` runs a prompt on a cron schedule (local time; `@daily` and `@hourly` work too), headless like `marv -p`: add `--approve github` (or any `--approve` scope) for what it may do without you, and anything else is refused and listed in its result. Each run is saved as a session you can `/resume`, and your notification sinks tell you when it's done. `marv schedule list`, `run <id>` (now) and `rm <id>`. `marv schedule install` sets up a systemd user timer (or a launchd agent on macOS) that runs `marv schedule run-due` every minute; it shows what it writes and asks first.
+- **Wake-ups: Marv checks back later.** For work that can't finish now (CI takes 20 minutes, a reviewer replies tomorrow), the model can end its turn with `wake_me` (`in: 15m` or `at` a time, and a note), and Marv starts a new turn in the same conversation then: in the open TUI, or through the timer once you've quit. A woken turn runs with only what your config's `"approve"` already allows (no yolo, nothing asked), so it never waits for you; it says what it left for you, and you're notified. At most 3 wait per conversation, a minute to 7 days ahead; `/wakeups` lists them, `/wakeups cancel <id>` cancels one.
 - **Secrets that never enter the conversation.** Say "deploy with my Fly token" and the model asks for `FLY_TOKEN` with its `secret_request` tool instead of asking you to paste it into the chat. Marv asks you in a masked input (or runs a command you type, like `pass show fly/token`), keeps the value in memory for the session, and gives it only to commands that name `$MARV_SECRET_FLY_TOKEN`, each of which asks you first, even in yolo. The model only ever sees the name: the value is taken out of every tool result, the saved session and the trajectory, even when a command prints it. Secrets you use often can go in your config (`"secrets": {"FLY_TOKEN": "command:pass show fly/token"}`), which `marv -p` reads too.
 - **Plan mode.** `/mode plan` (or shift+tab) lets Marv read and search but not change anything: the tools that edit files, run commands or save memories aren't even offered to the model. It explores, then shows you a plan. Approve it and Marv carries it out right away (with the usual asks, or with yolo for that turn), its steps becoming the plan checklist; or keep planning and say what to change. `marv -p --mode plan` prints the plan in its JSON result and runs nothing.
 - **A plan for long tasks.** For a task of four or more steps (or a request with several asks in one paragraph), the model writes a checklist with its `plan` tool and ticks it off as it works, updating it alongside its other tool calls rather than in requests of its own. Marv pins it above the prompt (`Plan 2/5`, the current item highlighted) until every item is done, saves it with the session, and hands it back to the model after the conversation is compacted.
@@ -75,7 +82,7 @@ Download `install.sh` to pass it options:
 
 ```sh
 sh install.sh --prefix /opt/marv       # into /opt/marv/bin instead of ~/.local/bin
-sh install.sh --version v0.17.0        # a given release instead of the latest
+sh install.sh --version v0.18.0        # a given release instead of the latest
 sh install.sh --from target/release/marv   # a binary you built yourself
 sh install.sh --uninstall              # remove it again
 ```
@@ -214,6 +221,7 @@ Sandboxed reads, edits and test runs go ahead on their own; a commit, the networ
 | `/processes` | List the background processes Marv started (dev servers, watchers); `/processes stop <name>` stops one |
 | `/good`, `/bad` | Rate the last turn, with an optional note (`/bad edited the wrong file`) |
 | `/label` | Tag the last turn (`/label refactor, tests`) |
+| `/plugin` | List installed plugins; `/plugin add <folder \| git URL \| owner/repo \| plugin@marketplace>` installs one (shown first, then asked), `/plugin remove\|enable\|disable <name>`, `/plugin marketplace add\|list\|remove`. Changes take effect at the next start |
 | `/mcp` | Show MCP servers and their tools; `/mcp add <package \| URL \| repo>` adds one, `/mcp search <words>` finds one, `/mcp remove <name>` takes yours out, `/mcp trust` starts the project's, `/mcp login <name>` logs in to a remote server (OAuth), `/mcp logout <name>` forgets the login |
 | `/undo` | Show what the last turn changed and, on a yes, put those files back; again for the turn before ([Undo](#undo)) |
 | `/rewind` | Go back to one of your earlier messages: the conversation, the files, or both, then edit the message (also Esc Esc at an empty prompt; [Rewind](#rewind)) |
@@ -266,6 +274,7 @@ marv -c              continue the latest session in this folder (--continue)
 marv -r              pick an earlier session to resume (--resume)
 marv -m <model>      use a different model (--model)
 marv -p <prompt>     run one turn without the UI (see "Using Marv from scripts")
+marv serve           serve sessions over HTTP to a web chat, an app or Marv OS (see docs/SERVE.md)
 marv mesh ls         list the Marvs on this machine you can wire to (see "The mesh")
 marv mesh wire …     ask for a wire between agents
 marv mesh plug …     plug another agent into a Marv over stdin/stdout
@@ -310,6 +319,20 @@ description: How to write release notes for this project. Use when asked for rel
 Put it in `.marv/skills/<name>/` (this project) or `~/.marv/skills/<name>/` (all projects). Only each skill's name and description go into the system prompt; Marv loads the full instructions when a request matches. A skill folder can also hold scripts and reference files. Write descriptions that name the task and when to use it: that's how the model decides.
 
 Marv comes with one set of skills you can add: `marv skills add docs` (or `/skills add docs`) puts `docx`, `xlsx`, `pptx` and `pdf` into `~/.marv/skills/`. Each has a short Python helper that runs in the sandbox (python-docx, openpyxl, python-pptx, reportlab) and says how to install the library if it's missing (that needs the network, so you're asked). They load the next time Marv starts. Reading those files needs none of this: `read_file` does it.
+
+## Plugins
+
+A plugin bundles skills, slash commands, agent types, hooks and MCP servers in one folder or git repository, in Claude Code's layout (`.claude-plugin/plugin.json`, `skills/`, `commands/`, `agents/`, `hooks/hooks.json`, `.mcp.json`), so Claude Code plugins install as they are:
+
+```sh
+marv plugin add ./my-plugin                      # a folder
+marv plugin add https://github.com/me/kit.git#v1 # git, pinned to a branch, tag or commit
+marv plugin marketplace add owner/marketplace    # a catalog (.claude-plugin/marketplace.json)
+marv plugin add kit@marketplace
+marv plugin list                                 # also rm, enable, disable
+```
+
+Before anything is written, Marv shows everything the plugin adds. Hooks and MCP servers are listed command by command, since they run outside the sandbox as you. A terminal asks; in a script, a plugin with hooks or MCP servers needs `--yes`. Fetching from git says what it fetches. Plugins live in `~/.marv/plugins/` (listed in `~/.marv/plugins.json`) and load at the next start. If an installed plugin's files change afterwards, nothing of it loads until you add it again. A personal or project skill or agent with the same name wins over a plugin's. Projects can't add plugins.
 
 ## MCP servers
 
@@ -533,6 +556,7 @@ The radio is a live channel between your Marvs on this machine. It's **off unles
 | `.marv/checks/` | The project's checks, run after the model's edits ([Checks](#checks)) |
 | `~/.marv/mcp.json`, `.mcp.json` | MCP servers: yours, and the project's (`{"mcpServers": {"name": {"command": …} or {"type": "http", "url": …}}}`) |
 | `~/.marv/mcp-trust.json` | Which project MCP servers you've trusted |
+| `~/.marv/plugins/`, `~/.marv/plugins.json` | Installed plugins, and which are on, where they came from and the commit they're pinned to |
 | `~/.marv/mcp-tokens.json` | MCP logins: OAuth clients and tokens, private (0600) |
 | `~/.marv/checkpoints/<project>/` | `/undo`'s snapshots for a project that isn't a git repository (in a repository they're under `refs/marv/checkpoints/`) |
 | `~/.marv/worktrees/<project>/` | Subagents' worktrees while they run (removed when each finishes; its branch stays) |
@@ -574,6 +598,35 @@ The radio is a live channel between your Marvs on this machine. It's **off unles
 **llama.cpp (experimental).** Marv can run a GGUF model with [llama.cpp](https://github.com/ggml-org/llama.cpp) instead of Ollama: `marv --local-model ~/models/qwen3.5-9b-q4_k_m.gguf` (the TUI or `-p`, for that run only), or pick **llama.cpp (local)** in `/setup` and give the file's path in `/model` (it lists the `.gguf` files in `~/.cache/llama.cpp` and `~/models`). That saves `"provider": "llamacpp"` with the path as the model. Marv starts the `llama-server` on your `PATH` (or `"llamaCpp": {"server": "/path/to/llama-server"}`) with the model, `contextLength` as its window (default 32k), `--jinja` for the model's tool-call format and your `"args"` after them (`"llamaCpp": {"args": ["-ngl", "99"]}` for the GPU), and stops it when Marv exits. Requests wait while the model loads; if the server exits instead, Marv shows its last lines, and its whole log is in `~/.cache/marv/llama-server-<port>.log`. It listens on 127.0.0.1 only, with a random API key, so other programs on the machine (sandboxed commands included) can't use it. Setup lists llama.cpp once it finds a `llama-server`. Ollama keeps working as before.
 
 Ollama's context window defaults to 32k tokens (`contextLength` in the config file). That is large enough for an agent to read code, and fits in 12 GB of VRAM for 9-12B models. Marv never sets it past what the model was trained for (`/api/show`'s context length), so a model trained on 8k isn't run at 32k; the config value is only ever the upper bound.
+
+## Using Marv in your editor
+
+`marv acp` runs Marv as an [Agent Client Protocol](https://agentclientprotocol.com) agent: the editor starts it and talks to it over stdin and stdout. Zed and JetBrains IDEs speak ACP, and VS Code does through community extensions. Run `marv` in a terminal once first, to pick a provider and model: the editor's sessions use the same `~/.marv/config.json`.
+
+In Zed, add Marv to `settings.json` and pick it in the agent panel's menu:
+
+```json
+{
+  "agent_servers": {
+    "Marv": {
+      "type": "custom",
+      "command": "marv",
+      "args": ["acp"]
+    }
+  }
+}
+```
+
+JetBrains IDEs read the same `agent_servers` block from `~/.jetbrains/acp.json`. Use the full path to `marv` (`which marv`) if the editor doesn't find it on its `PATH`.
+
+What you get:
+- Each chat is a Marv session in the editor's project folder, with your config, the project's instructions, skills and MCP servers, and the MCP servers the editor passes. Sessions are saved like the TUI's (`marv -c` continues one in a terminal).
+- Replies, reasoning, tool calls and the plan stream into the agent panel; an edit shows as a diff on its file.
+- Approvals appear in the editor with the same choices as in the TUI (yes, yes and don't ask again for that scope, no). Your answer there counts as your answer at the TUI: the sandbox, yolo, and the rules for protected paths and untrusted content are exactly the same.
+- Files and selections you add to a message go with it: a file as an `@`-mention, an open buffer or a selection as its text in the editor (unsaved changes included), quoted as project data. Text from outside the project (a fetched page, another tool) is left out, and the panel says so.
+- Stopping the turn in the editor stops Marv.
+
+Marv reads and writes files itself, not through the editor, so its file rules, checkpoints and the sandbox's view of the files stay one and the same; the editor picks up the changes from disk. Not there yet: reopening a saved session from the editor, plan mode, slash commands, and the editor's own terminals. Logs go to stderr (Zed shows them in its ACP logs).
 
 ## Using Marv from scripts and other agents
 
@@ -644,6 +697,11 @@ Two kinds of call ask a person every time, even in yolo, so `--approve` alone do
 
 Marv 0.3.0 shipped its engine as a TypeScript library, `@flologixai/marv/sdk`. That's gone in 0.4.0: the npm package now holds only the `marv` command. Scripts and other agents drive Marv through `marv -p` (with `--output json` or `stream-json` for something to parse, above), or talk to a running Marv over [the mesh](#the-mesh-talking-to-other-agents).
 
+
+### A session server: `marv serve`
+
+`marv serve` keeps sessions running and lets a web chat, a mobile app, Marv OS or a script drive them over HTTP, with each session's events streamed as Server-Sent Events in stream-json's format. Approvals and the model's questions arrive as events and are answered over the API, so the safety model is the TUI's. It listens on 127.0.0.1:4096, and every request needs the token in `~/.marv/serve-token`. Endpoints and events: [docs/SERVE.md](docs/SERVE.md).
+
 ## Development
 
 ```sh
@@ -668,16 +726,16 @@ Read first: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) (the crates and how t
 ### Releasing
 
 1. Move `CHANGELOG.md`'s entries under the new version (patch for fixes, minor for features or anything breaking while below 1.0), and bump `version` under `[workspace.package]` in `Cargo.toml` to match (a version can only be published once).
-2. Tag and push: `git tag v0.17.0 && git push origin v0.17.0`. The release workflow (`.github/workflows/release.yml`) builds static musl binaries for Linux x86_64 and aarch64 and native ones for macOS arm64 and x86_64, tests the installer and the npm packages against them, and creates the GitHub release with `marv-<target>.tar.gz`, `SHA256SUMS`, `install.sh`, and the npm packages as `.tgz` files. Run it by hand (workflow_dispatch) for a dry run without the release.
+2. Tag and push: `git tag v0.18.0 && git push origin v0.18.0`. The release workflow (`.github/workflows/release.yml`) builds static musl binaries for Linux x86_64 and aarch64 and native ones for macOS arm64 and x86_64, tests the installer and the npm packages against them, and creates the GitHub release with `marv-<target>.tar.gz`, `SHA256SUMS`, `install.sh`, and the npm packages as `.tgz` files. Run it by hand (workflow_dispatch) for a dry run without the release.
 3. Publish the npm packages by hand (npm wants your 2FA), platform packages first, since the launcher names them:
 
 ```sh
-gh release download v0.17.0 -p 'flologixai-marv-*.tgz' -D npm
-npm publish ./npm/flologixai-marv-linux-x64-0.17.0.tgz --access public
-npm publish ./npm/flologixai-marv-linux-arm64-0.17.0.tgz --access public
-npm publish ./npm/flologixai-marv-darwin-arm64-0.17.0.tgz --access public
-npm publish ./npm/flologixai-marv-darwin-x64-0.17.0.tgz --access public
-npm publish ./npm/flologixai-marv-0.17.0.tgz --access public
+gh release download v0.18.0 -p 'flologixai-marv-*.tgz' -D npm
+npm publish ./npm/flologixai-marv-linux-x64-0.18.0.tgz --access public
+npm publish ./npm/flologixai-marv-linux-arm64-0.18.0.tgz --access public
+npm publish ./npm/flologixai-marv-darwin-arm64-0.18.0.tgz --access public
+npm publish ./npm/flologixai-marv-darwin-x64-0.18.0.tgz --access public
+npm publish ./npm/flologixai-marv-0.18.0.tgz --access public
 ```
 
 `packaging/npm/build.sh` builds those packages from the release's tarballs, if you need them again.

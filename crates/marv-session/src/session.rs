@@ -135,8 +135,22 @@ impl SessionMode {
 /// The built-in tools plan mode keeps (#303): reading, searching, the plan checklist, questions, and `exit_plan`. A
 /// list of what stays, not of what goes, so a new tool is left out of plan mode until someone decides otherwise. bash
 /// is out entirely: telling a read-only command from one that writes isn't reliable enough to offer it here.
-pub const PLAN_MODE_TOOLS: [&str; 11] =
-    ["read_file", "glob", "grep", "code", "web_fetch", "web_search", "skill", "plan", "ask_user", "exit_plan", "recall"];
+/// `codemod` (#326) is kept for its search: its rewrite refuses while `ToolContext::plan_mode` is set.
+pub const PLAN_MODE_TOOLS: [&str; 13] = [
+    "read_file",
+    "glob",
+    "grep",
+    "code",
+    "codemod",
+    "web_fetch",
+    "web_search",
+    "skill",
+    "plan",
+    "ask_user",
+    "exit_plan",
+    "recall",
+    "db",
+];
 
 /// Told to the model (at the start of the person's message) when plan mode starts. Marv's own words.
 pub const PLAN_MODE_NOTE: &str = "Marv: plan mode is on. You can read and search (read_file, glob, grep, code, and web_fetch and web_search where offered), but the tools that change files, run commands or save memories are left out until the user approves a plan. Explore what you need, ask with ask_user if a choice is unclear, then call exit_plan with your plan in Markdown: a one-line goal, then the steps as a list.";
@@ -472,6 +486,9 @@ pub struct SessionInit {
     /// Where `web_search` sends a query (#302): the user's search backend and keys
     /// ([`crate::config::web_search_settings`]). Default: none configured (DuckDuckGo's page).
     pub web_search: Arc<marv_tools::web::search::SearchSettings>,
+    /// The db tool's connections from the user's own config (#329, [`crate::config::databases`]). The tool is offered
+    /// where these or the project's `.marv/db.json` name one when the session starts. Default none.
+    pub databases: Arc<marv_tools::db::config::Databases>,
     /// Asked for every call that needs a yes; without it only what yolo vouches for runs. Wrapped by the session
     /// (`SessionApprover`): "always" scopes, `must_ask`, a stop answers "no".
     pub approve: Option<Arc<dyn Approver>>,
@@ -601,6 +618,15 @@ pub struct SessionInit {
     /// offers the main agent the `notify` tool; fixed for the session (the tool list). `marv -p` sends the events too
     /// but never the approval and question ones (its approver and answers are policies, nobody waits). Default none.
     pub notify: Option<Arc<crate::notify::Notifier>>,
+    /// Wake-ups (#327): where `wake_me` keeps them (`<config dir>/schedules.json`). With a session store, the main
+    /// agent is offered `wake_me` (fixed for the session: the tool list). Default none.
+    pub wakeups: Option<crate::schedule::ScheduleStore>,
+    /// The client fires this session's wake-ups itself while it runs (the TUI): those it sets are held for it, and
+    /// `marv schedule run-due` leaves them alone. Default false (`marv -p` exits; the OS timer fires them).
+    pub wakeups_held: bool,
+    /// Marv's OS timer is installed (`marv schedule install`): wake-ups fire after the client quits too. Without it,
+    /// `wake_me` tells a held session's model that its wake-up fires only while the client stays open.
+    pub wakeups_timer: bool,
 }
 
 impl SessionInit {
@@ -636,6 +662,7 @@ impl SessionInit {
             secrets: Vec::new(),
             user_secrets: Arc::default(),
             web_search: Arc::default(),
+            databases: Arc::default(),
             approve: None,
             ask: None,
             mode: SessionMode::Default,
@@ -683,6 +710,9 @@ impl SessionInit {
             tainted_at_start: false,
             radio: None,
             notify: None,
+            wakeups: None,
+            wakeups_held: false,
+            wakeups_timer: false,
         }
     }
 }
@@ -716,6 +746,9 @@ enum Woken {
     No,
     Inbox,
     Radio(crate::radio::RadioWakeBy),
+    /// #327: a wake-up the model set (`wake_me`) came due. Its number: wake-ups set by woken turns in a row up to and
+    /// including the one this turn would set (`crate::schedule::MAX_CHAIN`).
+    Wakeup(u32),
 }
 
 impl Woken {
@@ -1029,6 +1062,9 @@ struct Inner {
     /// The version of each file this conversation read or wrote (`marv_tools::file_versions`), kept across its turns:
     /// the edit tools refuse to write over a change it hasn't seen. A new conversation (/clear, a resume) starts empty.
     file_versions: Arc<marv_tools::FileVersions>,
+    /// The `test` tool's last run (#325), kept across turns so `failed: true` reruns its failures; a new conversation
+    /// forgets it, as it does `file_versions`.
+    test_runs: Arc<marv_tools::test_runner::TestRuns>,
     /// The skills as the `skill` tool takes them.
     skills: Arc<Vec<marv_tools::Skill>>,
     /// MCP tools whose schema this conversation has seen (tool_search, or a rejected call): their errors don't repeat it.
@@ -1047,6 +1083,10 @@ struct Inner {
     process_on: bool,
     /// Whether this session offers the notify tool (#324; decided at construction: a sink in the user's config).
     notify_on: bool,
+    /// Whether this session offers wake_me (#327; decided at construction: a wake-up store and a saved conversation).
+    wake_on: bool,
+    /// #329: the db tool is offered (a connection was configured when the session started).
+    db_on: bool,
     /// The background processes. They belong to the session, not the conversation: they outlive turns, `clear()` and
     /// `resume()`, and stop on `close()`.
     processes: Option<ProcessManager>,
@@ -1054,6 +1094,9 @@ struct Inner {
     checkpoints: Arc<CheckpointStore>,
     /// The panes the Herdr door opened (#74). Like the processes, they outlive turns, `clear()` and `resume()`.
     peers: Arc<crate::herdr_door::Peers>,
+    /// #320: the browser tool's browser (where the process door is). It belongs to the conversation: `clear()`,
+    /// `resume()`, a rewind, a fork and `close()` kill it, so a new conversation never sees an old one's page.
+    browser: Arc<marv_tools::browser::BrowserSlot>,
     /// `tainted_at_start` was marked (at the first turn).
     start_taint_marked: AtomicBool,
     /// Nested instruction files the main agent's conversation has had (#62); emptied with it (`clear`, `resume`) and
@@ -1417,12 +1460,22 @@ impl MarvSession {
         let process_on = init.processes && backend.processes() && backend.available();
         // #324: the notify tool only where a sink is on (the user's own config).
         let notify_on = init.notify.as_ref().is_some_and(|n| n.settings().has_sinks());
+        // #327: wake_me only where a wake-up can be kept and the conversation is saved (a wake-up resumes it).
+        let wake_on = init.wakeups.is_some() && init.sessions.is_some();
+        // #329: the db tool only where a connection is configured, checked once (the tool list is fixed for the
+        // session: a db.json added later takes a new session).
+        let db_on = !init.databases.is_empty() || init.root.join(marv_tools::db::config::PROJECT_FILE).is_file();
         // The process and notify tools are built in only where the session offers them: elsewhere the name is free
         // (Marv).
         let custom: Vec<ToolRef> = init
             .tools
             .iter()
-            .filter(|t| (process_on || t.name() != "process") && (notify_on || t.name() != marv_tools::notify::NOTIFY))
+            .filter(|t| {
+                (process_on || (t.name() != "process" && t.name() != marv_tools::browser::BROWSER))
+                    && (notify_on || t.name() != marv_tools::notify::NOTIFY)
+                    && (wake_on || t.name() != marv_tools::wake_me::WAKE_ME)
+                    && (db_on || t.name() != marv_tools::db::DB)
+            })
             .cloned()
             .collect();
         check_tool_names(&custom, init.plan, init.github).map_err(SessionError::Invalid)?;
@@ -1456,8 +1509,11 @@ impl MarvSession {
         if init.files_anywhere && !init.sandbox {
             specs = specs.into_iter().map(marv_tools::bash::unsandboxed_spec).collect();
         }
-        specs.retain(|s| process_on || s.name != "process");
+        // #320: the browser runs in the sandbox and reaches the servers through the process door's relay: with it only.
+        specs.retain(|s| process_on || (s.name != "process" && s.name != marv_tools::browser::BROWSER));
         specs.retain(|s| notify_on || s.name != marv_tools::notify::NOTIFY);
+        specs.retain(|s| wake_on || s.name != marv_tools::wake_me::WAKE_ME);
+        specs.retain(|s| db_on || s.name != marv_tools::db::DB);
         if let Some(notifier) = &init.notify {
             notifier.set_project(&init.root);
             if let Some(warn) = init.on_warning.clone() {
@@ -1591,6 +1647,7 @@ impl MarvSession {
             always,
             taint: Arc::new(TaintState::new()),
             file_versions: Arc::default(),
+            test_runs: Arc::default(),
             skills: Arc::new(init.skills.iter().map(|s| s.skill.clone()).collect()),
             loaded: Arc::default(),
             nested: Arc::new(crate::instructions::NestedInstructions::new(init.nested_trust.clone())),
@@ -1600,6 +1657,8 @@ impl MarvSession {
             project_checks: Arc::new(Checker::new(Arc::new(crate::checks::kind::ProjectChecksKind), None)),
             process_on,
             notify_on,
+            wake_on,
+            db_on,
             processes: init.process_manager.clone().or_else(|| {
                 process_on.then(|| {
                     let mut options = ProcessManagerOptions::new(&init.root);
@@ -1610,6 +1669,7 @@ impl MarvSession {
             }),
             checkpoints,
             peers: Arc::default(),
+            browser: Arc::default(),
             start_taint_marked: AtomicBool::new(false),
             radio_hop: Arc::default(),
             subagents: crate::background::Subagents::new(init.on_change.clone(), init.on_notice.clone()),
@@ -1940,6 +2000,18 @@ impl MarvSession {
         }
         let options = SendOptions { for_model: Some(by.note().to_string()), ..SendOptions::default() };
         self.start(&by.line(), options, Woken::Radio(by.clone())).map(Some)
+    }
+
+    /// #327: a turn started by a wake-up the model set (`wake_me`), now due: the TUI's for its own session, `marv -p`'s
+    /// for `marv schedule run-due`. No user message: Marv's line ([`crate::schedule::wake_line`]) in the transcript,
+    /// and the model reads [`crate::schedule::wake_prompt`] (who started it, what it may do, its own note).
+    ///
+    /// **It runs with the session's saved grants only**: the client's approver is never asked, whoever the client is
+    /// ([`crate::schedule::SavedGrantsOnly`]); yolo, remembered "always" answers and approved URL prefixes don't apply
+    /// (`CallMode::Woken`), and a question (`ask_user`, `secret_request`) is refused. Nothing in it waits for a person.
+    pub fn wake_up(&self, wakeup: &crate::schedule::Wakeup) -> Result<Turn, SessionError> {
+        let options = SendOptions { for_model: Some(crate::schedule::wake_prompt(wakeup)), ..SendOptions::default() };
+        self.start(&crate::schedule::wake_line(wakeup), options, Woken::Wakeup(wakeup.chain + 1))
     }
 
     /// `send`, or a wake-up (`woken`: `text` is Marv's line for the transcript, not the user's).
@@ -2497,7 +2569,7 @@ impl MarvSession {
         let radio_read = match woken {
             Woken::No => crate::mesh::RadioRead::Read,
             Woken::Radio(_) => crate::mesh::RadioRead::RaiseHop(self.inner.radio_hop.clone()),
-            Woken::Inbox => crate::mesh::RadioRead::Skip,
+            Woken::Inbox | Woken::Wakeup(_) => crate::mesh::RadioRead::Skip,
         };
         // Mesh messages that came in since the last step: before the user's message, fenced as data. Radio requests
         // are read only here, at a turn's start (#124, §7.2): this turn reports on them when it ends.
@@ -2675,15 +2747,21 @@ impl MarvSession {
         let radio_turn = matches!(woken, Woken::Radio(_));
         let unattended = woken.is_woken() || handles_requests;
         let why = if radio_turn { crate::radio::RADIO_TURN_WARNING } else { crate::radio::RADIO_REQUEST_WARNING };
-        let client: Option<Arc<dyn Approver>> = init.approve.clone().map(|inner| {
-            let inner = if radio_turn || handles_requests {
-                Arc::new(crate::radio::RadioTurnApprover(inner, why)) as Arc<dyn Approver>
-            } else {
-                inner
-            };
-            // #202: the turn is saved before each question a person is asked (the main agent's and subagents').
-            Arc::new(SavingApprover { session: self.clone(), inner }) as Arc<dyn Approver>
-        });
+        let client: Option<Arc<dyn Approver>> = match woken {
+            // #327: a wake-up's turn answers from the saved grants alone, and never reaches the client's approver (a
+            // person at the TUI may be away; `marv -p` has no one): nothing in it can gain a new approval. Nobody is
+            // asked, so nobody is told an approval waits (`SavingApprover`'s notification).
+            Woken::Wakeup(_) => Some(Arc::new(crate::schedule::SavedGrantsOnly::new(&init.pre_approved))),
+            _ => init.approve.clone().map(|inner| {
+                let inner = if radio_turn || handles_requests {
+                    Arc::new(crate::radio::RadioTurnApprover(inner, why)) as Arc<dyn Approver>
+                } else {
+                    inner
+                };
+                // #202: the turn is saved before each question a person is asked (the main agent's and subagents').
+                Arc::new(SavingApprover { session: self.clone(), inner }) as Arc<dyn Approver>
+            }),
+        };
         let always = if unattended { AlwaysScopes::default() } else { self.inner.always.clone() };
         let approve: Option<Arc<dyn Approver>> = client
             .clone()
@@ -2763,6 +2841,22 @@ impl MarvSession {
         if self.inner.notify_on {
             ctx.notify = init.notify.clone().map(|n| n as Arc<dyn marv_tools::NotifyHost>);
         }
+        // #327: wake_me's store, the main agent's alone, with this conversation's id now (a resume changes it).
+        if self.inner.wake_on
+            && let Some(store) = &init.wakeups
+        {
+            ctx.wake = Some(Arc::new(crate::schedule::SessionWakeups {
+                store: store.clone(),
+                session: self.id(),
+                dir: init.root.clone(),
+                chain: match woken {
+                    Woken::Wakeup(chain) => *chain,
+                    _ => 0,
+                },
+                held: init.wakeups_held,
+                timer: init.wakeups_timer,
+            }));
+        }
         ctx.skills = self.inner.skills.clone();
         ctx.memory = init.memory.as_ref().map(|(paths, _)| paths.for_tools());
         // The session's id now (a resume changes it): its cut outputs are saved, and readable, there (#61).
@@ -2789,6 +2883,7 @@ impl MarvSession {
         ctx.lsp_check = if ctx.sandbox.enabled { lsp_languages(diagnostics) } else { Vec::new() };
         ctx.taint = self.inner.taint.clone();
         ctx.file_versions = self.inner.file_versions.clone();
+        ctx.test_runs = self.inner.test_runs.clone();
         ctx.deadline = init.deadline;
         ctx.files_anywhere = init.files_anywhere;
         // Marv's own secrets, taken out of every result (docs/SECURITY.md): the configured keys, and the MCP servers'
@@ -2800,6 +2895,7 @@ impl MarvSession {
         ctx.user_secrets = init.user_secrets.clone();
         // web_search's backend and keys (#302): Marv sends the query itself; the keys never reach the sandbox.
         ctx.web_search = init.web_search.clone();
+        ctx.databases = init.databases.clone();
         // The edit tools' check-and-write locks against other Marv processes in this folder: in the runtime folder,
         // else in Marv's own folder (`file_locks_dir`); with neither, within this process only.
         ctx.file_locks = marv_sandbox::runtime_dir_for(&marv_sandbox::runtime_env(), Some(&init.root))
@@ -2816,6 +2912,8 @@ impl MarvSession {
         ctx.doors.process = self.inner.process_on;
         if self.inner.process_on {
             ctx.processes = self.inner.processes.clone().map(|m| Arc::new(m) as Arc<dyn marv_tools::ProcessHost>);
+            // #320: the session's browser, the main agent's alone (a subagent's context is built without it).
+            ctx.browser = Some(self.inner.browser.clone());
         }
         ctx.forwards = self.inner.processes.clone().map(|m| Arc::new(m) as Arc<dyn marv_tools::ProcessForwards>);
         // #321: the session's interpreter, the main agent's alone.
@@ -3536,6 +3634,7 @@ impl MarvSession {
                     n if n.starts_with("mcp") => Provenance::Mcp,
                     n if n.starts_with("mesh") || n.starts_with("radio") => Provenance::Mesh,
                     "herdr" => Provenance::Herdr,
+                    "db" => Provenance::Database,
                     _ => Provenance::Project,
                 })
             }
@@ -4025,12 +4124,15 @@ impl MarvSession {
         self.hold_tool_output(); // the new id's folder (#61)
         // #319: the cleared conversation's subagents go with it (stopped, their reports dropped).
         self.inner.subagents.new_conversation();
+        // #320: and its browser (the page, and what it logged, were that conversation's).
+        self.inner.browser.close();
         // #322: and its language servers (a new conversation starts them again when it needs them).
         self.inner.lsp.shutdown_all().await;
         // #321: and so does what its Python defined.
         self.inner.python.shutdown().await;
         lock(&self.inner.loaded).clear();
         self.inner.file_versions.forget_all(); // the new conversation has read nothing yet
+        self.inner.test_runs.forget();
         self.inner.nested.reset();
         // Taint lasts as long as the text does: the cleared conversation's outside text is gone, so its taint (and
         // the URL prefixes approved under it) goes too, but for what outlives the clear (`taint_kept_by_clear`).
@@ -4070,6 +4172,7 @@ impl MarvSession {
         let Some(saved) = saved else { return Ok(None) };
         // #319: the subagents of the conversation being left go with it (stopped, their reports dropped). Not under
         // the state lock: it tells the UI, which reads the session back.
+        self.inner.browser.close();
         self.inner.subagents.new_conversation();
         // #322: and its language servers.
         self.inner.lsp.shutdown_all().await;
@@ -4085,6 +4188,7 @@ impl MarvSession {
             lock(&self.inner.loaded).clear();
             // What the conversation being left read says nothing about what the resumed one has seen.
             self.inner.file_versions.forget_all();
+            self.inner.test_runs.forget();
             // The saved conversation may lack a note this one had: give them again (a repeat is harmless).
             self.inner.nested.reset();
             // A file 0.8.0 saved can hold two user turns in a row: repaired as it comes back (a valid one is unchanged).
@@ -4640,6 +4744,7 @@ impl MarvSession {
             notifier.settle(std::time::Duration::from_millis(1500)).await;
         }
         self.inner.subagents.stop_all();
+        self.inner.browser.close();
         self.inner.python.close().await;
     }
 
@@ -4955,8 +5060,10 @@ impl MarvSession {
             .iter()
             .filter(|t| {
                 (init.plan || t.name() != "plan")
-                    && (self.inner.process_on || t.name() != "process")
+                    && (self.inner.process_on || (t.name() != "process" && t.name() != marv_tools::browser::BROWSER))
                     && (self.inner.notify_on || t.name() != marv_tools::notify::NOTIFY)
+                    && (self.inner.wake_on || t.name() != marv_tools::wake_me::WAKE_ME)
+                    && (self.inner.db_on || t.name() != marv_tools::db::DB)
                     && (init.github || t.name() != "github")
                     && (init.web || !WEB_TOOLS.contains(&t.name()))
             })
@@ -6245,7 +6352,7 @@ mod turn_tests {
         let session = scripted(&dirs, &provider, |init| init.mode = SessionMode::Plan);
         let events = collect(go(&session, "plan it")).await;
         let offered = offered_names(&provider, 0);
-        for gone in ["edit_file", "write_file", "bash", "process", "memory", "agent"] {
+        for gone in ["edit_file", "write_file", "notebook_edit", "test", "bash", "process", "memory", "agent"] {
             assert!(!offered.contains(&gone.to_string()), "{gone} offered in plan mode: {offered:?}");
         }
         for kept in ["read_file", "glob", "grep", "code", "plan", "ask_user", "exit_plan", "recall"] {
@@ -6655,6 +6762,47 @@ mod turn_tests {
     /// The names a request offered, in order.
     fn offered_names(provider: &Scripted, request: usize) -> Vec<String> {
         provider.requests()[request].1.tools.iter().map(|t| t.name.clone()).collect()
+    }
+
+    /// #329: the db tool is offered only where a connection is configured, and answers a metrics question in two
+    /// calls (schema, then one query) without changing the data; its rows come back fenced as the database's.
+    #[tokio::test]
+    async fn the_db_tool_answers_a_metrics_question_in_two_calls_where_a_database_is_configured() {
+        let dirs = Dirs::new();
+        let provider = Scripted::new(vec![say("Hi.")]);
+        let session = scripted(&dirs, &provider, |_| {});
+        collect(go(&session, "hi")).await;
+        assert!(!offered_names(&provider, 0).contains(&"db".to_string()));
+        session.close().await;
+
+        let db = rusqlite::Connection::open(dirs.project.join("app.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, created TEXT);
+             INSERT INTO users (created) VALUES ('2026-11-20'), ('2026-11-27'), ('2026-11-28'), ('2026-12-01');",
+        )
+        .unwrap();
+        drop(db);
+        std::fs::create_dir_all(dirs.project.join(".marv")).unwrap();
+        std::fs::write(dirs.project.join(".marv/db.json"), r#"{"app": "sqlite:./app.db"}"#).unwrap();
+        let before = std::fs::read(dirs.project.join("app.db")).unwrap();
+        let provider = Scripted::new(vec![
+            use_tools(vec![call("d1", "db", serde_json::json!({"action": "schema"}))]),
+            use_tools(vec![call(
+                "d2",
+                "db",
+                serde_json::json!({"action": "query", "sql": "SELECT count(*) AS signups FROM users WHERE created >= '2026-11-25'"}),
+            )]),
+            say("3 users signed up last week."),
+        ]);
+        let session = scripted(&dirs, &provider, |_| {});
+        collect(go(&session, "How many users signed up last week?")).await;
+        assert!(offered_names(&provider, 0).contains(&"db".to_string()));
+        let texts = provider.last_texts();
+        assert!(texts[1].contains("users | table | 2       | 4"), "{}", texts[1]);
+        assert!(texts[2].contains("signups\n-------\n3"), "{}", texts[2]);
+        assert!(texts[2].contains("source=\"database\""), "fenced as the database's: {}", texts[2]);
+        assert_eq!(std::fs::read(dirs.project.join("app.db")).unwrap(), before);
+        session.close().await;
     }
 
     /// marv-rs #87: a small MCP tool set (here about 5k tokens of specs: deferred under Marv's 4000) is offered
@@ -8223,7 +8371,9 @@ mod turn_tests {
             let images = images_in(sent);
             if vision == Some(true) {
                 assert_eq!(images.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["figure-1.png"]);
-                assert!(matches!(sent.last(), Some(ChatTurn::User { text, .. }) if text.starts_with("Marv: the figures")));
+                assert!(
+                    matches!(sent.last(), Some(ChatTurn::User { text, .. }) if text.starts_with("Marv: the images your tool calls made"))
+                );
                 session.flush().await;
                 let resumed = make(&dirs, factory(), |i| i.sessions = Some(sessions.clone()));
                 resumed.resume(ResumeTarget::Id(session.id())).await.unwrap().unwrap();

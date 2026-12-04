@@ -64,7 +64,7 @@ pub fn tool_run_from(outcome: ToolOutcome, note: Option<&str>) -> ToolRun {
     let ToolOutcome { result, label } = outcome;
     let display = ToolDisplay { diff: result.diff.clone(), plan: result.plan.clone() };
     let (declined, provenance, changed, door) = (result.declined, result.provenance, result.changed.clone(), result.door);
-    let invalid = result.invalid.clone();
+    let (invalid, ends_turn) = (result.invalid.clone(), result.ends_turn);
     let approval = approval_record(result.approval.clone());
     let mut core = result.into_core();
     // Tainting sources are data, fenced (docs/SECURITY.md); mesh envelopes are fenced by the switchboard already. An
@@ -84,6 +84,7 @@ pub fn tool_run_from(outcome: ToolOutcome, note: Option<&str>) -> ToolRun {
         approval,
         door,
         invalid,
+        ends_turn,
         display: Some(Arc::new(display)),
         images: Vec::new(),
     }
@@ -304,7 +305,8 @@ impl ToolRunner for SessionToolRunner {
             ctx.plan_mode = None;
         }
         let mut outcome = marv_tools::run_tool(&call, &ctx, &self.tools()).await;
-        // #321: only the python tool's figures, only where they go as images; any other tool's never become one.
+        // #321: only the python tool's figures (and #320's browser screenshots), only where they go as images; any other
+        // tool's never become one.
         let figures = std::mem::take(&mut outcome.result.figures);
         let mut note = self.rewritten.lock().unwrap_or_else(|e| e.into_inner()).remove(&call.id);
         if let Some(nested) = self.nested_note(&call, &outcome) {
@@ -314,11 +316,16 @@ impl ToolRunner for SessionToolRunner {
             });
         }
         let mut run = tool_run_from(outcome, note.as_deref());
-        if call.name == marv_tools::python::PYTHON
+        if [marv_tools::python::PYTHON, marv_tools::browser::BROWSER].contains(&call.name.as_str())
             && let Some(route) = &self.figures
             && !figures.is_empty()
         {
             run.images = route.images(&figures, &mut run.result.output);
+            // A figure carries its run's provenance; a screenshot is outside content (the page's pixels): sent, it
+            // taints as an image does (docs/SECURITY.md).
+            if !run.images.is_empty() && run.provenance.taints() {
+                self.ctx.taint.mark(Provenance::Image);
+            }
         }
         self.post_tool_use(&call, &mut run, &cancel).await;
         Ok(run)
@@ -531,6 +538,7 @@ impl AgentHost for SessionAgentHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use marv_tools::Scope;
 
     struct Counting(Mutex<Vec<String>>, Decision);

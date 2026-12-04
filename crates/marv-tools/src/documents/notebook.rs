@@ -1,11 +1,18 @@
-//! Jupyter notebooks (`.ipynb`): each cell as `--- cell N (code) ---` and its source, then a code cell's outputs as
-//! text (streams, `text/plain` results, errors). Images and HTML outputs are named, not shown.
+//! Jupyter notebooks (`.ipynb`): each cell as `--- cell N (code, id 4f2a9c1e) ---` and its source, then a code cell's
+//! outputs as text (streams, `text/plain` results, errors). Images and HTML outputs are named, not shown.
 //!
-//! The raw JSON is what `edit_file` changes; this view is for reading.
+//! - #314: the number and the id (nbformat 4.5 and later) are what `notebook_edit` takes to name a cell, so the view
+//!   shows both. Each cell's outputs are cut at [`MAX_OUTPUT_CHARS`]: a long training log would otherwise fill the
+//!   read and push the next cells out of it.
+//! - Outputs are the project's text like the rest of the file (`documents`' provenance rule): they were made by running
+//!   the notebook's code, but so is anything else a project's own build wrote into it.
 
 use serde_json::Value;
 
 use super::Capped;
+
+/// One cell's outputs, together; past it the rest is cut with a note.
+pub const MAX_OUTPUT_CHARS: usize = 4_000;
 
 /// A notebook string: one string, or a list of lines.
 fn joined(v: Option<&Value>) -> String {
@@ -47,17 +54,23 @@ pub fn text(bytes: &[u8]) -> Result<String, String> {
             out.push("\n");
         }
         let kind = cell.get("cell_type").and_then(Value::as_str).unwrap_or("unknown");
-        out.line(&format!("--- cell {} ({kind}) ---", i + 1));
+        let id = cell.get("id").and_then(Value::as_str).map(|id| format!(", id {id}")).unwrap_or_default();
+        out.line(&format!("--- cell {} ({kind}{id}) ---", i + 1));
         out.line(joined(cell.get("source")).trim_end());
         let outputs: Vec<String> = cell
             .get("outputs")
             .and_then(Value::as_array)
-            .map(|o| o.iter().map(output_text).filter(|t| !t.trim().is_empty()).collect())
+            .map(|o| o.iter().map(|o| output_text(o).trim_end().to_string()).filter(|t| !t.trim().is_empty()).collect())
             .unwrap_or_default();
         if !outputs.is_empty() {
             out.line("--- output ---");
-            for o in outputs {
-                out.line(o.trim_end());
+            let all = outputs.join("\n");
+            let total = all.chars().count();
+            if total > MAX_OUTPUT_CHARS {
+                out.line(&all.chars().take(MAX_OUTPUT_CHARS).collect::<String>());
+                out.line(&format!("(output cut: {} more characters not shown)", total - MAX_OUTPUT_CHARS));
+            } else {
+                out.line(&all);
             }
         }
         if out.is_full() {
@@ -91,6 +104,14 @@ mod tests {
             "--- cell 1 (markdown) ---\n# Title\nSome notes\n\n--- cell 2 (code) ---\nprint(1)\n1/0\n--- output ---\n1\n(image/png output, not shown)\n42\nZeroDivisionError: division by zero\n"
         );
         assert!(text(b"{not json").unwrap_err().contains("not valid JSON"));
+        // #314: the id notebook_edit can name the cell by, and a long output cut.
+        let long = "x".repeat(MAX_OUTPUT_CHARS + 10);
+        let nb = json!({"cells": [{"cell_type": "code", "id": "4f2a9c1e", "source": "big()", "outputs": [
+            {"output_type": "stream", "name": "stdout", "text": long}
+        ]}]});
+        let shown = text(nb.to_string().as_bytes()).unwrap();
+        assert!(shown.starts_with("--- cell 1 (code, id 4f2a9c1e) ---\nbig()\n--- output ---\nxxx"), "{shown}");
+        assert!(shown.ends_with("x\n(output cut: 10 more characters not shown)\n"), "{shown}");
         assert!(text(b"{}").unwrap_err().contains("no \"cells\" list"));
     }
 }

@@ -374,7 +374,22 @@ fn drop_web(content: &mut Value) {
 }
 
 /// Built-in tools marv-rs offers and Marv doesn't: left out of both sides' tool lists before comparing.
-pub const MARV_RS_TOOLS: &[&str] = &["ask_user", "secret_request", "recall", "wait", "notify", "send_to_agent", "code", "python"];
+pub const MARV_RS_TOOLS: &[&str] = &[
+    "ask_user",
+    "secret_request",
+    "recall",
+    "wait",
+    "wake_me",
+    "notify",
+    "send_to_agent",
+    "code",
+    "python",
+    "test",
+    "codemod",
+    "db",
+    "notebook_edit",
+    "browser",
+];
 
 /// System-prompt sections marv-rs adds and Marv doesn't (deliberate differences, one place for all scenarios): the
 /// oracle drops them from both sides before comparing, so the rest of the prompt is still checked byte for byte. The
@@ -424,8 +439,18 @@ pub const MARV_RS_TEXT: &[(&str, &str)] = &[
     (" (and /tmp, which is private to this chat and keeps its files from one command to the next)", ""),
     // The process tool's `serve` action (`marv_tools::process::SERVE_SENTENCE`); its schema is taken back by `unserve`.
     (" serve (with path, and optionally port) serves a project folder such as dist as a static website, no command needed.", ""),
+    // `test` (#325), just before bash in the tool list the prompt names.
+    (", test, bash,", ", bash,"),
     // #321: `python`, after bash in the tool list the prompt names.
     (", bash, python,", ", bash,"),
+    // #320: `browser`, after process in the tool list the prompt names.
+    (", browser,", ","),
+    // `codemod` (#326), after grep (and `code`, where offered) in the tool list the prompt names.
+    (", codemod,", ","),
+    // #314: `notebook_edit`, after write_file in the tool list the prompt names.
+    (", notebook_edit,", ","),
+    // `wake_me` (#327), after wait in the tool list the prompt names (where the session offers it).
+    (", wake_me,", ","),
     // #319: `send_to_agent` after recall, last in the tool list the prompt names; when to delegate, in the Agents section
     // (`marv_session::prompt::AGENTS_DIVERGENCE`) and the agent tool's description
     // (`marv_tools::agent::DIVERGENCE_SENTENCE`).

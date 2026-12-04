@@ -982,3 +982,22 @@ async fn a_turns_requests_and_commands_ask_the_hosts_permits() {
     let request = Need::ModelRequest { provider: "scripted".into() };
     assert_eq!(*lock(&asked.0), [request.clone(), Need::Command, request]);
 }
+
+/// #314: a notebook_edit is a file change like edit_file's: the turn's checkpoint covers it and /undo puts the
+/// notebook back byte for byte.
+#[tokio::test]
+async fn undo_takes_a_notebook_edit_back() {
+    let dirs = Dirs::new();
+    let notebook = "{\n \"cells\": [\n  {\n   \"cell_type\": \"code\",\n   \"execution_count\": 1,\n   \"id\": \"a1b2c3d4\",\n   \"metadata\": {},\n   \"outputs\": [\n    {\n     \"name\": \"stdout\",\n     \"output_type\": \"stream\",\n     \"text\": [\n      \"2\\n\"\n     ]\n    }\n   ],\n   \"source\": [\n    \"print(1 + 1)\"\n   ]\n  }\n ],\n \"metadata\": {},\n \"nbformat\": 4,\n \"nbformat_minor\": 5\n}\n";
+    write(dirs.root().join("nb.ipynb"), notebook);
+    let edit = call("e", "notebook_edit", serde_json::json!({"path": "nb.ipynb", "cell": "a1b2c3d4", "source": "print(2 + 2)"}));
+    let provider = Scripted::new(vec![use_tools(vec![read_call("r", "nb.ipynb")]), use_tools(vec![edit]), say("done")]);
+    let session = scripted(&dirs, &provider, |_| {});
+    collect(go(&session, "change the cell")).await;
+    let changed = read(dirs.root().join("nb.ipynb"));
+    assert!(changed.contains("\"print(2 + 2)\"") && changed.contains("\"outputs\": [],"), "{changed}");
+    let plan = plan_of(&session).await;
+    assert_eq!(plan.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["nb.ipynb"]);
+    session.undo(&plan).await.unwrap();
+    assert_eq!(read(dirs.root().join("nb.ipynb")), notebook);
+}
