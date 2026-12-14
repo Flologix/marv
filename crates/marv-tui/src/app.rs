@@ -105,6 +105,7 @@ use crate::ui::command_palette::{self, CommandPalette, PaletteOutcome};
 use crate::ui::markdown::StreamLexer;
 use crate::ui::martian::MartianAnimation;
 use crate::ui::message_view;
+use crate::ui::needs_you;
 use crate::ui::plan_view::{self, PLAN_MIN_WINDOW};
 use crate::ui::process_panel::{ProcessKey, ProcessPanel};
 use crate::ui::prompt_input::{self, PromptInput, PromptOutcome};
@@ -2121,7 +2122,15 @@ impl App {
             && self.approval.is_none()
             && self.setup.is_none()
             && self.palette.is_none();
-        let queue = if prompt_shown { prompt_input::queue_rows(&self.queued, width) } else { Vec::new() };
+        let mut queue = if prompt_shown { prompt_input::queue_rows(&self.queued, width) } else { Vec::new() };
+        // The question the last reply ends with, above the queue (`needs_you`): idle, in the main transcript only.
+        if prompt_shown
+            && !busy
+            && self.viewing.is_none()
+            && let Some(question) = needs_you::pending(self.transcript.messages())
+        {
+            queue.insert(0, needs_you::row(&question, width));
+        }
         let queue_height = (queue.len() as u16).min(area.height.saturating_sub(header + panel_height + 2));
         let panel_height = panel_height + queue_height;
         let panel_height = panel_height.min(area.height.saturating_sub(header + 1));
@@ -2819,6 +2828,28 @@ mod tests {
         h.events([UiEvent::Done(StopReason::End), turn_end()]);
         alt_enter(&mut h, "thanks");
         assert_eq!(h.calls().last(), Some(&Call::Send("thanks".into())));
+    }
+
+    // --- needs you: the question a finished reply ends with, above the prompt ---
+
+    #[test]
+    fn a_finished_reply_that_asks_shows_the_question_above_the_prompt_until_answered() {
+        let mut h = harness();
+        h.typed("fix the build");
+        h.events([UiEvent::TurnStart { turn: "t".into() }]);
+        h.events([UiEvent::Assistant { text: "Fixed it. Should I also bump the version?".into() }]);
+        // Not while the turn runs: it may go on.
+        assert!(!h.frame().contains(needs_you::LEAD.trim()), "{}", h.frame());
+        h.events([UiEvent::Done(StopReason::End), turn_end()]);
+        let frame = h.frame();
+        assert!(frame.contains("◆ needs you › Should I also bump the version?"), "{frame}");
+        // Answered: the user's message is the newest entry, so the row goes.
+        h.typed("yes");
+        h.events([UiEvent::TurnStart { turn: "t2".into() }, UiEvent::Message(message(Role::User, "yes".into()))]);
+        assert!(!h.frame().contains("needs you"), "{}", h.frame());
+        // A reply that doesn't ask shows none.
+        h.events([UiEvent::Assistant { text: "Bumped to 0.19.0.".into() }, UiEvent::Done(StopReason::End), turn_end()]);
+        assert!(!h.frame().contains("needs you"), "{}", h.frame());
     }
 
     // --- #184: the queue ---
