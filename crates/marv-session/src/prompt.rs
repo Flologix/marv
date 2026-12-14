@@ -258,6 +258,18 @@ Your replies are rendered as Markdown in a terminal. Keep them concise and struc
 /// that needed the same change.
 pub const FIXING_BUGS: &str = "\n\n# Fixing bugs\n\n- Find the root cause before you change anything. A fix belongs where the wrong value or behaviour starts, not where it shows up: if several places show the same symptom, look for the shared helper or base class they all go through and fix it there.\n- Before editing a function, find its callers and the other code paths that do the same thing (grep for the name and for sibling classes). A bug reported for one case often has a twin that needs the same fix.\n- Reproduce the problem first with a short script (`python -c`, or a file you delete afterwards) or the most specific existing test, so you can see it fail. After the fix, run that again, then the tests for the module you changed.\n- Keep the change minimal and in the style of the surrounding code. Don't rename things or fix unrelated issues.\n- `git log -p -- <file>` and `git blame` show why code looks the way it does; use them when the intent isn't clear.\n- Don't stop at the first plausible patch: check it against the issue's exact example and the edge cases it mentions.";
 
+/// marv-rs (not in Marv): how replies read. People skim a reply (the first lines, what stands out) rather than read it
+/// through, and a warm, flattering tone costs trust (models tuned to please agree with the user when they're wrong):
+/// the outcome first, what needs the user last, the rest scannable, a plain tone. Before `# Ending a turn`; the oracle
+/// strips it (`MARV_RS_SECTIONS`).
+pub const REPLIES: &str = "\n\n# Replies\n\nThe user skims: most read the first lines and whatever stands out, not the rest. Write for that.\n- Lead with the outcome or the answer in the first sentence: done, not done or blocked, and the one thing that matters most.\n- Anything the user has to do or decide goes last, on its own line, so it's the other thing they see.\n- Keep the rest short and easy to scan: bullets for three or more parallel items, a table to compare options, `path:line` for code, bold only for the few words that mustn't be missed. No headings in a short reply.\n- Plain and direct, like a colleague: don't praise the question or the user, and skip exclamation marks, emoji and filler (\"Great!\", \"Certainly!\", \"I hope this helps\"). Agree only when the user is right; when they're wrong, or you're unsure, say so plainly.";
+
+/// marv-rs (not in Marv): how a turn that changed something ends, for an agent that can edit or run commands. People
+/// stop trusting an agent the first time "tests pass" meant "I didn't run them": say what changed, how it was checked
+/// and what's left, and name what wasn't run. `marv_agent::claims` checks the one claim the loop can check. After
+/// `# Your situation`; the oracle strips it (`MARV_RS_SECTIONS`).
+pub const ENDING_A_TURN: &str = "\n\n# Ending a turn\n\nWhen you finish work that changed something, end with a short report:\n- What you changed: the files, a line or two each at most.\n- How you checked it: the command you ran and what it showed. If you didn't run or check something, say so plainly (\"I didn't run the tests\"). Never write \"tests pass\", \"it builds\" or \"this should work\" for something you haven't run since your last change.\n- Anything left undone, or that the user has to decide or do.\n\nIf something you did earlier was wrong, say so in a sentence and fix it, without apologising at length. A question or a short exchange needs none of this: just answer.";
+
 // Fixed text, only with bash: the sandbox kills every process a command starts and hides its localhost, so a model
 // claimed a server was "up" and handed the user a dead link (Marv issue #50). With the process door (#51), the door's
 // own paragraph in "# Outside the sandbox" says this and where to go instead.
@@ -346,7 +358,7 @@ pub fn situation_section(home: bool, pre_approved: &[String], writable: &[String
         None => "",
     };
     format!(
-        "\n\n{SITUATION_HEADING}\n\nYou work only through your tools. You have no screen: you can't open a window, a terminal, a tab or a pane, or show the user anything live. The user sees your messages and a one-line summary of each tool call, not its output, so quote what matters. A program that draws (a TUI, an animation, a game) shows nothing here: to check that it runs, run it briefly with timeout; for the user to see it, give them the command to run in their own terminal. Commands don't run inside the user's terminal or its multiplexer (Herdr, tmux): those variables and sockets aren't in the sandbox, so a script that needs them fails here.{herdr}{home}\n\nKnow your limits before you start. When none of your tools can do what's asked, say so in a sentence and give the user the exact command to run, instead of trying tools that weren't made for it: a tool does only what its description says, and is never a way around a limit. Keep replies short: answer first, don't narrate what you're about to do, and don't end with a menu of options or offers. The one offer worth making: for a question or a review where no change is asked, answer as soon as the main evidence is in, then offer in one line to dig deeper. Ask a question only when you need the answer to go on. To find or measure something (where is X, how big is X, how many lines), look on this machine first (find, du, wc -l): a copy is often already on disk, and an exact local count beats an estimate from the network. Questions about Marv itself (its features, platforms, settings, why it did something) are answered by its README and docs/: read them (a checkout on disk, else github.com/Flologix/marv) before saying you can't tell, and don't guess how its interface behaves. Marv keeps its records in ~/.marv, out of your sandbox's reach: sessions/<project>/ and trajectories/<project>/. Your history can lack a turn that was cut off (Marv quit or crashed during it): when the user says you did something you can't see, say it isn't in your history, not that it didn't happen.{approved}{folders}"
+        "\n\n{SITUATION_HEADING}\n\nYou work only through your tools. You have no screen: you can't open a window, a terminal, a tab or a pane, or show the user anything live. The user sees your messages and a one-line summary of each tool call, not its output, so quote what matters. A program that draws (a TUI, an animation, a game) shows nothing here: to check that it runs, run it briefly with timeout; for the user to see it, give them the command to run in their own terminal. Commands don't run inside the user's terminal or its multiplexer (Herdr, tmux): those variables and sockets aren't in the sandbox, so a script that needs them fails here.{herdr}{home}\n\nKnow your limits before you start. When none of your tools can do what's asked, say so in a sentence and give the user the exact command to run, instead of trying tools that weren't made for it: a tool does only what its description says, and is never a way around a limit. Keep replies short: answer first, don't narrate what you're about to do, and don't end with a menu of options or offers. The one offer worth making: for a question or a review where no change is asked, answer as soon as the main evidence is in, then offer in one line to dig deeper. Ask a question only when you need the answer to go on. When a decision is the user's to make (a real trade-off, their taste or priorities, something costly to undo), don't settle it silently or list options without a view: give two or three, say which you recommend and why in a line, and let them choose (with ask_user, if you have it). Anything smaller, decide yourself and say what you chose. To find or measure something (where is X, how big is X, how many lines), look on this machine first (find, du, wc -l): a copy is often already on disk, and an exact local count beats an estimate from the network. Questions about Marv itself (its features, platforms, settings, why it did something) are answered by its README and docs/: read them (a checkout on disk, else github.com/Flologix/marv) before saying you can't tell, and don't guess how its interface behaves. Marv keeps its records in ~/.marv, out of your sandbox's reach: sessions/<project>/ and trajectories/<project>/. Your history can lack a turn that was cut off (Marv quit or crashed during it): when the user says you did something you can't see, say it isn't in your history, not that it didn't happen.{approved}{folders}"
     )
 }
 
@@ -510,6 +522,8 @@ pub fn system_prompt(input: &PromptInput) -> String {
     let limits =
         if input.tools.iter().any(|t| t == "bash") && !input.doors.process && !input.unsandboxed { SANDBOX_LIMITS } else { "" };
     let fixing = if coding && input.tools.iter().any(|t| t == "edit_file") { FIXING_BUGS } else { "" };
+    let ending =
+        if input.tools.iter().any(|t| matches!(t.as_str(), "edit_file" | "write_file" | "bash")) { ENDING_A_TURN } else { "" };
     let style = style.map(style_section).unwrap_or_default();
     let git = if input.git_placeholder && input.tools.iter().any(|t| t == "bash") { GIT_PLACEHOLDER } else { "" };
     let outside = outside_section(&input.doors);
@@ -521,7 +535,7 @@ pub fn system_prompt(input: &PromptInput) -> String {
         input.doors.herdr.then_some(input.doors.herdr_runs),
     );
     format!(
-        "{base}{fixing}{style}{limits}{git}{outside}{situation}{added}{remembered}{}{agents}{web}{web_search}{MCP_SETUP}{}{}",
+        "{base}{fixing}{style}{limits}{git}{outside}{situation}{REPLIES}{ending}{added}{remembered}{}{agents}{web}{web_search}{MCP_SETUP}{}{}",
         skills_section(&input.skills),
         if input.mcp { MCP_TOOLS } else { "" },
         project_section(input.instructions.as_deref())
@@ -1036,6 +1050,41 @@ mod tests {
         assert!(!reads.contains("# Fixing bugs"));
     }
 
+    /// How replies read: in every main prompt (any tools, any style), between `# Your situation` and `# Ending a turn`.
+    #[test]
+    fn replies_come_after_the_situation_in_every_prompt() {
+        let reads = system_prompt(&PromptInput { tools: vec!["read_file".into()], ..input() });
+        assert!(reads.contains(REPLIES));
+        let edits = system_prompt(&PromptInput { tools: vec!["edit_file".into()], ..input() });
+        let at = |h: &str| edits.find(h).unwrap();
+        assert!(at(SITUATION_HEADING) < at("# Replies") && at("# Replies") < at("# Ending a turn"));
+        assert!(REPLIES.starts_with("\n\n# Replies\n\n"));
+        // One section: the oracle strips it up to the next `\n\n# `.
+        assert!(!REPLIES["\n\n# Replies".len()..].contains("\n\n# "));
+    }
+
+    /// How a turn that changed something ends: for an agent that can edit or run commands, right after `# Your
+    /// situation`, in a style's prompt too. The oracle strips it by its heading.
+    #[test]
+    fn ending_a_turn_comes_with_the_tools_that_change_things() {
+        for tools in [vec!["read_file", "edit_file"], vec!["read_file", "write_file"], vec!["read_file", "bash"]] {
+            let prompt = system_prompt(&PromptInput { tools: tools.iter().map(|t| t.to_string()).collect(), ..input() });
+            assert!(prompt.contains(ENDING_A_TURN), "{tools:?}");
+            assert!(prompt.find(SITUATION_HEADING).unwrap() < prompt.find("# Ending a turn").unwrap());
+        }
+        let reads = system_prompt(&PromptInput { tools: vec!["read_file".into(), "grep".into()], ..input() });
+        assert!(!reads.contains("# Ending a turn"));
+        let styled = system_prompt(&PromptInput {
+            tools: vec!["read_file".into(), "bash".into()],
+            style: crate::styles::find_style(&crate::styles::builtin_styles(), "general").cloned(),
+            ..input()
+        });
+        assert!(styled.contains(ENDING_A_TURN));
+        assert!(ENDING_A_TURN.starts_with("\n\n# Ending a turn\n\n"));
+        // One section: the oracle strips it up to the next `\n\n# `.
+        assert!(!ENDING_A_TURN["\n\n# Ending a turn".len()..].contains("\n\n# "));
+    }
+
     /// #268: the access facts, word for word, for a home-folder session and a project folder, each with and without
     /// the host door.
     #[test]
@@ -1216,7 +1265,7 @@ mod tests {
 
     /// #310: the `default` style is Marv's prompt byte for byte, as it was before styles: the same text with no style
     /// at all, and the same bytes as recorded (Linux's sandbox text; update the hash only for a deliberate change: the
-    /// last was #319's delegation cues in the Agents section).
+    /// last was `# Replies`, `# Ending a turn` and the recommended-decision sentence in `# Your situation`).
     #[test]
     fn the_default_style_keeps_the_prompt_bytes_unchanged() {
         let none = system_prompt(&full_input());
@@ -1226,7 +1275,7 @@ mod tests {
         if cfg!(target_os = "linux") {
             assert_eq!(
                 marv_tools::skill::content_hash(&none),
-                "85d9e6abde689ab37df01e74e19f44033351d868cf789ac1cf7c292bd994422c",
+                "1dce2d0c0fcd2fe8b7b5742da9d0e812cd4ea49637120b549b67eb576e3243a4",
                 "the default system prompt changed:\n{none}"
             );
         }

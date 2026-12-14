@@ -101,7 +101,11 @@ fn cut(text: &str, max: usize) -> String {
 
 /// The question the person answers about the plan.
 pub fn plan_question() -> Question {
-    let option = |label: &str, description: &str| QuestionOption { label: label.into(), description: description.into() };
+    let option = |label: &str, description: &str| QuestionOption {
+        label: label.into(),
+        description: description.into(),
+        recommended: false,
+    };
     Question {
         question: "Run this plan?".into(),
         header: "Plan".into(),

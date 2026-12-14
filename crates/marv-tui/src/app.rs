@@ -3511,8 +3511,10 @@ mod tests {
     }
 
     fn question_request(labels: &[&str]) -> ApprovalRequest {
-        let options =
-            labels.iter().map(|l| crate::view::QuestionOption { label: l.to_string(), description: String::new() }).collect();
+        let options = labels
+            .iter()
+            .map(|l| crate::view::QuestionOption { label: l.to_string(), description: String::new(), recommended: false })
+            .collect();
         let question =
             crate::view::Question { question: "Which database?".into(), header: "Database".into(), options, multi_select: false };
         ApprovalRequest {

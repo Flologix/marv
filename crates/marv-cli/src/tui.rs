@@ -1135,7 +1135,11 @@ fn question_request(request: &marv_tools::AskRequest) -> view::ApprovalRequest {
             options: q
                 .options
                 .iter()
-                .map(|o| view::QuestionOption { label: o.label.clone(), description: o.description.clone() })
+                .map(|o| view::QuestionOption {
+                    label: o.label.clone(),
+                    description: o.description.clone(),
+                    recommended: o.recommended,
+                })
                 .collect(),
             multi_select: q.multi_select,
         })
