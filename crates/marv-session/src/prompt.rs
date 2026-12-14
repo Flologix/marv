@@ -258,6 +258,12 @@ Your replies are rendered as Markdown in a terminal. Keep them concise and struc
 /// that needed the same change.
 pub const FIXING_BUGS: &str = "\n\n# Fixing bugs\n\n- Find the root cause before you change anything. A fix belongs where the wrong value or behaviour starts, not where it shows up: if several places show the same symptom, look for the shared helper or base class they all go through and fix it there.\n- Before editing a function, find its callers and the other code paths that do the same thing (grep for the name and for sibling classes). A bug reported for one case often has a twin that needs the same fix.\n- Reproduce the problem first with a short script (`python -c`, or a file you delete afterwards) or the most specific existing test, so you can see it fail. After the fix, run that again, then the tests for the module you changed.\n- Keep the change minimal and in the style of the surrounding code. Don't rename things or fix unrelated issues.\n- `git log -p -- <file>` and `git blame` show why code looks the way it does; use them when the intent isn't clear.\n- Don't stop at the first plausible patch: check it against the issue's exact example and the edge cases it mentions.";
 
+/// marv-rs (not in Marv): how a turn that changed something ends, for an agent that can edit or run commands. People
+/// stop trusting an agent the first time "tests pass" meant "I didn't run them": say what changed, how it was checked
+/// and what's left, and name what wasn't run. `marv_agent::claims` checks the one claim the loop can check. After
+/// `# Your situation`; the oracle strips it (`MARV_RS_SECTIONS`).
+pub const ENDING_A_TURN: &str = "\n\n# Ending a turn\n\nWhen you finish work that changed something, end with a short report:\n- What you changed: the files, a line or two each at most.\n- How you checked it: the command you ran and what it showed. If you didn't run or check something, say so plainly (\"I didn't run the tests\"). Never write \"tests pass\", \"it builds\" or \"this should work\" for something you haven't run since your last change.\n- Anything left undone, or that the user has to decide or do.\n\nIf something you did earlier was wrong, say so in a sentence and fix it, without apologising at length. A question or a short exchange needs none of this: just answer.";
+
 // Fixed text, only with bash: the sandbox kills every process a command starts and hides its localhost, so a model
 // claimed a server was "up" and handed the user a dead link (Marv issue #50). With the process door (#51), the door's
 // own paragraph in "# Outside the sandbox" says this and where to go instead.
@@ -510,6 +516,11 @@ pub fn system_prompt(input: &PromptInput) -> String {
     let limits =
         if input.tools.iter().any(|t| t == "bash") && !input.doors.process && !input.unsandboxed { SANDBOX_LIMITS } else { "" };
     let fixing = if coding && input.tools.iter().any(|t| t == "edit_file") { FIXING_BUGS } else { "" };
+    let ending = if input.tools.iter().any(|t| matches!(t.as_str(), "edit_file" | "write_file" | "bash")) {
+        ENDING_A_TURN
+    } else {
+        ""
+    };
     let style = style.map(style_section).unwrap_or_default();
     let git = if input.git_placeholder && input.tools.iter().any(|t| t == "bash") { GIT_PLACEHOLDER } else { "" };
     let outside = outside_section(&input.doors);
@@ -521,7 +532,7 @@ pub fn system_prompt(input: &PromptInput) -> String {
         input.doors.herdr.then_some(input.doors.herdr_runs),
     );
     format!(
-        "{base}{fixing}{style}{limits}{git}{outside}{situation}{added}{remembered}{}{agents}{web}{web_search}{MCP_SETUP}{}{}",
+        "{base}{fixing}{style}{limits}{git}{outside}{situation}{ending}{added}{remembered}{}{agents}{web}{web_search}{MCP_SETUP}{}{}",
         skills_section(&input.skills),
         if input.mcp { MCP_TOOLS } else { "" },
         project_section(input.instructions.as_deref())
@@ -1036,6 +1047,28 @@ mod tests {
         assert!(!reads.contains("# Fixing bugs"));
     }
 
+    /// How a turn that changed something ends: for an agent that can edit or run commands, right after `# Your
+    /// situation`, in a style's prompt too. The oracle strips it by its heading.
+    #[test]
+    fn ending_a_turn_comes_with_the_tools_that_change_things() {
+        for tools in [vec!["read_file", "edit_file"], vec!["read_file", "write_file"], vec!["read_file", "bash"]] {
+            let prompt = system_prompt(&PromptInput { tools: tools.iter().map(|t| t.to_string()).collect(), ..input() });
+            assert!(prompt.contains(ENDING_A_TURN), "{tools:?}");
+            assert!(prompt.find(SITUATION_HEADING).unwrap() < prompt.find("# Ending a turn").unwrap());
+        }
+        let reads = system_prompt(&PromptInput { tools: vec!["read_file".into(), "grep".into()], ..input() });
+        assert!(!reads.contains("# Ending a turn"));
+        let styled = system_prompt(&PromptInput {
+            tools: vec!["read_file".into(), "bash".into()],
+            style: crate::styles::find_style(&crate::styles::builtin_styles(), "general").cloned(),
+            ..input()
+        });
+        assert!(styled.contains(ENDING_A_TURN));
+        assert!(ENDING_A_TURN.starts_with("\n\n# Ending a turn\n\n"));
+        // One section: the oracle strips it up to the next `\n\n# `.
+        assert!(!ENDING_A_TURN["\n\n# Ending a turn".len()..].contains("\n\n# "));
+    }
+
     /// #268: the access facts, word for word, for a home-folder session and a project folder, each with and without
     /// the host door.
     #[test]
@@ -1216,7 +1249,7 @@ mod tests {
 
     /// #310: the `default` style is Marv's prompt byte for byte, as it was before styles: the same text with no style
     /// at all, and the same bytes as recorded (Linux's sandbox text; update the hash only for a deliberate change: the
-    /// last was #319's delegation cues in the Agents section).
+    /// last was `# Ending a turn`).
     #[test]
     fn the_default_style_keeps_the_prompt_bytes_unchanged() {
         let none = system_prompt(&full_input());
@@ -1226,7 +1259,7 @@ mod tests {
         if cfg!(target_os = "linux") {
             assert_eq!(
                 marv_tools::skill::content_hash(&none),
-                "85d9e6abde689ab37df01e74e19f44033351d868cf789ac1cf7c292bd994422c",
+                "0e2f22e3826751aa2df45e28f23c4c9059a64e5d52caaa6e73c53df773aeca8d",
                 "the default system prompt changed:\n{none}"
             );
         }

@@ -118,6 +118,11 @@
 //!   Flash did it in 9 of 46 failed Terminal-Bench runs and none of 36 passes. The loop tells the model so
 //!   ([`crate::announce::SELF_SUMMARY_NOTE`]) and goes on, up to three times a turn, logged as an `AnnouncedStep`.
 //!   Past that the run ends (never also continued as an announced step).
+//! - **"Tests pass" with nothing run** (marv-rs): a plain answer that says the tests or the build pass
+//!   ([`crate::claims::claims_a_passing_check`]) when a call in this turn changed a file and no command
+//!   (`ToolKind::Execute`) ran after it (`LoopState::unchecked_change`) gets [`crate::claims::UNCHECKED_CLAIM_NOTE`]
+//!   and one more step, once per turn (a `Note` of kind `UncheckedClaim`, no event of its own). An answer that announces
+//!   its next step is continued as #90 first. Like #90's continue, it's an ordinary step toward `max_steps`.
 //! - **#58 parallel read-only tools**: Marv runs only consecutive `agent` calls together
 //!   (`isParallel`). Here [`ToolRunner::concurrent`] decides, defaulting to `ToolKind::Read`; the
 //!   session also returns true for `agent`. Anything else is a barrier.
@@ -203,6 +208,7 @@ use tokio_util::sync::CancellationToken;
 pub use crate::announce::{
     ANNOUNCED_STEP_NOTE, MAX_SELF_SUMMARY_CONTINUES, SELF_SUMMARY_NOTE, announces_next_step, summarizes_itself,
 };
+pub use crate::claims::{UNCHECKED_CLAIM_NOTE, claims_a_passing_check};
 use crate::repetition::{
     FailureLoopState, LoopVerdict, ReadPages, ToolCallKey, ToolLoopState, detect_text_repetition, failing_command_note,
     make_tool_key, only_reads, read_on_note, tool_loop_detected, with_offset,
@@ -645,6 +651,8 @@ pub enum NoteKind {
     StepLimit,
     AnnouncedStep,
     SelfSummary,
+    /// [`UNCHECKED_CLAIM_NOTE`]: the reply said the tests pass with nothing run since the turn's last change.
+    UncheckedClaim,
     /// `after_step`'s note (the typecheck, the project's checks).
     AfterStep,
     /// [`answer_checkpoint_note`] (#289).
@@ -669,6 +677,7 @@ impl NoteKind {
             Self::StepLimit => "step_limit",
             Self::AnnouncedStep => "announced_step",
             Self::SelfSummary => "self_summary",
+            Self::UncheckedClaim => "unchecked_claim",
             Self::AfterStep => "after_step",
             Self::AnswerCheckpoint => "answer_checkpoint",
             Self::BackgroundAgent => "background_agent",
@@ -1215,6 +1224,10 @@ pub struct LoopState {
     announced: bool,
     /// How many unasked self-summaries this turn continued past ([`summarizes_itself`]).
     summarized: u32,
+    /// A call in this turn changed a file and no command (`ToolKind::Execute`) has run since ([`crate::claims`]).
+    unchecked_change: bool,
+    /// This turn already got [`UNCHECKED_CLAIM_NOTE`] (once per turn).
+    claim_noted: bool,
     tool_loop: ToolLoopState,
     /// (tool, normalized args) → hash of what it returned last time. A call repeated with the same
     /// result is a loop; one whose result changes each time (the next item from a queue) is new work.
@@ -1282,6 +1295,8 @@ impl LoopState {
             degenerates: 0,
             announced: false,
             summarized: 0,
+            unchecked_change: false,
+            claim_noted: false,
             tool_loop: ToolLoopState::default(),
             last_result: Default::default(),
             failures: FailureLoopState::default(),
@@ -1880,6 +1895,13 @@ impl LoopState {
                     return self.next_step();
                 }
             }
+            // "All tests pass" with nothing run since this turn's last change: once per turn, ask for the run or a
+            // plain "not run" (`crate::claims`).
+            if !aborted && self.unchecked_change && !self.claim_noted && claims_a_passing_check(&reply.text) {
+                self.claim_noted = true;
+                self.push_note(NoteKind::UncheckedClaim, UNCHECKED_CLAIM_NOTE);
+                return self.next_step();
+            }
             // #319: `marv -p` doesn't end while its background subagents run: their reports are read first.
             if !aborted && self.waits_for_background() {
                 self.phase = Phase::WaitBackground;
@@ -2081,6 +2103,14 @@ impl LoopState {
                 }
                 if run.result.summary.as_deref() != Some("not run") && !run.declined {
                     self.read_pages.record(&call.name, &call.arguments, &run.result.output);
+                    // A command that ran checks whatever it checked; a change after it is unchecked again.
+                    if run.invalid.is_none() {
+                        if self.options.runner.kind(&call) == ToolKind::Execute {
+                            self.unchecked_change = false;
+                        } else if !run.changed.is_empty() {
+                            self.unchecked_change = true;
+                        }
+                    }
                 }
                 let footer = time_left_note(self.options.deadline);
                 self.answer_with(&call, &run.result.output, &footer);
@@ -3229,6 +3259,111 @@ mod tests {
             [said("Both modes work. Now let me look at issue #7 and comment:"), user(ANNOUNCED_STEP_NOTE)]
         );
         assert_eq!(announced_steps(&events), [true]);
+        assert_eq!(end(&events), Some(StopReason::End));
+    }
+
+    // A reply that says the tests pass when a call in this turn changed a file and nothing ran after it
+    // (`crate::claims`): once per turn, the loop asks for the run or a plain "not run".
+
+    /// write_file changes its path, bash is a command (`Execute`), anything else reads.
+    struct ClaimRunner;
+
+    #[async_trait]
+    impl ToolRunner for ClaimRunner {
+        fn kind(&self, call: &ToolCall) -> ToolKind {
+            match call.name.as_str() {
+                "write_file" => ToolKind::Write,
+                "bash" => ToolKind::Execute,
+                _ => ToolKind::Read,
+            }
+        }
+        async fn run(&self, call: ToolCall, _cancel: CancellationToken) -> Result<ToolRun, MarvError> {
+            let mut run = ok("ok", call.name.clone());
+            if call.name == "write_file" {
+                run.changed = vec!["a.rs".into()];
+            }
+            Ok(run)
+        }
+    }
+
+    fn named(id: &str, name: &str) -> ToolCall {
+        ToolCall { id: id.into(), name: name.into(), arguments: "{}".into() }
+    }
+    fn claim_options(provider: Arc<ScriptedProvider>, history: &History) -> AgentOptions {
+        AgentOptions::new(provider, history.clone(), "SYSTEM".into(), specs(), Arc::new(ClaimRunner), CancellationToken::new())
+    }
+    fn claim_notes(history: &History) -> usize {
+        snapshot(history).iter().filter(|t| matches!(t, ChatTurn::User { text, .. } if text == UNCHECKED_CLAIM_NOTE)).count()
+    }
+
+    #[tokio::test]
+    async fn a_passing_claim_after_an_unchecked_change_gets_one_note() {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            use_tools(&[named("c1", "write_file")]),
+            say("Fixed the parser. All tests pass."),
+            use_tools(&[named("c2", "bash")]),
+            say("Ran cargo test: 12 passed."),
+        ]));
+        let h = history(vec![user("go")]);
+        let events = collect(claim_options(provider.clone(), &h)).await;
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 4, "the run did not stop at the claim");
+        assert_eq!(requests[2].0.last(), Some(&user(UNCHECKED_CLAIM_NOTE)));
+        assert_eq!(claim_notes(&h), 1);
+        assert!(events.iter().any(|e| matches!(e, LoopEvent::Note { kind: NoteKind::UncheckedClaim, .. })));
+        assert_eq!(end(&events), Some(StopReason::End));
+    }
+
+    #[tokio::test]
+    async fn a_passing_claim_after_a_command_or_with_no_change_is_left_alone() {
+        // A command ran after the change.
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            use_tools(&[named("c1", "write_file")]),
+            use_tools(&[named("c2", "bash")]),
+            say("Fixed. All tests pass."),
+            say("never asked"),
+        ]));
+        let h = history(vec![user("go")]);
+        collect(claim_options(provider.clone(), &h)).await;
+        assert_eq!(provider.requests().len(), 3);
+        assert_eq!(claim_notes(&h), 0);
+
+        // Nothing changed in this turn: the claim recalls an earlier run.
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            use_tools(&[named("c1", "read_file")]),
+            say("That's the fix from before; all tests pass."),
+            say("never asked"),
+        ]));
+        let h = history(vec![user("what did you change?")]);
+        collect(claim_options(provider.clone(), &h)).await;
+        assert_eq!(provider.requests().len(), 2);
+        assert_eq!(claim_notes(&h), 0);
+
+        // The change came after the command: unchecked again.
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            use_tools(&[named("c1", "bash")]),
+            use_tools(&[named("c2", "write_file")]),
+            say("Tests pass."),
+            say("I didn't rerun them after the last edit."),
+        ]));
+        let h = history(vec![user("go")]);
+        collect(claim_options(provider.clone(), &h)).await;
+        assert_eq!(provider.requests().len(), 4);
+        assert_eq!(claim_notes(&h), 1);
+    }
+
+    #[tokio::test]
+    async fn a_second_passing_claim_ends_the_run() {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            use_tools(&[named("c1", "write_file")]),
+            say("All tests pass."),
+            say("Yes, all tests pass."),
+            say("never asked"),
+        ]));
+        let h = history(vec![user("go")]);
+        let events = collect(claim_options(provider.clone(), &h)).await;
+        assert_eq!(provider.requests().len(), 3, "one note per turn");
+        assert_eq!(claim_notes(&h), 1);
         assert_eq!(end(&events), Some(StopReason::End));
     }
 
