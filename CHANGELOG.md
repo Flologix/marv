@@ -6,8 +6,17 @@ What counts as Marv's public API: the `marv` command's flags, subcommands and sl
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-14
+
+An agent you can trust at a glance: honest reports, recommended choices, replies written for people who skim, and a TUI that keeps what needs you in view.
+
 ### Added
 
+- **Replies you can skim, and an honest report at the end.** The main agent leads with the outcome, puts what you have to do or decide last on its own line, keeps the rest short and scannable, and talks plainly: no praise, exclamation marks or filler, and it says so when you're wrong or it's unsure. After work that changed something it ends with what changed, how it was checked (the command and what it showed, or plainly that it wasn't run) and what's left.
+- **"Tests pass" is checked.** When a reply says the tests or the build pass, but a file changed in this turn and nothing ran since, Marv tells the agent once to run them or say they weren't run.
+- **Recommended choices.** When a decision is yours to make (a real trade-off, your taste, something costly to undo), the agent gives two or three options, says which it recommends and why, and lets you choose. In `ask_user`'s picker the recommended option is marked "(recommended)" and selected to start with, so Enter takes it.
+- **"Needs you" above the prompt.** When Marv finishes a turn by asking you something, the question is repeated in a highlighted row above the prompt (`◆ needs you › …`), so it isn't lost at the end of a long reply. It goes once you answer.
+- **Long replies fold.** A finished reply longer than 40 lines shows its first 12 and last 10 (the outcome and what needs you), with "… N more lines (ctrl+o)" between; ctrl+o shows it whole.
 - Library: **permits before each model request and command** (`marv_core::permits`), for hosts running many agents at once. A host sets `SessionInit::permits` to its own admission policy; each request then waits for a permit, held while its reply streams, and each command (bash, the checks, subagents' too) waits for one after its approval and holds it until it ends. A stop while waiting ends the step unsent. Without a host policy (`marv`, `marv -p`) nothing waits.
 
 ## [0.18.0] - 2026-12-03
