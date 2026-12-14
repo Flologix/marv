@@ -303,7 +303,8 @@ mod tests {
         t.heights(80, false);
         t.heights(80, true);
         let flags: Vec<bool> = t.cache.iter().map(|c| c.as_ref().is_some_and(|c| c.show_steps)).collect();
-        assert_eq!(flags, [false, false, false, false, true]);
+        // The edit (its diff) and the assistant reply (it may fold); not the user's message or the other tool's.
+        assert_eq!(flags, [false, true, false, false, true]);
     }
 
     #[test]

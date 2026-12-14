@@ -1,6 +1,9 @@
 //! How one transcript entry looks. Ports `src/ui/MessageView.tsx` (tests: `tests/messageview.test.tsx`).
 //!
-//! - user: `> ` + the text in `theme::USER`; assistant: `● ` + Markdown; tool:
+//! - user: `> ` + the text in `theme::USER`; assistant: `● ` + Markdown (new in marv-rs: a finished reply longer
+//!   than [`FOLD_AFTER`] lines shows its first [`FOLD_HEAD`] and last [`FOLD_TAIL`] with `… N more lines (ctrl+o)`
+//!   between: people skim, and `# Replies` puts the outcome first and what needs them last, so those are what stay
+//!   in view; ctrl+o shows it whole, and a reply still streaming is never folded); tool:
 //!   `● name label` then `  ⎿ summary` (`running…` while it runs; error red, declined yellow), then
 //!   (ctrl+o) its subagent steps `    · step`, then its diff collapsed to [`COLLAPSED_DIFF_LINES`]
 //!   with an `(ctrl+o)` hint; system: a notice block, Markdown, or dim/error text. A blank line
@@ -29,15 +32,35 @@ use crate::view::{Message, Role, ToolState};
 /// A change's diff under its entry: enough to see what changed; ctrl+o shows the rest.
 pub const COLLAPSED_DIFF_LINES: usize = 15;
 
+/// A finished reply longer than this (laid-out lines) is folded until ctrl+o.
+pub const FOLD_AFTER: usize = 40;
+/// A folded reply's first lines: the outcome, by `# Replies`.
+pub const FOLD_HEAD: usize = 12;
+/// A folded reply's last lines: what the person has to do or decide, by `# Replies`.
+pub const FOLD_TAIL: usize = 10;
+
 /// `lines` beside the 2-column gutter: `mark` on the first row, a hanging indent after.
 fn gutter(lines: Vec<Line<'static>>, mark: &'static str, style: Style) -> Vec<Line<'static>> {
     beside(lines, Span::styled(mark, style), Span::raw("  "))
 }
 
-/// Whether an entry's lines depend on ctrl+o (its steps or its diff), so only those are laid out
-/// again when it's toggled.
+/// Whether an entry's lines depend on ctrl+o (its steps, its diff, or a reply that may be folded), so only those
+/// are laid out again when it's toggled.
 pub fn has_details(message: &Message) -> bool {
-    message.tool.as_ref().is_some_and(|t| t.steps.is_some() || t.diff.is_some())
+    message.role == Role::Assistant || message.tool.as_ref().is_some_and(|t| t.steps.is_some() || t.diff.is_some())
+}
+
+/// A reply's laid-out lines, folded when there are more than [`FOLD_AFTER`]: the head, how many are hidden, the tail.
+fn fold(mut lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
+    if lines.len() <= FOLD_AFTER {
+        return lines;
+    }
+    let tail = lines.split_off(lines.len() - FOLD_TAIL);
+    let hidden = lines.len() - FOLD_HEAD;
+    lines.truncate(FOLD_HEAD);
+    lines.push(Line::styled(format!("… {hidden} more lines (ctrl+o)"), Style::new().fg(theme::DIM)));
+    lines.extend(tail);
+    lines
 }
 
 /// One entry as lines. `streaming`: the assistant reply still coming in (parsed incrementally).
@@ -56,7 +79,9 @@ pub fn render(
         }
         Role::Assistant => {
             // The raw reply goes to markdown::render, which applies printable() itself.
+            let finished = streaming.is_none();
             let body = markdown::render(&message.text, width.saturating_sub(2), streaming);
+            let body = if finished && !show_steps { fold(body) } else { body };
             gutter(body, "● ", Style::new().fg(theme::ASSISTANT))
         }
         Role::Tool => {
@@ -338,6 +363,24 @@ mod tests {
         let out = rows(80, &m, false).join("\n");
         assert!(out.contains("7 - old"));
         assert!(out.contains("7 + new"));
+    }
+
+    #[test]
+    fn a_long_finished_reply_folds_to_its_head_and_tail_until_ctrl_o() {
+        let text = (1..=60).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n\n");
+        let reply = message(Role::Assistant, &text);
+        let folded = rows(80, &reply, false);
+        let all = folded.join("\n");
+        assert!(all.contains("line 1") && !all.contains("line 30") && all.contains("line 60"), "{all}");
+        assert!(folded.iter().any(|r| r.trim_start().starts_with("… ") && r.ends_with("more lines (ctrl+o)")), "{all}");
+        let laid_out = render(&reply, 80, false, None).len();
+        assert_eq!(laid_out, FOLD_HEAD + 1 + FOLD_TAIL + 1, "head, the hint, tail, the entry's blank line");
+        // ctrl+o shows it whole; a short reply never folds; a reply still streaming never folds.
+        assert!(rows(80, &reply, true).join("\n").contains("line 30"));
+        assert!(!rows(80, &message(Role::Assistant, "short"), false).join("\n").contains("more lines"));
+        let mut lexer = markdown::StreamLexer::new();
+        let streaming = render(&reply, 80, false, Some(&mut lexer));
+        assert!(streaming.iter().any(|l| l.to_string().contains("line 30")));
     }
 
     #[test]
