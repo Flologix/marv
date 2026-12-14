@@ -238,6 +238,8 @@ pub enum SecretGiven {
 pub struct QuestionOption {
     pub label: String,
     pub description: String,
+    /// The model's recommendation: marked, and the picker's cursor starts on it.
+    pub recommended: bool,
 }
 
 /// One question the model asks (#305). The picker adds an "Other" row of its own for a typed answer.

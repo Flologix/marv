@@ -395,6 +395,10 @@ pub struct QuestionOption {
     /// What picking it means, one short sentence.
     #[serde(default)]
     pub description: String,
+    /// The model's recommendation (at most one per question): the picker marks it and starts on it. Left out of the
+    /// JSON when false, so answers files and `marv -p`'s output read as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recommended: bool,
 }
 
 /// One question of an [`ask_user`](crate::ask_user) call (#305). The picker adds its own "Other" row, where the person

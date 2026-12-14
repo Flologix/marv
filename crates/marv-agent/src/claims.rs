@@ -31,8 +31,28 @@ const PASSED: &[&str] = &["pass", "passes", "passed", "passing", "green", "succe
 
 /// Words that make a sentence something other than a claim: a hedge, a condition or a negation.
 const HEDGES: &[&str] = &[
-    "should", "would", "will", "might", "may", "could", "can", "if", "once", "unless", "until", "when", "not", "never",
-    "no", "probably", "likely", "expect", "unverified", "untested", "unrun", "assuming",
+    "should",
+    "would",
+    "will",
+    "might",
+    "may",
+    "could",
+    "can",
+    "if",
+    "once",
+    "unless",
+    "until",
+    "when",
+    "not",
+    "never",
+    "no",
+    "probably",
+    "likely",
+    "expect",
+    "unverified",
+    "untested",
+    "unrun",
+    "assuming",
 ];
 
 /// Between the subject and the verb, these make the verb belong to something else ("a test that passes …").
@@ -111,7 +131,9 @@ mod tests {
 
     #[test]
     fn code_blocks_are_left_out() {
-        assert!(!claims_a_passing_check("Here's the old CI log:\n\n```\ntest result: ok. all tests passed\n```\n\nThe fix is in a.rs."));
+        assert!(!claims_a_passing_check(
+            "Here's the old CI log:\n\n```\ntest result: ok. all tests passed\n```\n\nThe fix is in a.rs."
+        ));
         assert!(claims_a_passing_check("```rust\nfn f() {}\n```\n\nAll tests pass."));
     }
 }

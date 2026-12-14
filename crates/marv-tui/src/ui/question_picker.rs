@@ -56,7 +56,14 @@ impl QuestionPicker {
     pub fn new(set: QuestionSet) -> Self {
         let ticked = set.questions.iter().map(|q| vec![false; q.options.len()]).collect();
         let typed = vec![String::new(); set.questions.len()];
-        Self { set, current: 0, cursor: 0, ticked, typed, typing: false, answers: Vec::new() }
+        let mut picker = Self { set, current: 0, cursor: 0, ticked, typed, typing: false, answers: Vec::new() };
+        picker.cursor = picker.start_row();
+        picker
+    }
+
+    /// Where the cursor starts on the current question: the recommended option, so Enter takes it, else the first.
+    fn start_row(&self) -> usize {
+        self.set.questions.get(self.current).and_then(|q| q.options.iter().position(|o| o.recommended)).unwrap_or(0)
     }
 
     fn rows(&self) -> usize {
@@ -87,7 +94,7 @@ impl QuestionPicker {
         }
         self.answers.push(answer);
         self.current += 1;
-        self.cursor = 0;
+        self.cursor = self.start_row();
         self.typing = false;
         (self.current == self.set.questions.len()).then(|| PickerOutcome::Answered(std::mem::take(&mut self.answers)))
     }
@@ -139,7 +146,7 @@ impl QuestionPicker {
             KeyCode::Left if self.current > 0 => {
                 self.current -= 1;
                 self.answers.pop();
-                self.cursor = 0;
+                self.cursor = self.start_row();
             }
             KeyCode::Enter if self.cursor == other => self.typing = true,
             KeyCode::Enter => return self.finish(Some(self.cursor)),
@@ -212,6 +219,9 @@ impl QuestionPicker {
                 Span::styled(if active { "❯ " } else { "  " }, style),
                 Span::styled(format!("{}. {tick}{}", i + 1, printable(&option.label)), style),
             ];
+            if option.recommended {
+                spans.push(Span::styled(" (recommended)", accent));
+            }
             if !option.description.trim().is_empty() {
                 spans.push(Span::styled(format!(" · {}", printable(&option.description)), dim));
             }
@@ -265,7 +275,10 @@ mod tests {
         Question {
             question: text.into(),
             header: "Pick".into(),
-            options: labels.iter().map(|l| QuestionOption { label: l.to_string(), description: format!("{l} it") }).collect(),
+            options: labels
+                .iter()
+                .map(|l| QuestionOption { label: l.to_string(), description: format!("{l} it"), recommended: false })
+                .collect(),
             multi_select: multi,
         }
     }
@@ -364,6 +377,26 @@ mod tests {
         assert!(p.paste("two\nlines\u{1b}[2J"));
         assert!(p.typing);
         assert_eq!(p.on_key(key(KeyCode::Enter)), Some(PickerOutcome::Answered(vec![vec!["two lines[2J".into()]])));
+    }
+
+    #[test]
+    fn the_recommended_option_is_marked_and_enter_takes_it() {
+        let mut first = q("Which database?", &["SQLite", "Postgres"], false);
+        first.options[1].recommended = true;
+        let second = q("How big?", &["Small", "Big"], false);
+        let mut p = picker(vec![first, second]);
+        assert_eq!(p.cursor, 1, "the cursor starts on the recommendation");
+        let shown = text(&p.question_lines(80));
+        assert!(shown.contains("2. Postgres (recommended)"), "{shown}");
+        assert!(!shown.contains("SQLite (recommended)"), "{shown}");
+        assert_eq!(p.on_key(key(KeyCode::Enter)), None);
+        // A question with no recommendation starts on its first option.
+        assert_eq!(p.cursor, 0);
+        assert!(!text(&p.question_lines(80)).contains("(recommended)"));
+        assert_eq!(
+            p.on_key(key(KeyCode::Enter)),
+            Some(PickerOutcome::Answered(vec![vec!["Postgres".into()], vec!["Small".into()]]))
+        );
     }
 
     #[test]

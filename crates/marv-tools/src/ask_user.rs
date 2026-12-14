@@ -12,6 +12,9 @@
 //! - **Provenance `User`.** The result is the person's own words (the labels they picked, the text they typed), so it
 //!   never taints, like a declined call's reason (#185). The questions are the model's and are shown through
 //!   `printable()` by whoever draws them.
+//! - **A recommendation, the person's decision.** An option may carry `recommended: true` (at most one per
+//!   question, [`check_questions`]): the picker marks it "(recommended)" and its cursor starts there, so Enter takes
+//!   it and the choice stays the person's. No option marked is fine (a question of taste).
 //! - **Dismissed** (Esc, or the turn stopped): the call is declined and the run stops, so the person can say what they
 //!   want instead.
 
@@ -35,7 +38,7 @@ pub const OTHER: &str = "Other";
 
 /// The cue is here, in the tool's description, not in the system prompt: the prompt stays the same bytes with or
 /// without the tool, and the description is read exactly when the model weighs a call.
-pub const ASK_USER_DESCRIPTION: &str = "Ask the user 1-4 multiple-choice questions and wait for the answers. Use it when a wrong guess would be costly: the request can mean quite different things, a choice changes a lot of work (which library, which approach, what to keep), or only the user knows (taste, priorities, their setup). Don't ask about trivia you can decide or find out yourself by reading the project, and don't ask for permission to do what was asked. Give each question 2-4 distinct options with a one-line description each; put the one you recommend first. The user can always type their own answer instead.";
+pub const ASK_USER_DESCRIPTION: &str = "Ask the user 1-4 multiple-choice questions and wait for the answers. Use it when a wrong guess would be costly: the request can mean quite different things, a choice changes a lot of work (which library, which approach, what to keep), or only the user knows (taste, priorities, their setup). Don't ask about trivia you can decide or find out yourself by reading the project, and don't ask for permission to do what was asked. Give each question 2-4 distinct options with a one-line description each. When you have a view, mark the option you recommend with recommended: true, put it first, and say why in its description; mark none when it's purely the user's taste. The user can always type their own answer instead.";
 
 /// What nobody-to-ask says: `marv -p` without `--answers`, a woken or radio turn, an SDK session without an asker.
 pub const NO_ONE_TO_ASK: &str = "There's no one to answer questions here";
@@ -89,7 +92,8 @@ impl Tool for AskUser {
                                     "type": "object",
                                     "properties": {
                                         "label": {"type": "string", "minLength": 1, "maxLength": MAX_LABEL, "description": "what the user picks, a few words"},
-                                        "description": {"type": "string", "maxLength": MAX_DESCRIPTION, "description": "what picking it means, one short sentence"}
+                                        "description": {"type": "string", "maxLength": MAX_DESCRIPTION, "description": "what picking it means, one short sentence"},
+                                        "recommended": {"type": "boolean", "description": "the option you recommend (at most one per question); say why in its description"}
                                     },
                                     "required": ["label", "description"],
                                     "additionalProperties": false
@@ -180,6 +184,9 @@ pub fn check_questions(questions: &[Question]) -> Result<(), String> {
         if q.options.len() < MIN_OPTIONS || q.options.len() > MAX_OPTIONS {
             return Err(format!("questions.{i}.options: {MIN_OPTIONS} to {MAX_OPTIONS} options"));
         }
+        if q.options.iter().filter(|o| o.recommended).count() > 1 {
+            return Err(format!("questions.{i}.options: recommend at most one option"));
+        }
         for (j, o) in q.options.iter().enumerate() {
             if len(&o.label) == 0 || len(&o.label) > MAX_LABEL {
                 return Err(format!("questions.{i}.options.{j}.label: 1 to {MAX_LABEL} characters"));
@@ -249,6 +256,12 @@ mod tests {
         let mut long = question("Which?", &["A", "B"]);
         long["header"] = json!("a header far too long to fit");
         assert!(ok(json!([long])).unwrap_err().contains("header"));
+        // One recommendation per question at most; none is fine.
+        let mut one = question("Which?", &["A", "B"]);
+        one["options"][0]["recommended"] = json!(true);
+        assert!(ok(json!([one.clone()])).is_ok());
+        one["options"][1]["recommended"] = json!(true);
+        assert!(ok(json!([one])).unwrap_err().contains("recommend at most one option"));
         // Unknown fields are refused, like every built-in tool's.
         let extra = json!({"questions": [question("Which?", &["A", "B"])], "why": "x"});
         assert!(serde_json::from_value::<AskUserInput>(extra).is_err());
@@ -272,7 +285,7 @@ mod tests {
         assert_eq!(asked[0].questions.len(), 2);
         assert_eq!(
             asked[0].questions[0].options[0],
-            QuestionOption { label: "Postgres".into(), description: "Postgres it".into() }
+            QuestionOption { label: "Postgres".into(), description: "Postgres it".into(), recommended: false }
         );
         assert_eq!(asked[0].plan, None);
     }
