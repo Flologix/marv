@@ -209,7 +209,7 @@ impl SessionBuilder {
                 plan: true,
                 diagnostics: crate::config::Diagnostics::ON,
                 checks: true,
-                compact_tokens: Some(crate::config::DEFAULT_COMPACT_TOKENS),
+                compact_tokens: crate::config::DEFAULT_COMPACT_TOKENS,
                 compaction: marv_agent::compact::Version::V1,
                 compact_tail_tokens: None,
                 answer_checkpoint: 0,
