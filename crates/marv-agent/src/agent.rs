@@ -215,7 +215,10 @@ use crate::repetition::{
 };
 pub use crate::send_now::{SendNow, at_step_boundary};
 
-pub const DEFAULT_MAX_STEPS: u32 = 25;
+/// 0 (never ask) since 0.20.0: a run keeps going until the model is done, Esc, or a loop guard stops it. At 25 the
+/// question interrupted real work (a live run had answered fully, then was reported "stopped after 25 steps") and
+/// ended `marv -p` runs, where no one could answer it, with exit 2. `maxSteps` in the config still turns it on.
+pub const DEFAULT_MAX_STEPS: u32 = 0;
 /// Subagents' own hard limit (Marv `SUBAGENT_MAX_STEPS`, in `src/subagent.ts`).
 pub const SUBAGENT_MAX_STEPS: u32 = 50;
 pub const MAX_PARALLEL: usize = 4;

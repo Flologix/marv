@@ -1,0 +1,3 @@
+### Changed
+- **Marv keeps going.** The step limit is off by default: Marv no longer stops every 25 steps to ask whether to continue, and `marv -p` no longer ends a long run with exit 2 when no one can answer. It still stops when the work is done, when you press Esc, or when a loop guard catches a model going in circles. `/steps 40` or `maxSteps` in the config turns the question back on.
+- **No compaction at 100k tokens.** Marv compacts only at 85% of the model's context window, so a model with a 1M-token window keeps the whole conversation instead of a summary at a tenth of it. `compactTokens` in the config still compacts sooner. Long sessions resend more tokens per step (mostly from the prompt cache).
