@@ -101,7 +101,34 @@ static EXE: OnceLock<PathBuf> = OnceLock::new();
 
 /// The binary that answers `__relay` (mounted at [`RELAY_EXE`]): this one, unless a test set its fixture first.
 pub fn relay_exe() -> Option<PathBuf> {
-    EXE.get().cloned().or_else(|| std::env::current_exe().ok())
+    EXE.get().cloned().or_else(own_exe)
+}
+
+static RUNNING_COPY: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+/// Marv's own binary, to run or mount. An upgrade that replaces it while a session runs (`npm install -g`) leaves
+/// `current_exe` as `<path> (deleted)`, which can't be run or mounted (seen live: every `process` and `browser` call
+/// failed with bubblewrap's "Can't find source path"), and the new binary at the old path may not speak this one's
+/// `__relay` spec. So on Linux the running binary is copied once from `/proc/self/exe` into a private temporary folder
+/// (a child can't read its parent's `/proc/<pid>/exe`) and that copy is used for the rest of the session.
+pub fn own_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    if cfg!(target_os = "linux") && !exe.exists() {
+        #[cfg(unix)]
+        return RUNNING_COPY.get_or_init(|| copy_running("/proc/self/exe".as_ref())).clone();
+    }
+    Some(exe)
+}
+
+/// `source` copied into a new private folder (0700) as `marv`, keeping its mode; the folder outlives the session.
+#[cfg(unix)]
+fn copy_running(source: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let private = std::fs::Permissions::from_mode(0o700);
+    let dir = tempfile::Builder::new().prefix("marv-exe-").permissions(private).tempdir().ok()?.keep();
+    let dest = dir.join("marv");
+    std::fs::copy(source, &dest).ok()?;
+    Some(dest)
 }
 
 /// Tests: the binary that answers `__relay` instead of the test binary itself. The first call wins.
@@ -270,6 +297,22 @@ mod tests {
     use super::*;
     use crate::test_support::TempDir;
     use std::time::Duration;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_copy_of_the_running_binary_runs_and_is_private() {
+        // What `own_exe` falls back to once an upgrade deleted Marv's binary: this test binary, copied from
+        // /proc/self/exe, still runs (libtest lists its tests), from a folder only this user can open.
+        use std::os::unix::fs::PermissionsExt;
+        let copy = copy_running("/proc/self/exe".as_ref()).unwrap();
+        let out = std::process::Command::new(&copy).args(["--list", "--exact", "relay::tests::nothing"]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let mode = std::fs::metadata(copy.parent().unwrap()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "{mode:o}");
+        std::fs::remove_dir_all(copy.parent().unwrap()).unwrap();
+        // While the binary is there, it's the one used.
+        assert_eq!(own_exe(), std::env::current_exe().ok());
+    }
 
     /// A server on the host's 127.0.0.1 (a free port) that answers each connection with what it read, uppercased,
     /// once it has `want` bytes.

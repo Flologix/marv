@@ -43,7 +43,8 @@ pub struct Converter {
 impl Converter {
     /// This binary's own `__html-convert` subcommand.
     pub fn current() -> Result<Self, ToolError> {
-        let program = std::env::current_exe().map_err(|e| ToolError(format!("Couldn't start the page converter: {e}.")))?;
+        let program = crate::relay::own_exe()
+            .ok_or_else(|| ToolError("Couldn't start the page converter: Marv's own program wasn't found.".into()))?;
         Ok(Self { program, args: vec!["__html-convert".into()], env: Vec::new() })
     }
 }
