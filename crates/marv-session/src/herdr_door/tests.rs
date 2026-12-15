@@ -387,3 +387,99 @@ async fn empty_optional_fields_count_as_not_sent() {
     let out = r.run(json!({"action": "read", "pane": ""})).await;
     assert!(out.result.output.contains("pane: required for action read"), "{}", out.result.output);
 }
+
+/// Waits up to 10 s for the fake's log to hold `line` (a held task is typed in the background).
+async fn logged(r: &Rig, line: &str) -> bool {
+    for _ in 0..100 {
+        if r.log().iter().any(|l| l == line) {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn a_worker_that_comes_up_blocked_holds_its_task_until_its_user_answers() {
+    let r = rig("blocked", 4, Decision::Yes);
+    super::fake::start_blocked(r.herdr.path());
+    let out = r.run(json!({"action": "spawn", "kind": "claude", "task": "add a done command"})).await;
+    // Not a failed spawn: the worker runs, asking its user something, and the model is told whose that is.
+    assert!(!out.result.is_error, "{}", out.result.output);
+    let text = &out.result.output;
+    assert!(text.contains("it's blocked") && text.contains("held"), "{text}");
+    assert!(text.contains("never answer it for them or change claude's settings or config files"), "{text}");
+    assert!(text.contains("action wait (pane w1:p5)"), "{text}");
+    assert_eq!(r.approver.asked().len(), 1, "the spawn's approval only");
+    assert!(!r.log().iter().any(|l| l.starts_with("pane send-text")), "nothing typed into a blocked agent: {:?}", r.log());
+    // The user answers it: the held task goes in, without a second approval of the same text.
+    super::fake::set_pane_state(r.herdr.path(), "w1:p5", "idle");
+    assert!(logged(&r, "pane send-text w1:p5 add a done command").await, "{:?}", r.log());
+    assert_eq!(r.approver.asked().len(), 1);
+    // The fake never starts working on it, like a Claude Code that took the task as a paste and swallowed its Enter
+    // (seen live): Enter is pressed once more, and only once.
+    let enters = || r.log().iter().filter(|l| *l == "pane send-keys w1:p5 enter").count();
+    for _ in 0..100 {
+        if enters() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(enters(), 2, "{:?}", r.log());
+}
+
+#[tokio::test]
+async fn wait_follows_a_worker_until_its_state_without_asking() {
+    let r = rig("wait", 4, Decision::Yes);
+    let spawned = r.run(json!({"action": "spawn", "kind": "claude", "task": "go"})).await;
+    assert!(!spawned.result.is_error, "{}", spawned.result.output);
+    let dir = r.herdr.path().to_path_buf();
+    super::fake::set_pane_state(&dir, "w1:p5", "working");
+    // Done a moment later: the default `until` (done or blocked) ends it then.
+    let later = dir.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        super::fake::set_pane_state(&later, "w1:p5", "done");
+    });
+    let asked = r.approver.asked().len();
+    let out = r.run(json!({"action": "wait", "pane": "w1:p5", "timeout_s": 10})).await;
+    assert!(!out.result.is_error, "{}", out.result.output);
+    assert!(out.result.output.starts_with("The agent in Herdr pane w1:p5 is done"), "{}", out.result.output);
+    assert_eq!(out.result.provenance, Provenance::Herdr);
+    assert_eq!(r.approver.asked().len(), asked, "a wait asks no one");
+    // Blocked says whose it is to answer.
+    super::fake::set_pane_state(&dir, "w1:p5", "blocked");
+    let out = r.run(json!({"action": "wait", "pane": "w1:p5", "timeout_s": 5})).await;
+    assert!(
+        out.result.output.contains("is blocked") && out.result.output.contains("answering it is theirs"),
+        "{}",
+        out.result.output
+    );
+    // A timeout says where it is now.
+    super::fake::set_pane_state(&dir, "w1:p5", "working");
+    let out = r.run(json!({"action": "wait", "pane": "w1:p5", "until": ["done"], "timeout_s": 1})).await;
+    assert!(
+        out.result.output.contains("is still working after") && out.result.output.contains("waited for done"),
+        "{}",
+        out.result.output
+    );
+    // A pane that's gone ends it at once, with Herdr's code.
+    let out = r.run(json!({"action": "wait", "pane": "w1:p9", "timeout_s": 5})).await;
+    assert!(out.result.is_error && out.result.output.contains("pane_not_found"), "{}", out.result.output);
+}
+
+#[tokio::test]
+async fn wait_takes_only_its_own_fields_and_a_bounded_timeout() {
+    let r = rig("wait-check", 4, Decision::No);
+    for (args, why) in [
+        (json!({"action": "wait"}), "pane: required"),
+        (json!({"action": "wait", "pane": "w1:p2", "timeout_s": 0}), "timeout_s: from 1 to 1800"),
+        (json!({"action": "wait", "pane": "w1:p2", "timeout_s": 4000}), "timeout_s: from 1 to 1800"),
+        (json!({"action": "read", "pane": "w1:p2", "until": ["done"]}), "only for action wait"),
+        (json!({"action": "wait", "pane": "w1:p2", "until": ["finished"]}), "finished"),
+    ] {
+        let out = r.run(args.clone()).await;
+        assert!(out.result.is_error && out.result.output.contains(why), "{args}: {}", out.result.output);
+    }
+}

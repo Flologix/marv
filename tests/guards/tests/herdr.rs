@@ -573,3 +573,40 @@ async fn a_prompt_in_a_tainted_conversation_asks_every_time_and_says_whose_words
     assert!(!asked[0].must_ask && asked[1].must_ask);
     assert_eq!(asked[1].preview.warning.as_deref(), Some(marv_session::herdr_door::OWN_WORDS));
 }
+
+/// A worker that came up blocked (asking its user something: Claude Code's folder trust in a new folder) gets nothing
+/// typed while it's blocked or working. Its held task, the text the person approved with the spawn and only that, goes
+/// in once it's idle or done, so nothing answers the worker's own question for its user.
+///
+/// Proven: made `HerdrDoor::hold_task` wait for "blocked" too → the task was typed into the blocked agent: failed.
+#[tokio::test]
+async fn a_blocked_workers_held_task_waits_until_its_user_answered() {
+    use marv_session::herdr_door::fake::{set_pane_state, start_blocked};
+    let (root, config, herdr) = (TempDir::new("herdr-hold"), TempDir::new("herdr-hold-cfg"), TempDir::new("herdr-hold-fake"));
+    start_blocked(herdr.path());
+    let model = Scripted::new(vec![
+        use_tools(vec![herdr_call("s1", json!({"action": "spawn", "kind": "claude", "task": "the approved task", "name": "w"}))]),
+        say("Done."),
+    ]);
+    let run = sdk_turn(root.path(), config.path(), model, |o| {
+        o.herdr = Some(fake_setup(herdr.path(), 4));
+        o.host_commands = true;
+        o.approve = Some(Recorder::new(Decision::Yes));
+    })
+    .await;
+    assert!(run.results[0].output.contains("it's blocked"), "{}", run.results[0].output);
+    let sends = || fake_herdr_log(herdr.path()).into_iter().filter(|l| l.starts_with("pane send-")).collect::<Vec<_>>();
+    assert!(sends().is_empty(), "typed into a blocked agent: {:?}", sends());
+    // Working (the user is answering, it's starting up): still nothing.
+    set_pane_state(herdr.path(), "w1:p5", "working");
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    assert!(sends().is_empty(), "typed into a working agent: {:?}", sends());
+    set_pane_state(herdr.path(), "w1:p5", "idle");
+    for _ in 0..100 {
+        if sends().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(sends(), ["pane send-text w1:p5 the approved task", "pane send-keys w1:p5 enter"]);
+}

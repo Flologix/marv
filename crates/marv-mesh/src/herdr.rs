@@ -548,6 +548,12 @@ impl HerdrAdapter {
         Ok(format!("Typed into Herdr pane {pane} and pressed Enter."))
     }
 
+    /// Presses Enter in a pane again: for a prompt `send_text` typed that its agent didn't take (an agent that only
+    /// just came up can treat the text as a paste and swallow its Enter).
+    pub async fn press_enter(&self, pane: &str) -> crate::Result<()> {
+        self.run(&["pane", "send-keys", pane, "enter"]).await.map(|_| ())
+    }
+
     /// `herdr.pane.<pane>.status`: the pane's agent and state as JSON, with its last `lines` lines when asked.
     pub async fn status(&self, pane: &str, lines: Option<u64>) -> crate::Result<String> {
         let target = self.pane(pane).await?;
@@ -603,8 +609,8 @@ impl Place {
 /// How long a spawned Marv gets to show its prompt (its splash, setup, a resume) before the door gives up on typing
 /// its task (#74).
 pub const READY_TIMEOUT: Duration = Duration::from_secs(60);
-/// How often the door looks at a starting pane.
-const READY_POLL: Duration = Duration::from_millis(500);
+/// How often the door looks at a starting pane, or a worker it waits on.
+pub const READY_POLL: Duration = Duration::from_millis(500);
 
 /// An id Herdr handed back (`w1`, `w1:t2`, `w1:p3`): opaque, but only ever these characters, so it's Marv's to show
 /// and pass on, never text another program chose.
@@ -696,20 +702,38 @@ impl HerdrAdapter {
         timeout: Duration,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> bool {
+        self.wait_state(pane, Some(agent), &["idle", "done"], timeout, cancel).await.is_ok_and(|s| s.is_some())
+    }
+
+    /// Waits until the pane's agent (`agent`, when given) is in one of `states` (Herdr's: idle, working, blocked,
+    /// done), at most `timeout`, looking every [`READY_POLL`]: the state it found, or None at the timeout or when
+    /// `cancel` fired. A zero `timeout` looks once. An error when the pane is gone (`pane_not_found`): nothing to wait
+    /// for any more.
+    pub async fn wait_state(
+        &self,
+        pane: &str,
+        agent: Option<&str>,
+        states: &[&str],
+        timeout: Duration,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> crate::Result<Option<String>> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            if let Ok(p) = self.pane(pane).await
-                && p.agent.as_deref() == Some(agent)
-                && matches!(p.status.as_deref(), Some("idle" | "done"))
-            {
-                return true;
+            match self.pane(pane).await {
+                Ok(p) if agent.is_none_or(|a| p.agent.as_deref() == Some(a)) => {
+                    if let Some(state) = p.status.filter(|s| states.contains(&s.as_str())) {
+                        return Ok(Some(state));
+                    }
+                }
+                Err(e) if pane_not_found(&e) => return Err(e),
+                _ => {}
             }
             if tokio::time::Instant::now() >= deadline {
-                return false;
+                return Ok(None);
             }
             tokio::select! {
                 _ = tokio::time::sleep(READY_POLL) => {}
-                _ = cancel.cancelled() => return false,
+                _ = cancel.cancelled() => return Ok(None),
             }
         }
     }
