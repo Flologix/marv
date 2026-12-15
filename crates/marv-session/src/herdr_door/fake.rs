@@ -27,6 +27,11 @@ pub fn set_pane_state(dir: &Path, pane: &str, state: &str) {
     std::fs::write(dir.join(format!("state-{pane}")), format!("{state}\n")).unwrap();
 }
 
+/// From now on an agent `agent start` starts comes up blocked (asking its user something), and the start fails.
+pub fn start_blocked(dir: &Path) {
+    std::fs::write(dir.join("start-blocked"), "").unwrap();
+}
+
 /// Closes a pane behind Marv's back (the user closed it, its program exited): Herdr no longer has it.
 pub fn close_pane_outside(dir: &Path, pane: &str) {
     let _ = std::fs::remove_file(dir.join(format!("opened-{pane}")));

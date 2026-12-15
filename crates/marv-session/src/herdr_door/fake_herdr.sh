@@ -4,7 +4,8 @@
 # `agent-<pane>` (what runs in a pane the door opened: `pane run` of a command naming marv starts a Marv there,
 # `agent start --kind K` a K). Pane w1:p1 is the caller's own Marv; w1:p2 a Claude Code whose name and output carry
 # terminal escapes and a fence's closing tag. `state-<pane>` overrides an opened pane's agent state (idle by default);
-# a pane whose `opened-<pane>` file is gone is gone (pane_not_found), as when the user closed it.
+# a pane whose `opened-<pane>` file is gone is gone (pane_not_found), as when the user closed it. With `start-blocked`
+# in the folder, `agent start` leaves its agent blocked and fails.
 dir=$(dirname "$0")
 [ "$1" = --ready ] && exit 0
 printf '%s\n' "$*" >> "$dir/log"
@@ -45,7 +46,13 @@ case "$1 $2" in
   'pane run')
     case "$4" in *marv*) echo marv > "$dir/agent-$3" ;; esac
     printf '{"result":{}}\n' ;;
-  'agent start') echo "$5" > "$dir/agent-$7"; printf '{"result":{}}\n' ;;
+  'agent start')
+    echo "$5" > "$dir/agent-$7"
+    # `start-blocked`: the agent comes up asking its user something (Claude Code's folder trust), so Herdr reports
+    # it blocked and `agent start`, which waits for it to be ready for input, fails.
+    if [ -f "$dir/start-blocked" ]; then echo blocked > "$dir/state-$7"
+      printf '{"error":{"code":"agent_not_ready","message":"agent did not become ready"}}\n'; exit 1; fi
+    printf '{"result":{}}\n' ;;
   'pane close')
     if [ -f "$dir/opened-$3" ]; then rm -f "$dir/agent-$3" "$dir/opened-$3"; printf '{"result":{}}\n'; else
       printf '{"error":{"code":"pane_not_found","message":"pane %s not found"}}\n' "$3"; exit 1; fi ;;
