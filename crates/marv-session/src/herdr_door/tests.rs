@@ -416,6 +416,17 @@ async fn a_worker_that_comes_up_blocked_holds_its_task_until_its_user_answers() 
     super::fake::set_pane_state(r.herdr.path(), "w1:p5", "idle");
     assert!(logged(&r, "pane send-text w1:p5 add a done command").await, "{:?}", r.log());
     assert_eq!(r.approver.asked().len(), 1);
+    // The fake never starts working on it, like a Claude Code that took the task as a paste and swallowed its Enter
+    // (seen live): Enter is pressed once more, and only once.
+    let enters = || r.log().iter().filter(|l| *l == "pane send-keys w1:p5 enter").count();
+    for _ in 0..100 {
+        if enters() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(enters(), 2, "{:?}", r.log());
 }
 
 #[tokio::test]

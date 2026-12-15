@@ -317,6 +317,11 @@ pub const DEFAULT_WAIT_S: u64 = 300;
 pub const MAX_WAIT_S: u64 = 1800;
 /// How long a blocked worker's held task waits for it to be idle before it's dropped (the model is told).
 pub const HOLD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+/// After a held worker turns idle, before its task is typed: Claude Code calls itself idle the moment its folder is
+/// trusted, while its screen is still coming up, and took the task as a paste and swallowed its Enter (seen live).
+pub const HOLD_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long a typed held task has to start the worker before Enter is pressed once more.
+pub const HOLD_CONFIRM: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// A worker's name, as Herdr names agents: `[a-z][a-z0-9_-]{0,31}`.
 fn valid_name(name: &str) -> bool {
@@ -485,7 +490,12 @@ impl HerdrDoor {
         tokio::spawn(async move {
             let never = tokio_util::sync::CancellationToken::new();
             if let Ok(Some(_)) = adapter.wait_state(&pane, Some(&kind), &["idle", "done"], HOLD_TIMEOUT, &never).await {
-                let _ = adapter.send_text(&pane, &task).await;
+                tokio::time::sleep(HOLD_SETTLE).await;
+                if adapter.send_text(&pane, &task).await.is_ok()
+                    && let Ok(None) = adapter.wait_state(&pane, Some(&kind), &["working", "blocked"], HOLD_CONFIRM, &never).await
+                {
+                    let _ = adapter.press_enter(&pane).await;
+                }
             }
         });
     }

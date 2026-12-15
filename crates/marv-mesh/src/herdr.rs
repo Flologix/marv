@@ -548,6 +548,12 @@ impl HerdrAdapter {
         Ok(format!("Typed into Herdr pane {pane} and pressed Enter."))
     }
 
+    /// Presses Enter in a pane again: for a prompt `send_text` typed that its agent didn't take (an agent that only
+    /// just came up can treat the text as a paste and swallow its Enter).
+    pub async fn press_enter(&self, pane: &str) -> crate::Result<()> {
+        self.run(&["pane", "send-keys", pane, "enter"]).await.map(|_| ())
+    }
+
     /// `herdr.pane.<pane>.status`: the pane's agent and state as JSON, with its last `lines` lines when asked.
     pub async fn status(&self, pane: &str, lines: Option<u64>) -> crate::Result<String> {
         let target = self.pane(pane).await?;
