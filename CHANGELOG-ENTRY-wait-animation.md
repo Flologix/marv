@@ -1,0 +1,2 @@
+### Added
+- **Something to watch while Marv thinks.** Before a reply starts, Marv's saucer flies through an asteroid field above the waiting line and zaps space rocks, the "Thinking…" label turns over Marv's own words ("Plotting a course…", "Dodging asteroids…") with a highlight sweeping across it. It hides on narrow terminals and once the reply's text arrives; `MARV_WAIT_ANIMATION=off` turns it off.
