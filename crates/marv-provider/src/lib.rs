@@ -221,15 +221,20 @@ impl ReasoningEffort {
     }
 }
 
-/// The effort to send `model`: the highest level it takes at or below `requested` (the default is `max`: as high as
-/// each model goes), else its lowest; `high` when its levels aren't known, which nearly every reasoning model takes
-/// (sending one it doesn't take can get the request refused). DeepSeek V4.1 Flash takes max, high and low, not the
-/// old default medium.
+/// The effort to send `model`: `requested` if it takes it, else the nearest level it does take, the higher on a tie,
+/// but `max` only when asked for (the costly one: xhigh stays high on a model without xhigh, as Anthropic's 4.6 map);
+/// `high` at most when its levels aren't known, which nearly every reasoning model takes (sending one it doesn't take
+/// can get the request refused). 0.20.0: the nearest, not the highest at or below, since the default became medium
+/// and DeepSeek V4.1 Flash takes max, high and low: medium now reaches it as high, not low.
 pub fn effort_for_model(requested: Option<ReasoningEffort>, efforts: Option<&[ReasoningEffort]>) -> Option<ReasoningEffort> {
     let requested = requested?;
     match efforts {
         Some(levels) if !levels.is_empty() => {
-            Some(levels.iter().copied().filter(|&l| l <= requested).max().unwrap_or_else(|| levels[0]))
+            let distance = |l: ReasoningEffort| (l as i32 - requested as i32).abs();
+            let below_max = levels.iter().any(|&l| l != ReasoningEffort::Max);
+            let allowed = |l: &ReasoningEffort| requested == ReasoningEffort::Max || *l != ReasoningEffort::Max || !below_max;
+            // Nearest first; on a tie, the higher level.
+            levels.iter().copied().filter(allowed).min_by_key(|&l| (distance(l), std::cmp::Reverse(l)))
         }
         _ => Some(requested.min(ReasoningEffort::High)),
     }
@@ -608,10 +613,12 @@ mod tests {
         use ReasoningEffort::{High, Low, Max, Medium, Xhigh};
         let deepseek = [Low, High, Max];
         assert_eq!(effort_for_model(Some(Max), Some(&deepseek)), Some(Max));
-        assert_eq!(effort_for_model(Some(Medium), Some(&deepseek)), Some(Low), "the highest it takes at or below");
-        assert_eq!(effort_for_model(Some(Xhigh), Some(&deepseek)), Some(High));
+        assert_eq!(effort_for_model(Some(Medium), Some(&deepseek)), Some(High), "the nearest, the higher on a tie");
+        assert_eq!(effort_for_model(Some(Xhigh), Some(&deepseek)), Some(High), "max only when asked for");
+        assert_eq!(effort_for_model(Some(Low), Some(&[Max])), Some(Max), "unless it's all the model takes");
+        assert_eq!(effort_for_model(Some(Medium), Some(&[Low, Medium, High])), Some(Medium), "taken as it is");
         assert_eq!(effort_for_model(Some(Max), Some(&[Low, High])), Some(High), "where max isn't offered");
-        assert_eq!(effort_for_model(Some(ReasoningEffort::Minimal), Some(&deepseek)), Some(Low), "else its lowest");
+        assert_eq!(effort_for_model(Some(ReasoningEffort::Minimal), Some(&deepseek)), Some(Low), "its lowest");
         assert_eq!(effort_for_model(Some(Max), None), Some(High), "levels unknown: high");
         assert_eq!(effort_for_model(Some(Low), None), Some(Low));
         assert_eq!(effort_for_model(None, Some(&deepseek)), None);
