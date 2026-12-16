@@ -1,6 +1,6 @@
-//! The wait scene (marv-rs, not in Marv): while a reply is awaited, Marv's saucer flies through an asteroid field
-//! above the waiting line, zapping the rocks in its lane; and the waiting line's default label turns over Marv's own
-//! words, with a highlight sweeping across it.
+//! The wait scene (marv-rs, not in Marv): while a reply is awaited, a flying saucer (a gold cap on a teal disc) flies
+//! through an asteroid field under the waiting line, in place of the model's reasoning, zapping the rocks in its
+//! lane; and the waiting line's default label turns over Marv's own words, with a highlight sweeping across it.
 //!
 //! - **A pure function of the time waited.** Every rock, star, beam and burst is placed by the frame number
 //!   (`waited / SPINNER_MS`), so the scene keeps no state, needs no timer of its own (the spinner's deadline already
@@ -44,8 +44,8 @@ pub const WORDS: [&str; 12] = [
     "Almost in orbit…",
 ];
 
-/// Marv's saucer, from the martian's blocks: a dome, two eyes and its feet. Every row is [`SHIP_W`] wide.
-const SHIP: [&str; HEIGHT] = ["  ▄██▄  ", "▄█▀██▀█▄", " ▀ ▀▀ ▀ "];
+/// A flying saucer: a cap on top, a wide disc, its rim underneath. Every row is [`SHIP_W`] wide.
+const SHIP: [&str; HEIGHT] = ["   ▄▄   ", "▄▄████▄▄", " ▀▀▀▀▀▀ "];
 const SHIP_W: usize = 8;
 /// The row the saucer fires along, and the rocks it can hit fly in.
 const LANE: usize = 1;
@@ -126,7 +126,7 @@ pub fn render(waited: Duration, width: u16) -> Vec<Line<'static>> {
             put(&mut grid, row, x, if (j + row) % 3 == 0 { '·' } else { '.' }, dim);
         }
     }
-    // Rocks off Marv's lane drift past at half speed, behind the saucer.
+    // Rocks off the saucer's lane drift past at half speed, behind the saucer.
     for (row, phase, look) in [(0, 5, 'o'), (2, 31, 'O'), (0, 52, '@')] {
         let travel = w + 8;
         let x = w as isize - 1 - ((f / 2 + phase) % travel) as isize;
@@ -134,7 +134,7 @@ pub fn render(waited: Duration, width: u16) -> Vec<Line<'static>> {
             put(&mut grid, row, x as usize, look, rock);
         }
     }
-    // Rocks in Marv's lane: the beam reaches out as one closes in, then a burst where it's hit.
+    // Rocks in the saucer's lane: the beam reaches out as one closes in, then a burst where it's hit.
     let span = w.saturating_sub(SHIP_W + 6).max(1);
     let targets = [
         Target { period: w + 14, phase: 0, hit: SHIP_W + 6 + span / 2, look: '@' },
@@ -175,11 +175,13 @@ pub fn render(waited: Duration, width: u16) -> Vec<Line<'static>> {
             put(&mut grid, 0, start + i, c, dim);
         }
     }
-    let ship = Style::new().fg(theme::ACCENT);
+    // The cap in gold over the teal disc, so it reads as a saucer.
+    let (cap, disc) = (Style::new().fg(theme::GRADIENT[5]), Style::new().fg(theme::ACCENT));
     grid.into_iter()
         .zip(SHIP)
-        .map(|(row, saucer)| {
-            let mut spans = vec![Span::raw(" "), Span::styled(saucer, ship)];
+        .enumerate()
+        .map(|(i, (row, saucer))| {
+            let mut spans = vec![Span::raw(" "), Span::styled(saucer, if i == 0 { cap } else { disc })];
             spans.extend(row.into_iter().skip(SHIP_W).map(|(c, style)| Span::styled(c.to_string(), style)));
             Line::from(spans)
         })
@@ -199,7 +201,7 @@ mod tests {
     }
 
     #[test]
-    fn the_scene_is_three_rows_never_wider_than_the_terminal_with_marvs_saucer_on_the_left() {
+    fn the_scene_is_three_rows_never_wider_than_the_terminal_with_the_saucer_on_the_left() {
         for width in [MIN_WIDTH, 80, 200] {
             for f in 0..400 {
                 let rows = text(&render(at(f), width));
@@ -219,7 +221,7 @@ mod tests {
     }
 
     #[test]
-    fn rocks_in_marvs_lane_get_a_beam_then_a_burst_and_the_tally_counts_them() {
+    fn rocks_in_the_saucers_lane_get_a_beam_then_a_burst_and_the_tally_counts_them() {
         let frames: Vec<Vec<String>> = (0..300).map(|f| text(&render(at(f), 90))).collect();
         assert!(frames.iter().any(|rows| rows[LANE].contains('─')), "a beam");
         assert!(frames.iter().any(|rows| rows[LANE].contains('*')), "a burst");
@@ -245,6 +247,14 @@ mod tests {
             let lit: usize = spans.iter().filter(|s| s.style.fg == Some(theme::ACCENT)).map(|s| s.content.chars().count()).sum();
             assert!(lit <= 3, "{f}: {lit}");
         }
+    }
+
+    #[test]
+    fn the_cap_is_gold_and_the_disc_teal() {
+        let lines = render(at(3), 80);
+        assert_eq!(lines[0].spans[1].style.fg, Some(theme::GRADIENT[5]));
+        assert_eq!(lines[1].spans[1].style.fg, Some(theme::ACCENT));
+        assert_eq!(lines[2].spans[1].style.fg, Some(theme::ACCENT));
     }
 
     #[test]
