@@ -118,6 +118,7 @@ use crate::ui::splash::Splash;
 use crate::ui::status_bar::{self, StatusBar};
 use crate::ui::thinking_view::{self, DraftView, ThinkingView};
 use crate::ui::transcript::{self, Transcript, TranscriptItem};
+use crate::ui::voyage;
 use crate::view::{
     AgentProgress, ApprovalId, ApprovalRequest, CommandInfo, CompactOutcome, Decision, EmptyNext, Message, PlanItem, RadioView,
     Role, SessionPort, SetupStart, StatusInfo, ToolState, ToolStatus, Totals, TurnEndReason, TurnStatus, UiEvent, WelcomeInfo,
@@ -2283,6 +2284,9 @@ impl App {
         let Some(streaming) = &self.streaming else {
             self.waiting = self.busy_label.as_ref().map(|label| self.waiting_since(label.clone(), now));
             if let Some((label, since)) = &self.waiting {
+                if voyage::enabled(width) {
+                    lines.extend(voyage::render(now.saturating_duration_since(*since), width));
+                }
                 lines.extend(ThinkingView { since: *since, label: label.clone(), code: false }.render("", None, now, width));
             }
             return lines;
@@ -2310,7 +2314,13 @@ impl App {
             let view = ThinkingView { since: *since, label: label.clone(), code: false };
             match &self.draft {
                 Some(draft) => lines.extend(DraftView::render(&view, &draft.name, &draft.args, now, width)),
-                None => lines.extend(view.render(&self.thinking, None, now, width)),
+                None => {
+                    // The wait scene only before the reply's text: the text is what the user waits for.
+                    if streaming.is_empty() && voyage::enabled(width) {
+                        lines.extend(voyage::render(now.saturating_duration_since(*since), width));
+                    }
+                    lines.extend(view.render(&self.thinking, None, now, width));
+                }
             }
         }
         lines
