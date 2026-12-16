@@ -319,10 +319,13 @@ impl SessionBuilder {
 
 /// Why yolo isn't allowed in `root`, or `None` (the SDK's `noYolo`).
 pub fn no_yolo_reason(root: &Path, home: &Path) -> Option<String> {
-    if !home_or_above(root, home) {
+    // 0.20.0: the home folder itself takes yolo; there it runs only plain file changes (no dotfiles, no folder on PATH:
+    // `marv_tools::registry::home_file_write_asks_in_yolo`). Above it (`/home`, `/`) every user's files are in reach.
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    if !home_or_above(root, home) || real(root) == real(home) {
         return None;
     }
-    let where_ = if root == Path::new("/") { "the root of the file system" } else { "your home folder (or above it)" };
+    let where_ = if root == Path::new("/") { "the root of the file system" } else { "above your home folder" };
     Some(format!(
         "cwd {} is {where_}: with yolo on, Marv would change files there without asking, dotfiles included. Use a project folder, or pass yolo: false (then every change goes to your approver, or is refused without one). There, sandboxed commands see the home read-only, with Marv's config, credentials and agent sockets hidden.",
         root.display()
@@ -552,9 +555,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn yolo_is_refused_at_home_and_above() {
+    fn yolo_is_refused_above_home_but_not_in_it() {
         let home = Path::new("/nonexistent/me");
-        assert!(no_yolo_reason(home, home).unwrap().contains("your home folder (or above it)"));
+        // 0.20.0: the home folder takes yolo (plain files only: `registry::home_file_write_asks_in_yolo`).
+        assert!(no_yolo_reason(home, home).is_none());
+        assert!(no_yolo_reason(Path::new("/nonexistent"), home).unwrap().contains("above your home folder"));
         assert!(no_yolo_reason(Path::new("/"), home).unwrap().contains("the root of the file system"));
         assert!(no_yolo_reason(Path::new("/nonexistent/me/project"), home).is_none());
     }

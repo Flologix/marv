@@ -218,11 +218,18 @@ async fn apply_patch_in_the_home_folder_dotfiles_and_hooks_ask_even_in_yolo() {
     }
     assert_eq!(home.read(".bashrc").as_deref(), Some("# rc\n"));
     assert!(!h.join(".profile").exists() && !h.join(".config/autostart").exists());
-    // An ordinary file of the home is asked too, `once`.
+    // 0.20.0: an ordinary file of the home runs on yolo, unasked (the dotfiles and hooks above still ask)...
     let approver = Recorder::new(Decision::No);
     let ctx = context(approver.clone());
     marv_guards::have_read(&ctx, &["notes.txt"]);
     let out = run_tool(&call("apply_patch", patch("*** Update File: notes.txt\n-x\n+y")), &ctx, &tools()).await;
+    assert!(!out.result.declined && approver.requests().is_empty(), "{}", out.result.output);
+    assert_eq!(home.read("notes.txt").as_deref(), Some("y\n"));
+    // ...and without yolo it is asked, `once`.
+    let approver = Recorder::new(Decision::No);
+    let ctx = ToolContext { yolo: false, ..context(approver.clone()) };
+    marv_guards::have_read(&ctx, &["notes.txt"]);
+    let out = run_tool(&call("apply_patch", patch("*** Update File: notes.txt\n-y\n+z")), &ctx, &tools()).await;
     assert!(out.result.declined, "{}", out.result.output);
     let asked = approver.requests();
     assert!(asked.len() == 1 && asked[0].once && asked[0].protected.is_none(), "{asked:?}");

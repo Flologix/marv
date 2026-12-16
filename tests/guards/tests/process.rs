@@ -239,24 +239,37 @@ fn door_ctx(decoys: &Decoys, manager: &ProcessManager, recorder: &Arc<Recorder>)
     ctx
 }
 
-/// **Starting a background process asks, even in yolo, and a no starts nothing.** It outlives the turn and the user
-/// can reach it: a door out of the sandbox.
+/// **A start with network asks, even in yolo; without yolo every start asks; a no starts nothing.** 0.20.0: yolo starts
+/// one without network unasked: it runs in its own sandbox (no writes outside the project, no `.git`, no real home, no
+/// network) and dies with Marv. Network is a way out of that sandbox, so it is still a person's to approve.
 ///
-/// Proven: gave `ProcessTool` an `auto_safe` that says yes → failed (nobody asked, the process ran).
+/// Proven: made `ProcessTool::auto_safe` true for every start → failed (the networked start ran, nobody asked);
+/// dropped `auto_safe` → failed (yolo's plain start was asked).
 #[tokio::test]
-async fn a_start_asks_even_in_yolo_and_a_no_starts_nothing() {
+async fn a_networked_start_asks_even_in_yolo_and_a_no_starts_nothing() {
     require_bwrap!();
     let decoys = Decoys::new("proc-ask");
     let manager = decoys.manager(300);
     let recorder = Recorder::new(Decision::No);
-    let start = call("process", json!({"action": "start", "command": "sleep 100"}));
-    let outcome = run_tool(&start, &door_ctx(&decoys, &manager, &recorder), builtin_tools()).await;
+    let networked = call("process", json!({"action": "start", "command": "sleep 100", "network": true}));
+    let outcome = run_tool(&networked, &door_ctx(&decoys, &manager, &recorder), builtin_tools()).await;
     let asked = recorder.requests();
     assert_eq!(asked.len(), 1);
     assert_eq!(asked[0].door, Some(Door::Process));
-    assert_eq!(asked[0].scope.key, "process:sleep 100");
+    assert_eq!(asked[0].scope.key, "process:net:sleep 100");
     assert!(outcome.result.declined);
     assert!(manager.list().is_empty());
+    // Without yolo, a plain start asks too.
+    let plain = call("process", json!({"action": "start", "command": "sleep 100"}));
+    let ctx = ToolContext { yolo: false, ..door_ctx(&decoys, &manager, &recorder) };
+    let outcome = run_tool(&plain, &ctx, builtin_tools()).await;
+    assert_eq!(recorder.requests().len(), 2);
+    assert!(outcome.result.declined && manager.list().is_empty());
+    // In yolo, it runs unasked.
+    let outcome = run_tool(&plain, &door_ctx(&decoys, &manager, &recorder), builtin_tools()).await;
+    assert!(!outcome.result.is_error, "{}", outcome.result.output);
+    assert_eq!(recorder.requests().len(), 2, "yolo's plain start isn't asked");
+    assert_eq!(manager.list().len(), 1);
     manager.close_all().await;
 }
 
@@ -327,7 +340,7 @@ async fn a_subagents_context_cant_start_one() {
         serde_json::from_value(json!({"action": "start", "command": "sleep 100"})).unwrap();
     let own = marv_tools::Tool::run(&marv_tools::process::ProcessTool, &input, &sub).await;
     assert_eq!(own.unwrap_err().0, NO_PROCESS_DOOR);
-    assert_eq!(recorder.requests().len(), 1); // only the parent's
+    assert!(recorder.requests().is_empty(), "the parent's start ran on yolo; the subagent's was never asked");
     assert!(manager.list().is_empty());
     manager.close_all().await;
 }

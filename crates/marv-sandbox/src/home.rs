@@ -214,6 +214,34 @@ pub fn home_subfolder(root: &Path, home: &Path, absolute: &Path, path: &str) -> 
     (!on_path).then_some(real)
 }
 
+/// In a home-folder project, whether a file the edit tools would change is a plain one that yolo may change unasked
+/// (0.20.0): under the home, under no hidden entry at any level (the dotfiles and git hooks are protected paths anyway),
+/// not led elsewhere by a symlink, and in no folder that is on `path` (a script written there would run as a command).
+pub fn home_plain_file(root: &Path, home: &Path, absolute: &Path, path: &str) -> bool {
+    if !home_project(root, home) {
+        return false;
+    }
+    let Ok(real_home) = std::fs::canonicalize(home) else { return false };
+    let visible = |base: &Path, file: &Path| -> Option<PathBuf> {
+        let rest = file.strip_prefix(base).ok()?;
+        let plain =
+            rest.components().count() >= 1 && rest.components().all(|p| !p.as_os_str().to_string_lossy().starts_with('.'));
+        plain.then(|| rest.to_path_buf())
+    };
+    let Some(lexical) = visible(&crate::paths::normalize(home), absolute) else { return false };
+    let Some(real) = crate::paths::real_with_missing(absolute).ok().and_then(|r| visible(&real_home, &r)) else {
+        return false;
+    };
+    if lexical != real {
+        return false;
+    }
+    let file = real_home.join(&real);
+    !std::env::split_paths(path).any(|entry| {
+        let entry = std::fs::canonicalize(&entry).unwrap_or(entry);
+        !entry.as_os_str().is_empty() && file.starts_with(&entry)
+    })
+}
+
 /// Whether `outer` is `inner` or a parent of it.
 pub(crate) fn contains(outer: &Path, inner: &Path) -> bool {
     inner.starts_with(outer)
@@ -267,6 +295,25 @@ pub fn credential_masks(file: &Path, mounts: &[PathBuf], fs: &dyn FsProbe) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plain_home_file_is_visible_not_on_path_and_not_behind_a_symlink() {
+        let dir = crate::paths::test_dir::TempDir::new("home-plain");
+        let home = dir.0.join("home");
+        for d in ["notes", "bin", "tools/bin", ".config/autostart", "elsewhere"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        std::os::unix::fs::symlink(home.join(".config"), home.join("cfg")).unwrap();
+        let path = format!("/usr/bin:{}:{}", home.join("bin").display(), home.join("tools/bin").display());
+        let plain = |rel: &str| home_plain_file(&home, &home, &home.join(rel), &path);
+        assert!(plain("notes.md") && plain("notes/today.md") && plain("site/new/index.html"));
+        assert!(plain("tools/setup.sh"), "next to a folder on PATH, not in it");
+        assert!(!plain(".bashrc") && !plain(".config/autostart/x.desktop") && !plain("notes/.hidden"), "hidden");
+        assert!(!plain("bin/tool") && !plain("tools/bin/run"), "on PATH");
+        assert!(!plain("cfg/autostart/x.desktop"), "a symlink into a hidden folder");
+        // Only in a home-folder project.
+        assert!(!home_plain_file(&home.join("notes"), &home, &home.join("notes/a.md"), &path));
+    }
 
     #[test]
     fn hidden_path_folders_are_the_ones_no_toolchain_shows() {
