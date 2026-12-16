@@ -6,6 +6,28 @@ What counts as Marv's public API: the `marv` command's flags, subcommands and sl
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-16
+
+An agent that keeps working and shows it: no stops to ask whether to continue, fewer approvals with yolo on, medium reasoning by default, and a saucer that flies under the status line for the whole turn.
+
+### Added
+
+- **Marv waits on its Herdr workers instead of sleeping.** The `herdr` tool's new `wait` action returns as soon as a worker you spawned is done or blocked (or any state you ask for), with a timeout, so Marv tells you the moment Claude Code or another worker finishes.
+- **Something to watch while Marv works.** From the moment you send a message until the turn ends, a flying saucer (a gold cap on a teal disc) flies through an asteroid field under the status line and zaps space rocks, on one timer for the whole turn. The status line says what's happening: "Running a command…", "Running the tests…", "Reading the code…", "Writing the reply…", so a long command no longer looks stuck. While the model thinks, the label turns over Marv's own words ("Plotting a course…", "Dodging asteroids…") with a highlight sweeping across it, and the saucer takes the place of the model's raw reasoning, which used to stream there in grey (the token count still shows progress). On narrow terminals, or with `MARV_WAIT_ANIMATION=off`, the reasoning preview is shown as before.
+
+### Changed
+
+- **Marv keeps going.** The step limit is off by default: Marv no longer stops every 25 steps to ask whether to continue, and `marv -p` no longer ends a long run with exit 2 when no one can answer. It still stops when the work is done, when you press Esc, or when a loop guard catches a model going in circles. `/steps 40` or `maxSteps` in the config turns the question back on.
+- **No compaction at 100k tokens.** Marv compacts only at 85% of the model's context window, so a model with a 1M-token window keeps the whole conversation instead of a summary at a tenth of it. `compactTokens` in the config still compacts sooner. Long sessions resend more tokens per step (mostly from the prompt cache).
+- **Reasoning effort defaults to medium** (it was max). On everyday coding tasks max took 5–8 times as long and cost 4–10 times as much for the same results: three graded tasks on Claude Haiku 5.5 all passed at both levels. Claude Code ran the same model at medium. Set `reasoningEffort` in the config (or use `/think`) to raise it.
+- **A level a model doesn't take goes to the nearest one it does, the higher on a tie, but max only when you ask for max** (it went to the highest at or below). DeepSeek V4.1 Flash, which takes low, high and max, gets high for medium, not low.
+- **Yolo asks only about what's critical.** With yolo on, a background server or watcher without network starts without asking (it runs in its own sandbox and dies with Marv), and a session started in your home folder now takes yolo: ordinary file changes there run unasked. Still asked, yolo or not: dotfiles and other hidden entries, git hooks, `.git`, `.env*`, files in a folder on your `PATH` (anything there could run as you), a process with network, network and web calls after the conversation read outside content, commands outside the sandbox, and Herdr spawns. Yolo is still refused above your home folder (`/home`, `/`).
+
+### Fixed
+
+- **Spawning Claude Code in a new folder no longer loses the task.** Claude Code asks whether to trust a folder the first time; the spawn used to fail with "exit status: 1" and drop the task. Now Marv tells you the worker is waiting on you (which pane, what it asks), holds the task you approved, and types it in once you've answered (pressing Enter again if Claude Code, still starting up, swallowed the first), without asking you to approve it again. It never answers the worker's question for you or changes its settings.
+- **Updating Marv while a session is open no longer breaks `process` and `browser`.** After `npm install -g` replaced Marv's binary, every background process and browser call in the open session failed with "Can't find source path … (deleted)". Marv now uses a private copy of the binary it is running.
+
 ## [0.19.0] - 2026-12-14
 
 An agent you can trust at a glance: honest reports, recommended choices, replies written for people who skim, and a TUI that keeps what needs you in view.
