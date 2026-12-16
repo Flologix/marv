@@ -953,12 +953,8 @@ fn config_text(ctx: &CommandContext) -> String {
         format!(
             "Reasoning: {}{} (reasoningEffort in the config file)",
             c.reasoning_effort.map_or("the model's default", |e| e.as_str()),
-            // Fitted per model (`marv_provider::effort_for_model`): the highest level the model takes up to this.
-            if c.reasoning_effort.is_some_and(|e| e > marv_provider::ReasoningEffort::High) {
-                ", or the highest the model takes"
-            } else {
-                ""
-            }
+            // Fitted per model (`marv_provider::effort_for_model`): the nearest level the model takes.
+            if c.reasoning_effort.is_some() { ", or the nearest the model takes" } else { "" }
         ),
         format!("Sandbox:   {}", sandbox_status(c, ctx.sandbox_available, &[])),
         format!("Yolo:      {} (/yolo)", if c.yolo { "on" } else { "off" }),
@@ -1783,7 +1779,7 @@ mod tests {
             assert!(text.contains("Radio:     off (/radio)"), "{text}");
             assert!(text.contains("Compact:   at 85% of the window"), "{text}");
             assert!(
-                text.contains("Reasoning: max, or the highest the model takes (reasoningEffort in the config file)"),
+                text.contains("Reasoning: medium, or the nearest the model takes (reasoningEffort in the config file)"),
                 "{text}"
             );
         });
