@@ -289,6 +289,8 @@ fn system_message(text: String, is_error: bool) -> Message {
 
 /// What one turn keeps between its events (the locals of Marv's `send()`).
 struct Turn {
+    /// When the person sent it: the waiting line's clock and the wait scene run from here to the turn's end (marv-rs).
+    started: Instant,
     /// The reply streaming in and any reasoning before it: they reach the screen in batches.
     reply: String,
     thought: String,
@@ -315,6 +317,7 @@ struct Turn {
 impl Turn {
     fn new(now: Instant) -> Self {
         Self {
+            started: now,
             reply: String::new(),
             thought: String::new(),
             step_started: now,
@@ -372,6 +375,8 @@ pub struct App {
     draft: Option<Draft>,
     flush_at: Option<Instant>,
     tools_running: usize,
+    /// The latest tool still running, by name: what the waiting line says while tools run.
+    running_tool: Option<String>,
     agents_running: usize,
     /// "Send now" messages sent into the running turn and not in it yet (the status bar counts them).
     sending: usize,
@@ -484,6 +489,7 @@ impl App {
             draft: None,
             flush_at: None,
             tools_running: 0,
+            running_tool: None,
             agents_running: 0,
             sending: 0,
             queued: Vec::new(),
@@ -1200,6 +1206,7 @@ impl App {
                 self.note_thought(now);
                 t = self.turn.take().expect("put back above");
                 self.tools_running += 1;
+                self.running_tool = Some(name.clone());
                 let agent = name == "agent";
                 if agent {
                     self.agents_running += 1;
@@ -1237,6 +1244,9 @@ impl App {
                     self.dirty = true;
                 }
                 self.tools_running = self.tools_running.saturating_sub(1);
+                if self.tools_running == 0 {
+                    self.running_tool = None;
+                }
                 if name == "agent" {
                     self.agents_running = self.agents_running.saturating_sub(1);
                 }
@@ -1351,6 +1361,7 @@ impl App {
         self.waiting_for = None;
         self.compacting = false;
         self.tools_running = 0;
+        self.running_tool = None;
         self.agents_running = 0;
         self.sending = 0;
         self.dirty = true;
@@ -2284,10 +2295,8 @@ impl App {
         let Some(streaming) = &self.streaming else {
             self.waiting = self.busy_label.as_ref().map(|label| self.waiting_since(label.clone(), now));
             if let Some((label, since)) = &self.waiting {
-                if voyage::enabled(width) {
-                    lines.extend(voyage::render(now.saturating_duration_since(*since), width));
-                }
-                lines.extend(ThinkingView { since: *since, label: label.clone(), code: false }.render("", None, now, width));
+                let view = ThinkingView { since: *since, label: label.clone(), code: false };
+                lines.extend(waiting_with_scene(&view, "", now, width));
             }
             return lines;
         };
@@ -2296,31 +2305,31 @@ impl App {
             let reply = message(Role::Assistant, streaming.clone());
             lines.extend(message_view::render(&reply, width, false, Some(&mut self.stream_lexer)));
         }
-        let label = if self.tools_running > 0 {
-            None
-        } else if let Some(draft) = &self.draft {
-            Some(thinking_view::draft_label(&draft.name, &draft.args))
+        // marv-rs: the waiting line stays for the whole turn (Marv showed none while tools ran or the reply streamed,
+        // and a long command looked stuck), saying what is happening.
+        let label = if let Some(draft) = &self.draft {
+            thinking_view::draft_label(&draft.name, &draft.args)
+        } else if self.tools_running > 0 {
+            tool_label(self.running_tool.as_deref())
         } else if streaming.is_empty() {
-            Some(if self.compacting {
+            if self.compacting {
                 "Compacting the conversation…".to_string()
             } else {
                 self.waiting_for.clone().or_else(|| self.busy_label.clone()).unwrap_or_else(|| "Thinking…".into())
-            })
+            }
         } else {
-            None
+            "Writing the reply…".to_string()
         };
-        self.waiting = label.map(|label| self.waiting_since(label, now));
+        // One clock for the turn: from the person's message to the turn's end, never restarted by a new step.
+        let since = self.turn.as_ref().map(|t| t.started).unwrap_or_else(|| self.waiting_since(label.clone(), now).1);
+        self.waiting = Some((label, since));
         if let Some((label, since)) = &self.waiting {
             let view = ThinkingView { since: *since, label: label.clone(), code: false };
             match &self.draft {
                 Some(draft) => lines.extend(DraftView::render(&view, &draft.name, &draft.args, now, width)),
-                None => {
-                    // The wait scene only before the reply's text: the text is what the user waits for.
-                    if streaming.is_empty() && voyage::enabled(width) {
-                        lines.extend(voyage::render(now.saturating_duration_since(*since), width));
-                    }
-                    lines.extend(view.render(&self.thinking, None, now, width));
-                }
+                // The reasoning only counts before the reply's text.
+                None if streaming.is_empty() => lines.extend(waiting_with_scene(&view, &self.thinking, now, width)),
+                None => lines.extend(waiting_with_scene(&view, "", now, width)),
             }
         }
         lines
@@ -2333,6 +2342,36 @@ impl App {
             _ => (label, now),
         }
     }
+}
+
+/// What the waiting line says while a tool runs: what it does, in plain words, not the tool's name.
+fn tool_label(name: Option<&str>) -> String {
+    match name.unwrap_or("") {
+        "bash" | "python" => "Running a command…",
+        "test" => "Running the tests…",
+        "process" => "Starting a process…",
+        "read_file" | "glob" | "grep" | "code" => "Reading the code…",
+        "edit_file" | "write_file" | "codemod" | "notebook_edit" => "Editing files…",
+        "web_fetch" | "web_search" | "browser" => "Looking it up…",
+        "agent" => "Working with a helper…",
+        "plan" => "Updating the plan…",
+        _ => "Working…",
+    }
+    .to_string()
+}
+
+/// The waiting line with the wait scene under it, in place of the reasoning preview: the model's reasoning still
+/// counts toward the line's token estimate, but its text isn't shown (people found it a fast, noisy stream). Without
+/// the scene (a narrow terminal, `MARV_WAIT_ANIMATION=off`) the preview is shown as before.
+fn waiting_with_scene(view: &ThinkingView, thought: &str, now: Instant, width: u16) -> Vec<Line<'static>> {
+    if !voyage::enabled(width) {
+        return view.render(thought, None, now, width);
+    }
+    let mut lines = view.render("", Some(thought), now, width);
+    let rest = lines.split_off(1.min(lines.len()));
+    lines.extend(voyage::render(now.saturating_duration_since(view.since), width));
+    lines.extend(rest);
+    lines
 }
 
 /// Draws a frame wrapped in synchronized output (DEC 2026), so terminals show it whole.
@@ -2413,6 +2452,25 @@ mod tests {
     };
     use std::sync::Mutex;
     use tokio::sync::mpsc;
+
+    #[test]
+    fn the_wait_scene_sits_under_the_waiting_line_in_place_of_the_reasoning() {
+        let now = Instant::now();
+        let view = ThinkingView { since: now - Duration::from_secs(2), label: "Thinking…".into(), code: false };
+        let rows: Vec<String> = waiting_with_scene(&view, "secret reasoning about the bug", now, 90)
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert!(rows[0].contains("Thinking…") && rows[0].contains("tokens"), "the count still counts it: {rows:?}");
+        assert!(rows[2].contains("▄▄████▄▄"), "the saucer under the line: {rows:?}");
+        assert!(!rows.iter().any(|r| r.contains("secret reasoning")), "{rows:?}");
+        // Too narrow for the scene: the reasoning preview as before.
+        let narrow: Vec<String> = waiting_with_scene(&view, "secret reasoning", now, 40)
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert!(narrow.iter().any(|r| r.contains("secret reasoning")), "{narrow:?}");
+    }
 
     #[test]
     fn deadlines_take_the_earliest_and_ignore_none() {
@@ -3147,7 +3205,8 @@ mod tests {
         h.events([UiEvent::ThinkingDelta("Step 1: read the question.\nStep 2: answer briefly.".into())]);
         let frame = h.frame();
         assert!(frame.contains("Thinking… (~13 tokens)"), "{frame}");
-        assert!(frame.contains("Step 2: answer briefly."));
+        // marv-rs: the wait scene takes the reasoning preview's place (the reasoning still counts as tokens).
+        assert!(frame.contains("▄▄████▄▄") && !frame.contains("Step 2: answer briefly."), "{frame}");
         h.advance(1200);
         h.events([
             UiEvent::TextDelta("Hi!".into()),
@@ -4393,6 +4452,25 @@ mod tests {
     }
 
     #[test]
+    fn a_running_command_keeps_the_waiting_line_and_one_clock_for_the_whole_turn() {
+        let mut h = harness();
+        h.typed("run the tests");
+        h.advance(3000);
+        h.events([tool_start("c1", "bash", "npm test")]);
+        h.advance(2000);
+        let frame = h.frame();
+        // Not just "running…" on the tool's line: the waiting line says what's happening, the saucer keeps flying, and
+        // the clock counts from the message (5 s), not from the command.
+        assert!(frame.contains("Running a command… (5s)"), "{frame}");
+        assert!(frame.contains("▄▄████▄▄"), "{frame}");
+        h.events([tool_end("c1", "bash", "npm test", "exit 0")]);
+        h.advance(1000);
+        let frame = h.frame();
+        // Back to thinking (its words turn over on the same clock), still counting from the message.
+        assert!(frame.contains("… (6s)") && !frame.contains("Running a command"), "{frame}");
+    }
+
+    #[test]
     fn the_spinner_wakes_the_loop_only_while_shown() {
         let mut h = harness();
         h.height = 16;
@@ -4405,7 +4483,11 @@ mod tests {
         assert!(at <= h.now + SPINNER_MS);
         h.events([UiEvent::TextDelta("streaming".into())]);
         h.frame();
-        assert_eq!(h.app.deadline(), None, "no waiting line once text streams");
+        // marv-rs: the waiting line stays for the whole turn, the reply streaming above it.
+        assert!(h.app.deadline().is_some_and(|at| at <= h.now + SPINNER_MS), "still shown while text streams");
+        h.events([UiEvent::Assistant { text: "streaming".into() }, UiEvent::Done(StopReason::End), turn_end()]);
+        h.frame();
+        assert_eq!(h.app.deadline(), None, "nothing once the turn is over");
     }
 
     // --- the plan (#15) ---
