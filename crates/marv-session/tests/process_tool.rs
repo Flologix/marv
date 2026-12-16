@@ -135,7 +135,7 @@ fn results(events: &[SessionEvent]) -> Vec<ToolRun> {
 }
 
 #[tokio::test]
-async fn start_asks_in_yolo_always_covers_that_command_only_logs_list_stop_never_ask() {
+async fn in_yolo_a_plain_start_runs_a_networked_one_asks_logs_list_stop_never_ask() {
     require_bwrap!();
     let dirs = Dirs::new("ptool-ask");
     let manager = support::manager(&dirs, 3000);
@@ -154,15 +154,9 @@ async fn start_asks_in_yolo_always_covers_that_command_only_logs_list_stop_never
     let runs = results(&turn(&session, "go").await);
     let [started, stopped, again, other, logs, list, net] = &runs[..] else { panic!("{} results", runs.len()) };
     let keys: Vec<_> = asked.all().iter().map(|r| (r.door, r.scope.key.clone(), r.once, r.network)).collect();
-    assert_eq!(
-        keys,
-        [
-            (Some(Door::Process), format!("process:{}", serve(a, "served")), false, false),
-            (Some(Door::Process), format!("process:{}", serve(b, "served")), false, false),
-            (Some(Door::Process), "process:net:sleep 100".to_string(), false, true),
-        ]
-    );
-    assert_eq!(started.approval, ApprovalRecord::Always);
+    // 0.20.0: yolo starts a process without network unasked (its own sandbox); one with network is still asked.
+    assert_eq!(keys, [(Some(Door::Process), "process:net:sleep 100".to_string(), false, true)]);
+    assert_eq!(started.approval, ApprovalRecord::Auto);
     assert!(
         started.result.output.contains(&format!("Forwarded to the user's machine: http://localhost:{a}")),
         "{}",
@@ -172,7 +166,7 @@ async fn start_asks_in_yolo_always_covers_that_command_only_logs_list_stop_never
     assert!(!started.result.output.contains(marv_tools::process::ONE_SHOT_NOTE), "{}", started.result.output);
     assert!(stopped.result.output.contains("Stopped a"));
     assert_eq!(stopped.approval, ApprovalRecord::None);
-    assert_eq!(again.approval, ApprovalRecord::Yes); // from "always"
+    assert_eq!(again.approval, ApprovalRecord::Auto);
     assert!(other.result.output.contains(&format!("http://localhost:{b}")));
     assert_eq!(logs.approval, ApprovalRecord::None);
     assert!(logs.result.output.starts_with("Logs of a (running"), "{}", logs.result.output);
@@ -198,8 +192,8 @@ async fn a_sandboxed_bash_command_reaches_a_started_server_on_localhost_without_
     let session = session(&dirs, &provider, &manager, |i| i.approve = Some(asked.clone()));
     let runs = results(&turn(&session, "go").await);
     let tools: Vec<String> = asked.all().iter().map(|r| r.tool.clone()).collect();
-    assert_eq!(tools, ["process"]);
-    assert_eq!(runs[1].approval, ApprovalRecord::Auto);
+    assert!(tools.is_empty(), "yolo started the server and ran the command unasked: {tools:?}");
+    assert_eq!((runs[0].approval, runs[1].approval), (ApprovalRecord::Auto, ApprovalRecord::Auto));
     assert!(runs[1].result.output.contains("PAGE-FROM-PROCESS"), "{}", runs[1].result.output);
     session.close().await;
 }

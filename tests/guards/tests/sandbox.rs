@@ -578,8 +578,8 @@ async fn asks_in(
 /// yolo without asking); dropped the enclosing-repository loop from `home_rule` → failed (`Projects/app/tools/hooks`);
 /// dropped the global config's hooks folder → failed (`githooks/pre-commit`); checked only the path as written →
 /// failed (`Projects/rc-link` written through to `.bashrc`); dropped `home_rule` and the yolo calls → the session's
-/// "always" for files covered `.bashrc` (written); dropped `!home_write` from the registry's yolo rule → failed
-/// (`notes.txt` ran in yolo without asking).
+/// "always" for files covered `.bashrc` (written); dropped `!home_write` from the registry's no-yolo rule → failed
+/// (`notes.txt` ran without asking, yolo off).
 #[tokio::test]
 async fn in_the_home_folder_dotfiles_and_hooks_ask_even_in_yolo() {
     let home = TempDir::new("home-dotfiles");
@@ -618,10 +618,19 @@ async fn in_the_home_folder_dotfiles_and_hooks_ask_even_in_yolo() {
     }
     assert_eq!(home.read(".bashrc").as_deref(), Some("# rc\n"));
     assert!(!h.join(".profile").exists() && !h.join("githooks").exists());
-    // A visible file of the home isn't a protected path, but in the home folder every file change asks (`once`),
-    // in yolo too (which the session refuses there anyway): see approvals.rs.
+    // A visible file of the home isn't a protected path. 0.20.0: yolo changes a plain one unasked (no hidden entry,
+    // not on PATH: `registry::home_file_write_asks_in_yolo`)...
     let approver = Recorder::new(Decision::No);
     let ctx = context(approver.clone(), h);
+    marv_guards::have_read(&ctx, &["notes.txt"]);
+    let out = run_tool(&call("write_file", json!({"path": "notes.txt", "content": "ok\n"})), &ctx, builtin_tools()).await;
+    assert_eq!(out.result.approval, Some(Approval::Auto), "{}", out.result.output);
+    assert!(approver.requests().is_empty());
+    assert_eq!(home.read("notes.txt").as_deref(), Some("ok\n"));
+    home.write("notes.txt", "x\n");
+    // ...and without yolo every file change there asks (`once`): see approvals.rs.
+    let approver = Recorder::new(Decision::No);
+    let ctx = ToolContext { yolo: false, ..context(approver.clone(), h) };
     marv_guards::have_read(&ctx, &["notes.txt"]);
     let out = run_tool(&call("write_file", json!({"path": "notes.txt", "content": "ok\n"})), &ctx, builtin_tools()).await;
     assert!(out.result.declined, "{}", out.result.output);

@@ -262,7 +262,16 @@ impl Tool for ProcessTool {
     fn door(&self, input: &ProcessInput, _ctx: &ToolContext) -> Option<marv_core::Door> {
         matches!(input.action, ProcessAction::Start | ProcessAction::Serve).then_some(marv_core::Door::Process)
     }
-    // No auto_safe: yolo never starts one unasked (it keeps running, and the user can reach it).
+    /// Yolo (0.20.0): `serve`, and a `start` without network, run unasked. Each runs in its own sandbox (no writes
+    /// outside the project, no `.git`, no real home, no network or host `127.0.0.1`) and dies with Marv, so it is no
+    /// more than a sandboxed command that keeps running. A `start` with network still asks, and so does one that uses
+    /// secrets (the registry's rule).
+    fn auto_safe(&self, input: &ProcessInput, _ctx: &ToolContext) -> bool {
+        match input.action {
+            ProcessAction::Start => !input.network.unwrap_or(false),
+            _ => true,
+        }
+    }
     /// `approveSandboxed`: `serve` alone, in a person's turn. It runs Marv's own server, not the project's code, with
     /// the project read-only and no network, and only its port reaches the user's 127.0.0.1: what a sandboxed command
     /// without network already runs unasked. A `start` runs the project's code and keeps asking.
@@ -481,9 +490,11 @@ mod tests {
         }
     }
 
+    /// Without yolo, so every start and serve is asked (0.20.0: yolo runs one without network unasked; guard
+    /// `a_networked_start_asks_even_in_yolo_and_a_no_starts_nothing`).
     fn ctx(host: &Arc<Fake>, door: bool, asked: &Arc<Asked>) -> ToolContext {
         let mut ctx = ToolContext::new("/project");
-        ctx.yolo = true;
+        ctx.yolo = false;
         ctx.doors = Doors { process: door, ..Doors::default() };
         ctx.processes = Some(host.clone());
         ctx.approver = Some(asked.clone());
@@ -497,7 +508,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn start_asks_even_in_yolo_with_the_door_and_scope_and_logs_list_stop_dont() {
+    async fn start_asks_with_the_door_and_scope_and_logs_list_stop_dont() {
         let host = Arc::new(Fake::default());
         let asked = Arc::new(Asked(Mutex::default(), Decision::Yes));
         let ctx = ctx(&host, true, &asked);

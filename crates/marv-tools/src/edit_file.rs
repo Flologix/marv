@@ -324,10 +324,22 @@ pub(crate) fn files_scope(paths: &[&str], ctx: &ToolContext) -> Scope {
         let absolute = resolve_in_project(ctx, path).ok()?;
         marv_sandbox::home::home_subfolder(&ctx.root, &ctx.home, &absolute, &search)
     };
+    // 0.20.0: not in one visible two-level folder, but every path plain: yolo may run it.
+    let plain_or_everything = || {
+        let plain = |path: &&str| {
+            resolve_in_project(ctx, path)
+                .is_ok_and(|absolute| marv_sandbox::home::home_plain_file(&ctx.root, &ctx.home, &absolute, &search))
+        };
+        if paths.iter().all(plain) {
+            Scope { key: crate::registry::HOME_PLAIN_FILES.into(), description: "file changes in your home folder".into() }
+        } else {
+            everything.clone()
+        }
+    };
     let mut folders = paths.iter().map(folder);
-    let Some(Some(first)) = folders.next() else { return everything };
+    let Some(Some(first)) = folders.next() else { return plain_or_everything() };
     if !folders.all(|f| f.as_ref() == Some(&first)) {
-        return everything;
+        return plain_or_everything();
     }
     let shown = first.to_string_lossy();
     Scope { key: format!("{}{shown}", crate::registry::HOME_FOLDER_FILES), description: format!("file changes in ~/{shown}") }

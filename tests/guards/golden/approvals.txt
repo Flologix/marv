@@ -286,8 +286,8 @@ python {"action":"vars"}
   subagent of radio     -         -         -         -
 
 process {"action":"start","command":"npm run dev"}
-  person                ask       ask       ask       ask
-  headless              ask       ask       ask       ask
+  person                ask       yolo      ask       yolo
+  headless              ask       yolo      ask       yolo
   woken                 once      once      once      once
   radio                 once      once      once      once
   subagent              -         -         -         -
@@ -828,8 +828,8 @@ python {"action":"vars"}
   subagent of radio     -         -         -         -
 
 process {"action":"start","command":"npm run dev"}
-  person                ask       ask       ask       ask
-  headless              ask       ask       ask       ask
+  person                ask       yolo      ask       yolo
+  headless              ask       yolo      ask       yolo
   woken                 once      once      once      once
   radio                 once      once      once      once
   subagent              -         -         -         -

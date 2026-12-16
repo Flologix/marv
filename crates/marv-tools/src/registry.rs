@@ -222,6 +222,11 @@ pub fn schema_repaired(tool: &dyn DynTool, raw: Value) -> (Value, Option<String>
 /// files` answers it per call as it answers every home-folder change.
 pub const HOME_FOLDER_FILES: &str = "files:home:";
 
+/// The scope key of a home-folder file change outside one visible two-level folder, but plain
+/// (`marv_sandbox::home::home_plain_file`: no hidden entry, no folder on PATH, no symlink leading elsewhere): yolo runs it
+/// (0.20.0); without yolo it is asked every time, like any home-folder change outside one folder.
+pub const HOME_PLAIN_FILES: &str = "files:home-plain";
+
 /// The scope-key prefix of a file change in one of the session's added folders (#307, `files:dir:/home/me/other`):
 /// "always" works per root, so a person's "always" for the project's files ("files") or another folder's never covers
 /// it, nor does a pre-approved "files" (`AlwaysScopes`); yolo does, as in the project, and `marv -p --approve files`
@@ -229,10 +234,14 @@ pub const HOME_FOLDER_FILES: &str = "files:home:";
 pub const ADDED_FOLDER_FILES: &str = "files:dir:";
 
 /// Whether a call is a file change (a `Write` tool with a "files" scope: edit_file, write_file, apply_patch) in a
-/// project that is the home folder or holds it ([`marv_sandbox::home_project`]). Such a call never runs on yolo.
+/// project that is the home folder or holds it ([`marv_sandbox::home_project`]). Yolo runs only a plain one or one in
+/// one visible folder ([`home_file_write_asks_in_yolo`]).
 pub fn home_file_write(kind: ToolKind, scope_key: &str, ctx: &ToolContext) -> bool {
     kind == ToolKind::Write
-        && (scope_key == "files" || scope_key.starts_with(HOME_FOLDER_FILES) || scope_key.starts_with(ADDED_FOLDER_FILES))
+        && (scope_key == "files"
+            || scope_key == HOME_PLAIN_FILES
+            || scope_key.starts_with(HOME_FOLDER_FILES)
+            || scope_key.starts_with(ADDED_FOLDER_FILES))
         && !ctx.home.as_os_str().is_empty()
         && marv_sandbox::home_project(&ctx.root, &ctx.home)
 }
@@ -240,6 +249,13 @@ pub fn home_file_write(kind: ToolKind, scope_key: &str, ctx: &ToolContext) -> bo
 /// A home-folder file change outside one visible folder of the home ([`HOME_FOLDER_FILES`]): asked `once`, every
 /// time, with no "always".
 pub fn home_file_write_once(kind: ToolKind, scope_key: &str, ctx: &ToolContext) -> bool {
+    (scope_key == "files" || scope_key == HOME_PLAIN_FILES) && home_file_write(kind, scope_key, ctx)
+}
+
+/// A home-folder file change yolo still asks about (0.20.0): one that isn't plain (under a hidden entry, in a folder on
+/// PATH, through a symlink leading elsewhere, or spread over places that aren't all plain). A plain one, or one inside
+/// one visible two-level folder, runs on yolo like a change in any project.
+pub fn home_file_write_asks_in_yolo(kind: ToolKind, scope_key: &str, ctx: &ToolContext) -> bool {
     scope_key == "files" && home_file_write(kind, scope_key, ctx)
 }
 
@@ -407,13 +423,15 @@ pub async fn run_tool(call: &ToolCall, ctx: &ToolContext, available: &[ToolRef])
                 let scope = tool
                     .scope(input, ctx)
                     .unwrap_or_else(|| crate::types::Scope { key: call.name.clone(), description: call.name.clone() });
-                // In the home folder (the project is `~` or holds it), a file change asks each time: the edit tools write
-                // outside the sandbox, and a plain file there (a script on PATH, another repository's Makefile) can run on
-                // the host later. So no "always" is offered, no remembered or config-seeded "files" covers it, and yolo
-                // (which the session refuses there anyway) doesn't run it. One exception: a change inside one visible
-                // two-level folder (`~/Projects/shop`, not on PATH) offers "always" for that folder alone; yolo still
-                // doesn't run it and the config's "files" still doesn't cover it.
+                // In the home folder (the project is `~` or holds it), a file change asks each time without yolo: the
+                // edit tools write outside the sandbox, and a file there (a script on PATH, another repository's
+                // Makefile) can run on the host later. So no "always" is offered and no remembered or config-seeded
+                // "files" covers it; a change inside one visible two-level folder (`~/Projects/shop`, not on PATH) offers
+                // "always" for that folder alone. 0.20.0: yolo runs a plain change (no hidden entry, no folder on PATH,
+                // no symlink elsewhere) and one inside such a folder; the dotfiles and git hooks are protected paths and
+                // ask anyway (`home_file_write_asks_in_yolo`).
                 let home_write = home_file_write(tool.kind(), &scope.key, ctx);
+                let home_write_asks = home_file_write_asks_in_yolo(tool.kind(), &scope.key, ctx);
                 // A turn without automatic approval (#124, a turn the radio started) asks every call `once`: no
                 // remembered "always" and no worktree subagent's automatic yes answers it.
                 let floor_once = asked_every_time(tool.as_ref(), input, ctx)
@@ -427,7 +445,8 @@ pub async fn run_tool(call: &ToolCall, ctx: &ToolContext, available: &[ToolRef])
                 let yolo_runs = ctx.yolo && ctx.mode.auto_approval() && tool.auto_safe(input, ctx);
                 let sandboxed_runs =
                     ctx.approve_sandboxed && ctx.mode.runs_sandboxed_unasked() && tool.auto_sandboxed(input, ctx);
-                if (yolo_runs || sandboxed_runs) && !must_ask && !home_write && !uses_secrets && !hook_asks {
+                let home_blocks = if yolo_runs { home_write_asks } else { home_write };
+                if (yolo_runs || sandboxed_runs) && !must_ask && !home_blocks && !uses_secrets && !hook_asks {
                     if !checkpointed().await {
                         return interrupted(Approval::Interrupted);
                     }
