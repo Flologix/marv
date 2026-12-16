@@ -31,4 +31,5 @@ pub mod status_bar;
 pub mod theme;
 pub mod thinking_view;
 pub mod transcript;
+pub mod voyage;
 pub mod welcome;

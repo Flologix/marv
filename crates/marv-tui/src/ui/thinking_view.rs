@@ -89,13 +89,11 @@ impl ThinkingView {
             shown.push(format!("~{} tokens", tokens(estimate)));
         }
         let suffix = if shown.is_empty() { String::new() } else { format!(" ({})", shown.join(" · ")) };
-        let mut lines = vec![truncate_end(
-            Line::from(vec![
-                Span::styled(frame, Style::new().fg(theme::ACCENT)),
-                Span::styled(format!(" {}{suffix}", printable(&self.label)), dim),
-            ]),
-            width,
-        )];
+        // marv-rs: the plain label turns over Marv's words, and a highlight sweeps across it (`voyage`).
+        let mut first = vec![Span::styled(frame, Style::new().fg(theme::ACCENT)), Span::styled(" ", dim)];
+        first.extend(super::voyage::shimmer(&printable(super::voyage::word(&self.label, waited)), waited));
+        first.push(Span::styled(suffix, dim));
+        let mut lines = vec![truncate_end(Line::from(first), width)];
         // Only the end is shown, so only the end is cleaned up: a draft can be a 100k-character file.
         let start = thought.char_indices().rev().nth(TAIL_CHARS.saturating_sub(1)).map_or(0, |(i, _)| i);
         let tail = printable(&thought[start..]);
