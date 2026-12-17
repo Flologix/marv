@@ -6,6 +6,19 @@ What counts as Marv's public API: the `marv` command's flags, subcommands and sl
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-17
+
+Steadier habits and a calmer screen: Claude Code's working rules in the system prompt, one key to pick up a turn a crash cut off, and reads and searches folded into one line.
+
+### Added
+
+- **Pick up a cut-off turn with one key.** When Marv (or the terminal around it) quits mid-turn, the work done so far was already saved; now, after `marv -c` or `/resume`, pressing Enter on the empty prompt continues that turn. The model is told the turn was cut off and checks any call that didn't finish before relying on it.
+
+### Changed
+
+- **Steadier coding habits.** The system prompt gains a short `# Working in the code` section: send independent tool calls together (read-only ones run at the same time), use only libraries the project already depends on and match the neighbouring code, run the project's own lint, typecheck and tests when a change is done, never commit, push or open a pull request unless asked, never put a secret in code, logs or commits, do what was asked and no more, write comments only to say why, and answer a how-or-whether question before changing files.
+- **A quieter transcript while Marv explores.** Reads and searches in a row now show as one line, `● Explored 4 files, 2 searches`, naming the first few, instead of three rows each. Press ctrl+o to see every call. A failed or still-running call shows on its own as before.
+
 ## [0.20.0] - 2026-12-16
 
 An agent that keeps working and shows it: no stops to ask whether to continue, fewer approvals with yolo on, medium reasoning by default, and a saucer that flies under the status line for the whole turn.

@@ -1,2 +1,0 @@
-### Changed
-- **Steadier coding habits.** The system prompt gains a short `# Working in the code` section: send independent tool calls together (read-only ones run at the same time), use only libraries the project already depends on and match the neighbouring code, run the project's own lint, typecheck and tests when a change is done, never commit, push or open a pull request unless asked, never put a secret in code, logs or commits, do what was asked and no more, write comments only to say why, and answer a how-or-whether question before changing files.
