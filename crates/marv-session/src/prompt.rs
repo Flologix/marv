@@ -1248,7 +1248,16 @@ mod tests {
     fn working_in_the_code_comes_before_fixing_bugs_only_where_files_can_change() {
         let p = system_prompt(&full_input());
         assert!(p.contains(&format!("{WORKING_IN_THE_CODE}{FIXING_BUGS}")), "{p}");
-        for habit in ["in one reply", "already depends on it", "lint, typecheck and tests", "unless the user asked", "a secret", "no more", "Comments say why", "answer that first"] {
+        for habit in [
+            "in one reply",
+            "already depends on it",
+            "lint, typecheck and tests",
+            "unless the user asked",
+            "a secret",
+            "no more",
+            "Comments say why",
+            "answer that first",
+        ] {
             assert!(WORKING_IN_THE_CODE.contains(habit), "{habit}");
         }
         let read_only = system_prompt(&PromptInput { tools: vec!["read_file".into(), "grep".into()], ..input() });
@@ -1306,7 +1315,12 @@ mod tests {
         let coding = system_prompt(&full_input());
         let general = styled("general");
         assert!(general.starts_with(STYLED_IDENTITY), "{general}");
-        assert!(!general.contains("coding agent") && !general.contains("# Fixing bugs") && !general.contains("# Working in the code") && !general.contains(BASE_TOOLS_TEXT));
+        assert!(
+            !general.contains("coding agent")
+                && !general.contains("# Fixing bugs")
+                && !general.contains("# Working in the code")
+                && !general.contains(BASE_TOOLS_TEXT)
+        );
         assert!(general.contains("\n\n# Output style: general\n\nThe user may ask for anything"), "{general}");
         // What keeps the model safe and informed stays, whatever the style.
         for kept in [ACCESS_HEADING, SITUATION_HEADING, "# Outside the sandbox", "# Web", "# Skills", "# Agents", "Use tabs."] {
