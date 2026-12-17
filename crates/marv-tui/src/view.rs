@@ -404,6 +404,8 @@ pub struct Resumed {
     pub totals: Totals,
     /// The plan tool's list as it was saved (#15), pinned again.
     pub plan: Option<Vec<PlanItem>>,
+    /// #202: its last turn was cut off (Marv quit mid-turn): Enter on the empty prompt continues it.
+    pub cut_off: bool,
 }
 
 /// #308: one of your earlier messages, for `/rewind`'s picker (newest first).

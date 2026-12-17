@@ -171,6 +171,9 @@ pub const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 pub const QUIT_RESTORE_TIMEOUT: Duration = Duration::from_millis(500);
 pub const QUIT_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// #202: what Enter on the empty prompt sends after resuming a session whose last turn was cut off.
+pub const CONTINUE_CUT_OFF: &str = "Continue where you left off.";
+
 /// Events after which a streaming tool call is done streaming: complete, cut off, or abandoned.
 /// They also flush the stream buffer at once.
 pub fn is_step_end(event: &UiEvent) -> bool {
@@ -385,6 +388,9 @@ pub struct App {
     queued: Vec<String>,
     /// `/exit` with messages queued said they'd be dropped (#184): the next `/exit` leaves.
     exit_warned: bool,
+    /// The resumed session's last turn was cut off (#202): Enter on the empty prompt sends [`CONTINUE_CUT_OFF`],
+    /// until anything else is sent.
+    continue_offered: bool,
     /// The plan tool's list (#15), pinned above the prompt while it has something left to do.
     plan: Option<Vec<PlanItem>>,
     waiting_for: Option<String>,
@@ -494,6 +500,7 @@ impl App {
             sending: 0,
             queued: Vec::new(),
             exit_warned: false,
+            continue_offered: false,
             plan: None,
             waiting_for: None,
             compacting: false,
@@ -968,6 +975,10 @@ impl App {
                 };
                 let ago = crate::ui::session_picker::time_ago(resumed.updated_at, unix_ms());
                 self.system(format!("Resumed a session from {ago}{switched}."));
+                self.continue_offered = resumed.cut_off;
+                if resumed.cut_off {
+                    self.system("Press Enter to continue the cut-off turn, or type something else.");
+                }
                 self.scroll.follow();
             }
             UiEvent::RewindPoints(points) => {
@@ -1845,6 +1856,9 @@ impl App {
             {
                 self.queued.retain_first(&next);
                 self.submit_now(next, Vec::new(), now);
+            } else if !self.busy() && self.continue_offered {
+                // #202: the session already gives the model its cut-off note with this message.
+                self.submit_now(CONTINUE_CUT_OFF.to_string(), Vec::new(), now);
             }
             return;
         }
@@ -1882,6 +1896,7 @@ impl App {
     /// Sends `text` (trimmed, not empty unless it has images) as a new turn or a command: the prompt empties and
     /// remembers it. `/image` keeps the images already on the prompt (it adds one).
     fn submit_now(&mut self, text: String, images: Vec<marv_core::ImagePart>, now: Instant) {
+        self.continue_offered = false;
         let kept = if text.starts_with("/image") { self.prompt.images() } else { Vec::new() };
         self.prompt.set("");
         for image in kept {
@@ -3024,6 +3039,46 @@ mod tests {
         assert!(h.frame().contains("> one"));
     }
 
+    /// #202: a resumed session whose last turn was cut off offers to continue it: Enter on the empty prompt sends
+    /// the continuation once; anything typed first withdraws the offer.
+    #[test]
+    fn enter_on_the_empty_prompt_continues_a_cut_off_turn() {
+        let resumed = |cut_off| {
+            UiEvent::Resumed(Resumed {
+                id: "s".into(),
+                updated_at: 0,
+                model: "ollama/qwen3.5:9b".into(),
+                transcript: vec![],
+                totals: Totals::default(),
+                plan: None,
+                cut_off,
+            })
+        };
+        let mut h = harness();
+        h.event(resumed(true));
+        assert!(h.frame().contains("Press Enter to continue the cut-off turn"));
+        h.key(ENTER);
+        assert_eq!(h.calls().last(), Some(&Call::Send(CONTINUE_CUT_OFF.into())));
+        h.events([UiEvent::Done(StopReason::End), turn_end()]);
+        let sent = h.calls().len();
+        h.key(ENTER);
+        assert_eq!(h.calls().len(), sent, "offered once");
+
+        let mut h = harness();
+        h.event(resumed(true));
+        enter(&mut h, "something else");
+        h.events([UiEvent::Done(StopReason::End), turn_end()]);
+        let sent = h.calls().len();
+        h.key(ENTER);
+        assert_eq!(h.calls().len(), sent, "withdrawn by a message of its own");
+
+        let mut h = harness();
+        h.event(resumed(false));
+        assert!(!h.frame().contains("Press Enter to continue"));
+        h.key(ENTER);
+        assert!(!h.calls().iter().any(|c| matches!(c, Call::Send(_))));
+    }
+
     /// Review on #239: leaving drops the queue, so the first `/exit` (or ctrl+c) says how many go; the next leaves.
     #[test]
     fn leaving_with_messages_queued_warns_first() {
@@ -4090,6 +4145,7 @@ mod tests {
             transcript: vec![agent],
             totals: Totals::default(),
             plan: None,
+            cut_off: false,
         }));
         assert!(h.frame().contains("(it used other; continuing with ollama/qwen3.5:9b)"));
         h.click_on("agent old · run");
@@ -4587,6 +4643,7 @@ mod tests {
             transcript: vec![],
             totals: Totals::default(),
             plan: Some(plan(&[Done, InProgress, Pending])),
+            cut_off: false,
         }));
         let frame = h.frame();
         assert!(frame.contains("Resumed a session"));

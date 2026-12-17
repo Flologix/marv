@@ -420,6 +420,7 @@ impl SessionPort for Fake {
             transcript,
             totals: Totals::default(),
             plan: None,
+            cut_off: false,
         }));
     }
 
