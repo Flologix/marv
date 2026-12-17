@@ -124,8 +124,7 @@ impl Transcript {
                 TranscriptItem::Message(message) => {
                     // Only entries with steps or a diff get the flag, so ctrl+o lays out just those.
                     let steps = show_steps && message_view::has_details(message);
-                    let fresh =
-                        cache.as_ref().is_some_and(|c| c.width == width && c.show_steps == steps && c.group == group);
+                    let fresh = cache.as_ref().is_some_and(|c| c.width == width && c.show_steps == steps && c.group == group);
                     if !fresh {
                         let lines = match group {
                             0 => Vec::new(),
@@ -251,11 +250,7 @@ mod tests {
     fn session(length: u64) -> Transcript {
         let mut t = Transcript::new();
         for i in 0..length {
-            t.push(if i % 6 == 0 {
-                message(i, Role::Assistant, REPLY)
-            } else {
-                tool(i, "bash", &format!("src/file{i}.ts"))
-            });
+            t.push(if i % 6 == 0 { message(i, Role::Assistant, REPLY) } else { tool(i, "bash", &format!("src/file{i}.ts")) });
         }
         t
     }
@@ -365,10 +360,7 @@ mod tests {
         t.push(tool(7, "read_file", "src/alone.rs"));
         let heights = t.heights(80, false);
         assert_eq!(heights[2..6], [3, 0, 0, 0], "four calls, one entry");
-        assert_eq!(
-            text(&t, 2),
-            "● Explored 2 files, 2 searches (ctrl+o)\n  ⎿ \"fn submit\", src/app.rs, **/*.rs, +1 more\n"
-        );
+        assert_eq!(text(&t, 2), "● Explored 2 files, 2 searches (ctrl+o)\n  ⎿ \"fn submit\", src/app.rs, **/*.rs, +1 more\n");
         assert!(text(&t, 7).starts_with("● read_file src/alone.rs"), "a lone read stays as it was");
 
         // ctrl+o: every call again.
