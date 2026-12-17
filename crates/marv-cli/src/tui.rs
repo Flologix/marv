@@ -1935,6 +1935,7 @@ impl Bridge {
             transcript: resumed.transcript.iter().filter_map(transcript_message).collect(),
             totals: totals(&resumed.totals),
             plan: resumed.plan.as_deref().map(view_plan),
+            cut_off: resumed.cut_off.is_some(),
         }));
         self.emit(UiEvent::StatusInfo(self.status_info()));
     }
@@ -5504,6 +5505,7 @@ mod tests {
         let shown: Vec<(Role, &str)> = resumed.transcript.iter().map(|m| (m.role, m.text.as_str())).collect();
         let notice = marv_session::cut_off::cut_off_notice("Marv quit while `write_file` waited for approval");
         assert_eq!(shown, [(Role::User, "write a.txt"), (Role::System, notice.as_str())]);
+        assert!(resumed.cut_off, "Enter on the empty prompt continues it");
     }
 
     /// #74: in a Marv started with MARV_YOLO=off, /yolo on says it stays off, names the variable, and writes nothing.
