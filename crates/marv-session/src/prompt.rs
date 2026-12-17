@@ -262,8 +262,9 @@ pub const FIXING_BUGS: &str = "\n\n# Fixing bugs\n\n- Find the root cause before
 /// (main agent; before `# Fixing bugs`). Batching: read-only calls in one reply run together (`marv_agent::call_groups`),
 /// so each one sent alone costs a request. Conventions and the project's own checks: a library the project doesn't
 /// use, or a change that fails its lint. Commits: yolo no longer asks before a git_write command (0.20.0), so the
-/// prompt says it. The oracle strips the section (`MARV_RS_SECTIONS`).
-pub const WORKING_IN_THE_CODE: &str = "\n\n# Working in the code\n\n- Send independent tool calls together in one reply: reads, greps and globs sent together run at the same time, and each call sent alone costs a round trip.\n- Follow the project's conventions. Before using a library, check that the project already depends on it (package.json, Cargo.toml, requirements and the like); before writing new code, look at a neighbouring file and match its style, naming and structure.\n- When a change is done, run the project's own checks (its lint, typecheck and tests, as its instructions, README or scripts name them) and fix what they report.\n- Never commit, push or open a pull request unless the user asked for it.\n- Never put a secret (a key, token or password) in code, a log line or a commit.";
+/// prompt says it. Scope, why-only comments and answering before changing: Claude Code 2.1's "Doing tasks". The oracle
+/// strips the section (`MARV_RS_SECTIONS`).
+pub const WORKING_IN_THE_CODE: &str = "\n\n# Working in the code\n\n- Send independent tool calls together in one reply: reads, greps and globs sent together run at the same time, and each call sent alone costs a round trip.\n- Follow the project's conventions. Before using a library, check that the project already depends on it (package.json, Cargo.toml, requirements and the like); before writing new code, look at a neighbouring file and match its style, naming and structure.\n- When a change is done, run the project's own checks (its lint, typecheck and tests, as its instructions, README or scripts name them) and fix what they report.\n- Never commit, push or open a pull request unless the user asked for it.\n- Never put a secret (a key, token or password) in code, a log line or a commit.\n- Do what was asked, all of it, and no more: no extra features, no error handling for cases that can't happen, no compatibility shims, and no unused code left behind.\n- Comments say why (a constraint, a bug it avoids, a choice that isn't obvious), in a line or two, never what the code plainly does.\n- When the user asks how or whether to do something, answer that first and change files only once they want the change. Once working on a change, finish it rather than stopping partway to report.";
 
 /// marv-rs (not in Marv): how replies read. People skim a reply (the first lines, what stands out) rather than read it
 /// through, and a warm, flattering tone costs trust (models tuned to please agree with the user when they're wrong):
@@ -1247,7 +1248,7 @@ mod tests {
     fn working_in_the_code_comes_before_fixing_bugs_only_where_files_can_change() {
         let p = system_prompt(&full_input());
         assert!(p.contains(&format!("{WORKING_IN_THE_CODE}{FIXING_BUGS}")), "{p}");
-        for habit in ["in one reply", "already depends on it", "lint, typecheck and tests", "unless the user asked", "a secret"] {
+        for habit in ["in one reply", "already depends on it", "lint, typecheck and tests", "unless the user asked", "a secret", "no more", "Comments say why", "answer that first"] {
             assert!(WORKING_IN_THE_CODE.contains(habit), "{habit}");
         }
         let read_only = system_prompt(&PromptInput { tools: vec!["read_file".into(), "grep".into()], ..input() });
@@ -1294,7 +1295,7 @@ mod tests {
         if cfg!(target_os = "linux") {
             assert_eq!(
                 marv_tools::skill::content_hash(&none),
-                "709f82238c3eca1b7043b0781c56e6c89caf77b6f50b2c9b4d807b8e7da586b7",
+                "e1f1107aa6dca12835356dd30fcea372e9c0c12d521a9483a6ed54fb33e3297b",
                 "the default system prompt changed:\n{none}"
             );
         }
