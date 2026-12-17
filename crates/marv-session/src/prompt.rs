@@ -258,6 +258,13 @@ Your replies are rendered as Markdown in a terminal. Keep them concise and struc
 /// that needed the same change.
 pub const FIXING_BUGS: &str = "\n\n# Fixing bugs\n\n- Find the root cause before you change anything. A fix belongs where the wrong value or behaviour starts, not where it shows up: if several places show the same symptom, look for the shared helper or base class they all go through and fix it there.\n- Before editing a function, find its callers and the other code paths that do the same thing (grep for the name and for sibling classes). A bug reported for one case often has a twin that needs the same fix.\n- Reproduce the problem first with a short script (`python -c`, or a file you delete afterwards) or the most specific existing test, so you can see it fail. After the fix, run that again, then the tests for the module you changed.\n- Keep the change minimal and in the style of the surrounding code. Don't rename things or fix unrelated issues.\n- `git log -p -- <file>` and `git blame` show why code looks the way it does; use them when the intent isn't clear.\n- Don't stop at the first plausible patch: check it against the issue's exact example and the edge cases it mentions.";
 
+/// marv-rs (not in Marv): habits Claude Code's prompt asks for and Marv's didn't, only where the agent can change files
+/// (main agent; before `# Fixing bugs`). Batching: read-only calls in one reply run together (`marv_agent::call_groups`),
+/// so each one sent alone costs a request. Conventions and the project's own checks: a library the project doesn't
+/// use, or a change that fails its lint. Commits: yolo no longer asks before a git_write command (0.20.0), so the
+/// prompt says it. The oracle strips the section (`MARV_RS_SECTIONS`).
+pub const WORKING_IN_THE_CODE: &str = "\n\n# Working in the code\n\n- Send independent tool calls together in one reply: reads, greps and globs sent together run at the same time, and each call sent alone costs a round trip.\n- Follow the project's conventions. Before using a library, check that the project already depends on it (package.json, Cargo.toml, requirements and the like); before writing new code, look at a neighbouring file and match its style, naming and structure.\n- When a change is done, run the project's own checks (its lint, typecheck and tests, as its instructions, README or scripts name them) and fix what they report.\n- Never commit, push or open a pull request unless the user asked for it.\n- Never put a secret (a key, token or password) in code, a log line or a commit.";
+
 /// marv-rs (not in Marv): how replies read. People skim a reply (the first lines, what stands out) rather than read it
 /// through, and a warm, flattering tone costs trust (models tuned to please agree with the user when they're wrong):
 /// the outcome first, what needs the user last, the rest scannable, a plain tone. Before `# Ending a turn`; the oracle
@@ -521,7 +528,8 @@ pub fn system_prompt(input: &PromptInput) -> String {
     // Unsandboxed, a background process outlives its command and localhost is the machine's: the limits don't hold.
     let limits =
         if input.tools.iter().any(|t| t == "bash") && !input.doors.process && !input.unsandboxed { SANDBOX_LIMITS } else { "" };
-    let fixing = if coding && input.tools.iter().any(|t| t == "edit_file") { FIXING_BUGS } else { "" };
+    let edits = coding && input.tools.iter().any(|t| t == "edit_file");
+    let (working, fixing) = if edits { (WORKING_IN_THE_CODE, FIXING_BUGS) } else { ("", "") };
     let ending =
         if input.tools.iter().any(|t| matches!(t.as_str(), "edit_file" | "write_file" | "bash")) { ENDING_A_TURN } else { "" };
     let style = style.map(style_section).unwrap_or_default();
@@ -535,7 +543,7 @@ pub fn system_prompt(input: &PromptInput) -> String {
         input.doors.herdr.then_some(input.doors.herdr_runs),
     );
     format!(
-        "{base}{fixing}{style}{limits}{git}{outside}{situation}{REPLIES}{ending}{added}{remembered}{}{agents}{web}{web_search}{MCP_SETUP}{}{}",
+        "{base}{working}{fixing}{style}{limits}{git}{outside}{situation}{REPLIES}{ending}{added}{remembered}{}{agents}{web}{web_search}{MCP_SETUP}{}{}",
         skills_section(&input.skills),
         if input.mcp { MCP_TOOLS } else { "" },
         project_section(input.instructions.as_deref())
@@ -1236,6 +1244,17 @@ mod tests {
     }
 
     #[test]
+    fn working_in_the_code_comes_before_fixing_bugs_only_where_files_can_change() {
+        let p = system_prompt(&full_input());
+        assert!(p.contains(&format!("{WORKING_IN_THE_CODE}{FIXING_BUGS}")), "{p}");
+        for habit in ["in one reply", "already depends on it", "lint, typecheck and tests", "unless the user asked", "a secret"] {
+            assert!(WORKING_IN_THE_CODE.contains(habit), "{habit}");
+        }
+        let read_only = system_prompt(&PromptInput { tools: vec!["read_file".into(), "grep".into()], ..input() });
+        assert!(!read_only.contains("# Working in the code"), "{read_only}");
+    }
+
+    #[test]
     fn identical_inputs_give_identical_prompts() {
         assert_eq!(system_prompt(&input()), system_prompt(&input()));
     }
@@ -1275,7 +1294,7 @@ mod tests {
         if cfg!(target_os = "linux") {
             assert_eq!(
                 marv_tools::skill::content_hash(&none),
-                "1dce2d0c0fcd2fe8b7b5742da9d0e812cd4ea49637120b549b67eb576e3243a4",
+                "709f82238c3eca1b7043b0781c56e6c89caf77b6f50b2c9b4d807b8e7da586b7",
                 "the default system prompt changed:\n{none}"
             );
         }
@@ -1286,7 +1305,7 @@ mod tests {
         let coding = system_prompt(&full_input());
         let general = styled("general");
         assert!(general.starts_with(STYLED_IDENTITY), "{general}");
-        assert!(!general.contains("coding agent") && !general.contains("# Fixing bugs") && !general.contains(BASE_TOOLS_TEXT));
+        assert!(!general.contains("coding agent") && !general.contains("# Fixing bugs") && !general.contains("# Working in the code") && !general.contains(BASE_TOOLS_TEXT));
         assert!(general.contains("\n\n# Output style: general\n\nThe user may ask for anything"), "{general}");
         // What keeps the model safe and informed stays, whatever the style.
         for kept in [ACCESS_HEADING, SITUATION_HEADING, "# Outside the sandbox", "# Web", "# Skills", "# Agents", "Use tabs."] {
