@@ -8,6 +8,11 @@
 //! A subagent's entry records which transcript rows it covers ([`agent_entry_at`]) so a click can
 //! open its view. Text is raw here; `message_view` cleans it.
 //!
+//! New in marv-rs: a run of two or more finished reads and searches ([`message_view::EXPLORING`]) shows as one
+//! entry, `● Explored N files, M searches` ([`message_view::render_group`]), until ctrl+o shows each call: six reads
+//! took eighteen rows of the transcript to say little. The run's first entry draws the group, the others nothing;
+//! a running, failed or declined call isn't part of a run, so it shows on its own as before.
+//!
 //! The welcome banner isn't cached: the martian in it animates, so it is drawn each frame it's in
 //! the viewport ([`welcome_lines`]), and its height is fixed.
 
@@ -38,6 +43,8 @@ pub enum TranscriptItem {
 pub struct EntryCache {
     pub width: u16,
     pub show_steps: bool,
+    /// The entries this one draws: 1 alone, more for a group's first entry, 0 for the rest of a group.
+    pub group: usize,
     pub lines: Vec<Line<'static>>,
 }
 
@@ -107,23 +114,55 @@ impl Transcript {
     /// Each entry's height at `width` (filling the cache): the scroll view's input. An entry is laid
     /// out again only when it changed, the width changed, or ctrl+o changed and it has details.
     pub fn heights(&mut self, width: u16, show_steps: bool) -> Vec<usize> {
-        self.items
-            .iter()
-            .zip(&mut self.cache)
-            .map(|(item, cache)| match item {
+        let groups = if show_steps { vec![1; self.items.len()] } else { self.groups() };
+        let mut heights = Vec::with_capacity(self.items.len());
+        for (index, item) in self.items.iter().enumerate() {
+            let group = groups[index];
+            let cache = &mut self.cache[index];
+            heights.push(match item {
                 TranscriptItem::Welcome => WELCOME_HEIGHT,
                 TranscriptItem::Message(message) => {
                     // Only entries with steps or a diff get the flag, so ctrl+o lays out just those.
                     let steps = show_steps && message_view::has_details(message);
-                    let fresh = cache.as_ref().is_some_and(|c| c.width == width && c.show_steps == steps);
+                    let fresh = cache.as_ref().is_some_and(|c| c.width == width && c.show_steps == steps && c.group == group);
                     if !fresh {
-                        let lines = message_view::render(message, width, steps, None);
-                        *cache = Some(EntryCache { width, show_steps: steps, lines });
+                        let lines = match group {
+                            0 => Vec::new(),
+                            1 => message_view::render(message, width, steps, None),
+                            n => {
+                                let run: Vec<&Message> = self.items[index..index + n]
+                                    .iter()
+                                    .filter_map(|item| match item {
+                                        TranscriptItem::Message(m) => Some(&**m),
+                                        TranscriptItem::Welcome => None,
+                                    })
+                                    .collect();
+                                message_view::render_group(&run, width)
+                            }
+                        };
+                        *cache = Some(EntryCache { width, show_steps: steps, group, lines });
                     }
                     cache.as_ref().map_or(0, |c| c.lines.len())
                 }
-            })
-            .collect()
+            });
+        }
+        heights
+    }
+
+    /// Each entry's [`EntryCache::group`]: runs of two or more finished reads and searches fold into their first.
+    fn groups(&self) -> Vec<usize> {
+        let folds = |item: &TranscriptItem| matches!(item, TranscriptItem::Message(m) if message_view::folds(m));
+        let mut groups = vec![1; self.items.len()];
+        let mut start = 0;
+        while start < self.items.len() {
+            let run = self.items[start..].iter().take_while(|item| folds(item)).count();
+            if run >= 2 {
+                groups[start] = run;
+                groups[start + 1..start + run].fill(0);
+            }
+            start += run.max(1);
+        }
+        groups
     }
 
     /// The cached lines of entry `index` (empty for the welcome banner, or before [`heights`](Self::heights)).
@@ -206,15 +245,12 @@ mod tests {
         Message { tool: Some(status), ..message(id, Role::Tool, name) }
     }
 
-    /// A long agent session: mostly tool calls, with a Markdown reply every so often.
+    /// A long agent session: mostly tool calls (commands, which never fold into a group), with a Markdown reply every
+    /// so often.
     fn session(length: u64) -> Transcript {
         let mut t = Transcript::new();
         for i in 0..length {
-            t.push(if i % 6 == 0 {
-                message(i, Role::Assistant, REPLY)
-            } else {
-                tool(i, "read_file", &format!("src/file{i}.ts"))
-            });
+            t.push(if i % 6 == 0 { message(i, Role::Assistant, REPLY) } else { tool(i, "bash", &format!("src/file{i}.ts")) });
         }
         t
     }
@@ -272,7 +308,7 @@ mod tests {
         }
         times.sort();
         assert!(times[3] < Duration::from_millis(50), "median frame {:?}", times[3]);
-        assert!(screen(&terminal).contains("read_file src/file599.ts"));
+        assert!(screen(&terminal).contains("bash src/file599.ts"));
     }
 
     #[test]
@@ -305,6 +341,41 @@ mod tests {
         let flags: Vec<bool> = t.cache.iter().map(|c| c.as_ref().is_some_and(|c| c.show_steps)).collect();
         // The edit (its diff) and the assistant reply (it may fold); not the user's message or the other tool's.
         assert_eq!(flags, [false, true, false, false, true]);
+    }
+
+    fn text(t: &Transcript, index: usize) -> String {
+        t.lines(index).iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")
+    }
+
+    /// A run of finished reads and searches is one entry until ctrl+o; a running call, or any other entry, ends it.
+    #[test]
+    fn reads_and_searches_in_a_row_fold_into_one_explored_entry() {
+        let mut t = Transcript::new();
+        t.push(message(1, Role::User, "where is submit?"));
+        t.push(tool(2, "grep", "\"fn submit\""));
+        t.push(tool(3, "read_file", "src/app.rs"));
+        t.push(tool(4, "glob", "**/*.rs"));
+        t.push(tool(5, "read_file", "src/view.rs"));
+        t.push(message(6, Role::Assistant, "In `src/app.rs`."));
+        t.push(tool(7, "read_file", "src/alone.rs"));
+        let heights = t.heights(80, false);
+        assert_eq!(heights[2..6], [3, 0, 0, 0], "four calls, one entry");
+        assert_eq!(text(&t, 2), "● Explored 2 files, 2 searches (ctrl+o)\n  ⎿ \"fn submit\", src/app.rs, **/*.rs, +1 more\n");
+        assert!(text(&t, 7).starts_with("● read_file src/alone.rs"), "a lone read stays as it was");
+
+        // ctrl+o: every call again.
+        assert_eq!(t.heights(80, true)[2..6], [3, 3, 3, 3]);
+
+        // A call still running ends the run before it; once done it joins.
+        t.message_mut(5).unwrap().tool.as_mut().unwrap().status = ToolState::Running;
+        assert_eq!(t.heights(80, false)[2..6], [3, 0, 0, 3]);
+        assert!(text(&t, 2).starts_with("● Explored 1 file, 2 searches"), "{}", text(&t, 2));
+        t.message_mut(5).unwrap().tool.as_mut().unwrap().status = ToolState::Done;
+        assert_eq!(t.heights(80, false)[2..6], [3, 0, 0, 0]);
+
+        // A failed read isn't folded away.
+        t.message_mut(3).unwrap().tool.as_mut().unwrap().status = ToolState::Error;
+        assert_eq!(t.heights(80, false)[2..6], [3, 3, 3, 0]);
     }
 
     #[test]

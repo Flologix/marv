@@ -18,6 +18,8 @@
 //! - Memoised in Marv (`memo`): here the transcript caches each entry's lines per width and
 //!   `show_steps`, so a transcript change only re-lays-out entries that changed.
 //! - Every string goes through `printable()` here, at render time.
+//! - New in marv-rs: a run of finished reads and searches is drawn as one entry ([`render_group`]; the transcript
+//!   finds the runs).
 
 use marv_core::printable;
 use ratatui::style::{Modifier, Style};
@@ -137,6 +139,52 @@ pub fn render(
     };
     lines.push(Line::default());
     lines
+}
+
+/// The tools whose finished calls fold into an `Explored` group: they only look, and each says little on its own.
+pub const EXPLORING: [&str; 3] = ["read_file", "glob", "grep"];
+
+/// How many labels the group's summary line names before `+N more`.
+const GROUP_LABELS: usize = 3;
+
+/// Whether `message` can join an `Explored` group: a read or search that finished without an error.
+pub fn folds(message: &Message) -> bool {
+    message.role == Role::Tool
+        && EXPLORING.contains(&message.text.as_str())
+        && message.tool.as_ref().is_some_and(|t| t.status == ToolState::Done)
+}
+
+/// A run of finished reads and searches as one entry:
+/// `● Explored 3 files, 2 searches (ctrl+o)` then `  ⎿ src/a.rs, src/b.rs, "fn main", +2 more`.
+pub fn render_group(run: &[&Message], width: u16) -> Vec<Line<'static>> {
+    let dim = Style::new().fg(theme::DIM);
+    let files = run.iter().filter(|m| m.text == "read_file").count();
+    let searches = run.len() - files;
+    let count = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let what = match (files, searches) {
+        (0, s) => count(s, "search", "searches"),
+        (f, 0) => count(f, "file", "files"),
+        (f, s) => format!("{}, {}", count(f, "file", "files"), count(s, "search", "searches")),
+    };
+    let labels: Vec<String> =
+        run.iter().take(GROUP_LABELS).map(|m| printable(m.tool.as_ref().map_or("", |t| t.label.as_str()))).collect();
+    let more = run.len().saturating_sub(GROUP_LABELS);
+    let mut summary = labels.join(", ");
+    if more > 0 {
+        summary.push_str(&format!(", +{more} more"));
+    }
+    vec![
+        truncate_end(
+            Line::from(vec![
+                Span::styled("● ", Style::new().fg(theme::ACCENT)),
+                Span::styled("Explored", Style::new().add_modifier(Modifier::BOLD)),
+                Span::styled(format!(" {what} (ctrl+o)"), dim),
+            ]),
+            width,
+        ),
+        truncate_end(Line::from(Span::styled(format!("  ⎿ {summary}"), dim)), width),
+        Line::default(),
+    ]
 }
 
 #[cfg(test)]
