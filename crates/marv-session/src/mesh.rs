@@ -313,21 +313,27 @@ pub fn inbox_read(
 }
 
 /// `after_step` that also reads the agent's inbox (and the radio as `radio` says): its messages follow the step's own
-/// note (the checks').
+/// note (the checks'). Once `cancel` stops the run it takes nothing: the loop drops a stopped step's note, and a message
+/// taken from the inbox is nowhere else, so it waits for the next turn instead.
 pub fn with_inbox(
     inner: Option<AfterStep>,
     mesh: MeshHandle,
     agent: PlugId,
     taint: Arc<TaintState>,
     radio: RadioRead,
+    cancel: CancellationToken,
 ) -> AfterStep {
     Arc::new(move |runs| {
         let (inner, mesh, agent, taint, radio) = (inner.clone(), mesh.clone(), agent.clone(), taint.clone(), radio.clone());
+        let cancel = cancel.clone();
         Box::pin(async move {
             let note = match inner {
                 Some(after) => after(runs).await,
                 None => None,
             };
+            if cancel.is_cancelled() {
+                return note;
+            }
             match (note, inbox_note_with(&mesh, &agent, &taint, &radio)) {
                 (Some(note), Some(inbox)) => Some(format!("{note}\n\n{inbox}")),
                 (note, inbox) => note.or(inbox),
@@ -454,8 +460,8 @@ impl SubagentPlug {
     }
 
     /// Its `after_step`: reads its inbox between steps.
-    pub fn after_step(&self, inner: Option<AfterStep>, taint: Arc<TaintState>) -> AfterStep {
-        with_inbox(inner, self.access.mesh.clone(), self.plug.id.clone(), taint, RadioRead::Skip)
+    pub fn after_step(&self, inner: Option<AfterStep>, taint: Arc<TaintState>, cancel: CancellationToken) -> AfterStep {
+        with_inbox(inner, self.access.mesh.clone(), self.plug.id.clone(), taint, RadioRead::Skip, cancel)
     }
 }
 
@@ -847,6 +853,29 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert!(base.join("marv/p").exists(), "only its own folder goes");
+    }
+
+    /// Esc during the checks: the loop drops that step's note, so a message read then was gone for good.
+    #[tokio::test]
+    async fn a_stopped_step_leaves_its_messages_in_the_inbox() {
+        let (mesh, _log, _rt, cancel) = switchboard();
+        let _parent = mesh.plug(parent_id()).unwrap();
+        let worker = mesh.plug_next(WORKER).unwrap();
+        let person = Arc::new(Person(Decision::Yes, Mutex::default()));
+        let send = tool(MESH_SEND, &worker, &mesh, wire_approver(None, Some(&(person as Arc<dyn Approver>))));
+        let args = input(serde_json::json!({"receptacle": "agent.parent.inbox", "text": "found it"}));
+        send.run(&args, &ToolContext::new(std::env::temp_dir())).await.unwrap();
+        let stop = CancellationToken::new();
+        let (at_checks, taint) = (stop.clone(), Arc::new(TaintState::default()));
+        let checks: AfterStep = Arc::new(move |_| {
+            at_checks.cancel();
+            Box::pin(async { None })
+        });
+        let stopped = with_inbox(Some(checks), mesh.clone(), parent_id(), taint.clone(), RadioRead::Skip, stop);
+        assert_eq!(stopped(vec![]).await, None);
+        let next = with_inbox(None, mesh.clone(), parent_id(), taint, RadioRead::Skip, CancellationToken::new());
+        assert!(next(vec![]).await.unwrap().contains("found it"));
+        cancel.cancel();
     }
 
     #[tokio::test]

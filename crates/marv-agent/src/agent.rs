@@ -190,7 +190,7 @@
 //! - The text-loop check position is reset on `Retry` too (Marv forgot it, so after a retry the
 //!   check could lag by up to the discarded length).
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
@@ -2239,12 +2239,22 @@ async fn next_provider_event(
 
 impl Drop for LoopState {
     /// The consumer stopped mid-tools (it dropped the stream): the calls without a result would
-    /// leave the history invalid and the API would reject every request from now on.
+    /// leave the history invalid and the API would reject every request from now on. A call of the running group that
+    /// had finished keeps its output (a subagent's report, a command that did run).
     fn drop(&mut self) {
         let InFlight { calls, answered } = std::mem::take(&mut self.in_flight);
         let text = self.stop_text();
-        for call in calls.into_iter().skip(answered) {
-            self.push_turn(ChatTurn::Tool { call_id: call.id, name: call.name, text: text.into() });
+        let mut finished: HashMap<usize, String> = HashMap::new();
+        if let Phase::Tools(Tools { group: Some(group), .. }) = &mut self.phase {
+            for (k, run) in group.results.iter_mut().enumerate() {
+                if let Some(run) = run.take() {
+                    finished.insert(group.range.start + k, run.result.output);
+                }
+            }
+        }
+        for (i, call) in calls.into_iter().enumerate().skip(answered) {
+            let text = finished.remove(&i).unwrap_or_else(|| text.into());
+            self.push_turn(ChatTurn::Tool { call_id: call.id, name: call.name, text });
         }
     }
 }
@@ -4435,6 +4445,22 @@ mod tests {
             assert_eq!(pick(d.events.last().unwrap()).map(|c| c.id.as_str()), Some(id), "{name}: nothing came after it");
             assert_eq!(answer_problems(&d.history), Vec::<String>::new(), "{name}");
         }
+    }
+
+    /// A call that had finished when the consumer left did run: saying "Interrupted" had it run again.
+    #[tokio::test]
+    async fn a_consumer_that_stops_mid_group_keeps_the_finished_calls_output() {
+        let stop_at: StopAt = Box::new(|e| matches!(e, LoopEvent::ToolEnd { call, .. } if call.id == "s1a"));
+        let d = drive(steps(1), Drive { stop_at: Some(stop_at), ..Default::default() }, same).await;
+        let text = |id: &str| {
+            d.history.iter().find_map(|t| match t {
+                ChatTurn::Tool { call_id, text, .. } if call_id == id => Some(text.to_string()),
+                _ => None,
+            })
+        };
+        assert_eq!(text("s1a").as_deref(), Some("out s1a"));
+        assert_ne!(text("s1b").as_deref(), Some("out s1b"), "it was still running");
+        assert_eq!(answer_problems(&d.history), Vec::<String>::new());
     }
 
     #[tokio::test]

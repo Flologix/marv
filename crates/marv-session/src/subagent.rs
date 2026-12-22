@@ -634,7 +634,7 @@ async fn drive(
     options.deadline = ctx.deadline;
     // The parent's permits (they ride in its sandbox, which its commands already share).
     options.permits = ctx.sandbox.permits.clone();
-    options.after_step = plug.as_ref().map(|p| p.after_step(None, taint));
+    options.after_step = plug.as_ref().map(|p| p.after_step(None, taint, ctx.cancel.clone()));
 
     tally.report();
     let mut continues = 0;

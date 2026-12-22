@@ -292,3 +292,53 @@ async fn an_attached_image_is_a_base64_image_block() {
     assert!(content[0]["text"].as_str().unwrap().contains("\"old.png\" attached here can't be read any more"));
     assert_eq!(content.as_array().unwrap().len(), 1);
 }
+
+/// #64: the calls go out only with a finished reply, so a drop after a whole call can't be continued from the text (the
+/// call would be lost): the reply starts over.
+#[tokio::test]
+async fn a_drop_after_a_finished_call_starts_the_reply_over() {
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = calls.clone();
+    let server = FakeServer::start(move |_| {
+        let mut events = vec![
+            start(),
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Reading it. "}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "t1", "name": "read_file", "input": {}}}),
+            json!({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": "{\"path\":\"a.ts\"}"}}),
+            json!({"type": "content_block_stop", "index": 1}),
+        ];
+        if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+            events.extend(end("tool_use"));
+        }
+        Reply::sse(&events)
+    })
+    .await;
+    let provider = AnthropicProvider::new(options(&format!("{}/v1", server.url())));
+    let events = collect(&provider, &hi()).await;
+    assert!(events.iter().any(|e| matches!(e, ProviderEvent::Retry { continued: false, .. })), "{events:?}");
+    assert_eq!(events.iter().filter(|e| matches!(e, ProviderEvent::ToolCall(_))).count(), 1, "{events:?}");
+}
+
+/// The window filled up mid-reply: cut off, like the output limit, not a finished answer.
+#[tokio::test]
+async fn a_reply_that_filled_the_window_is_cut_off() {
+    let server = FakeServer::start(|_| {
+        let mut events = vec![
+            start(),
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Half"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+        ];
+        events.extend(end("model_context_window_exceeded"));
+        Reply::sse(&events)
+    })
+    .await;
+    let provider = AnthropicProvider::new(options(&format!("{}/v1", server.url())));
+    let events = collect(&provider, &hi()).await;
+    assert!(
+        events.iter().any(|e| matches!(e, ProviderEvent::Done { reason } if reason.as_deref() == Some("length"))),
+        "{events:?}"
+    );
+}
