@@ -3,7 +3,8 @@
 //! Ports Marv's `src/tools/bash.ts`. The sandbox (bwrap arguments, `.git` guard, notes) is marv-sandbox.
 //!
 //! - stdout and stderr combined in order (`exec 2>&1` before the command); both pipes read at once so neither fills
-//!   and blocks; at most [`MAX_CAPTURE`] = 2M chars kept in memory; the model sees 30k (10k head + 20k tail,
+//!   and blocks; at most [`MAX_CAPTURE`] = 2M bytes kept per stream (its first and last
+//!   half); the model sees 30k (10k head + 20k tail,
 //!   [`crate::output`]) and how it ended (`[exit code N]`, `[timed out after Ns]`, `[stopped by the user]`). A cut
 //!   output is saved whole to the session's tool-output folder and the marker names it (#61).
 //! - If bwrap itself fails to start the sandbox, its stderr is shown as `[sandbox failed to start: …]` instead of
@@ -83,8 +84,37 @@ pub fn timeout_within_deadline(timeout: u64, deadline: Option<std::time::Instant
     }
 }
 
-/// Kept in memory per command; anything beyond is dropped (the middle is cut for the model anyway).
+/// Kept in memory per stream; of anything longer, the first and the last half (a build's or a test run's verdict is at
+/// its end), with a line between them saying how much is missing.
 pub const MAX_CAPTURE: usize = 2_000_000;
+
+/// One stream's output within [`MAX_CAPTURE`].
+#[derive(Default)]
+struct Kept {
+    head: Vec<u8>,
+    tail: std::collections::VecDeque<u8>,
+    dropped: usize,
+}
+
+impl Kept {
+    fn push(&mut self, chunk: &[u8]) {
+        const HALF: usize = MAX_CAPTURE / 2;
+        let (head, rest) = chunk.split_at(chunk.len().min(HALF.saturating_sub(self.head.len())));
+        self.head.extend_from_slice(head);
+        self.tail.extend(rest);
+        let over = self.tail.len().saturating_sub(HALF);
+        self.tail.drain(..over);
+        self.dropped += over;
+    }
+
+    fn text(mut self) -> String {
+        if self.dropped > 0 {
+            self.head.extend_from_slice(format!("\n[… {} bytes of output not kept …]\n", self.dropped).as_bytes());
+        }
+        self.head.extend(self.tail);
+        String::from_utf8_lossy(&self.head).into_owned()
+    }
+}
 
 /// How a command ended.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -508,7 +538,7 @@ pub(crate) async fn capture_until(
     detach: bool,
     mut kill: impl FnMut(),
 ) -> Captured {
-    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let (mut out, mut err) = (Kept::default(), Kept::default());
     let (mut timed_out, mut aborted, mut done) = (false, false, false);
     // Each pipe read by a task of its own, so the reads can outlive this call (`detach`); stopped when they can't.
     let (tx, mut rx) = tokio::sync::mpsc::channel::<(bool, Vec<u8>)>(16);
@@ -517,10 +547,7 @@ pub(crate) async fn capture_until(
     {
         let io = async {
             while let Some((is_err, chunk)) = rx.recv().await {
-                let kept = if is_err { &mut err } else { &mut out };
-                if kept.len() < MAX_CAPTURE {
-                    kept.extend_from_slice(&chunk);
-                }
+                if is_err { &mut err } else { &mut out }.push(&chunk);
             }
         };
         tokio::pin!(io);
@@ -556,8 +583,7 @@ pub(crate) async fn capture_until(
             reader.abort();
         }
     }
-    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-    Captured { output: text(&out), errors: text(&err), timed_out, aborted, held_open }
+    Captured { output: out.text(), errors: err.text(), timed_out, aborted, held_open }
 }
 
 /// Reads `stream` to its end, sending each chunk on; once nobody takes them (the call returned, `detach`), what's
@@ -1255,6 +1281,25 @@ mod tests {
     async fn sandboxed(command: &str, root: &Path) -> CommandResult {
         run_command(RunOptions { sandbox: true, ..options(command, root) }, &Sandbox::from_env(true), &CancellationToken::new())
             .await
+    }
+
+    /// Past the cap the end was dropped: a long test run lost its summary, the one part that mattered.
+    #[test]
+    fn output_past_the_cap_keeps_its_start_and_its_end() {
+        let mut kept = Kept::default();
+        kept.push(b"first line\n");
+        for _ in 0..100 {
+            kept.push(&[b'x'; 64 * 1024]);
+        }
+        kept.push(b"\n3 tests failed\n");
+        let text = kept.text();
+        assert!(text.starts_with("first line\n") && text.ends_with("\n3 tests failed\n"));
+        assert!(text.contains("bytes of output not kept") && text.len() < MAX_CAPTURE + 100);
+        // Checks tell an unreadable (cut) output by its length.
+        assert!(text.len() >= MAX_CAPTURE);
+        let mut short = Kept::default();
+        short.push(b"ok\n");
+        assert_eq!(short.text(), "ok\n");
     }
 
     #[tokio::test]

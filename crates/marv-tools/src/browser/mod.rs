@@ -282,15 +282,25 @@ fn save_screenshot(running: &Running, n: u32, png: &[u8]) -> std::io::Result<Pat
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let dir = screenshots_dir(running);
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
-    let file = dir.join(format!("{}-{n}.png", std::process::id()));
-    let mut out = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
-        .open(&file)?;
-    out.write_all(png)?;
-    Ok(file)
+    // The count starts again with each browser, and the folder outlives it: the next free number.
+    for n in n.. {
+        let file = dir.join(format!("{}-{n}.png", std::process::id()));
+        let opened = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+            .open(&file);
+        match opened {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+            Ok(mut out) => {
+                out.write_all(png)?;
+                return Ok(file);
+            }
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
 fn need<'a>(value: &'a Option<String>, field: &str, action: &str) -> Result<&'a str, String> {

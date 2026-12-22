@@ -259,10 +259,26 @@ pub fn home_file_write_asks_in_yolo(kind: ToolKind, scope_key: &str, ctx: &ToolC
     scope_key == "files" && home_file_write(kind, scope_key, ctx)
 }
 
+/// How much of a call's broken arguments its error repeats: a cut-off write_file's can be a whole file.
+const MAX_ECHO_CHARS: usize = 1_000;
+
+/// Broken arguments as the error shows them: whole when short, else the start and the end (where a cut-off call broke).
+fn echoed(args: &str) -> String {
+    let total = args.chars().count();
+    if total <= MAX_ECHO_CHARS {
+        return args.to_string();
+    }
+    let half = MAX_ECHO_CHARS / 2;
+    let head: String = args.chars().take(half).collect();
+    let tail: String = args.chars().skip(total - half).collect();
+    format!("{head} [… {} characters left out …] {tail}", total - 2 * half)
+}
+
 /// Runs a call. Never fails: every failure becomes a result the model can read and recover from.
 pub async fn run_tool(call: &ToolCall, ctx: &ToolContext, available: &[ToolRef]) -> ToolOutcome {
-    // Every return below ends here: the result is redacted once, whichever way the call ended.
-    let outcome = async {
+    // Every return below ends here: the result is redacted once, whichever way the call ended. A panic in a tool is a
+    // failed call too, never the end of the turn (0.21.0: a glob on a symlinked folder took `marv -p` down).
+    let outcome = crate::documents::catch_panic(async {
         let fail = |output: String, label: &str| ToolOutcome { result: ToolOutput::error(output), label: label.to_string() };
         // marv-rs: a name with leaked markup around a tool's name (`…<|tool_call>call:read_file`) runs that tool, with a
         // note; the call itself is never rewritten (prompt cache).
@@ -286,7 +302,7 @@ pub async fn run_tool(call: &ToolCall, ctx: &ToolContext, available: &[ToolRef])
                 Some(repaired) => (repaired.value, repaired.note),
                 None => {
                     let mut outcome =
-                        fail(format!("The arguments for {} are not valid JSON: {}", call.name, call.arguments), &call.name);
+                        fail(format!("The arguments for {} are not valid JSON: {}", call.name, echoed(&call.arguments)), &call.name);
                     outcome.result.invalid = Some("the arguments are not valid JSON".into());
                     return outcome;
                 }
@@ -528,8 +544,15 @@ pub async fn run_tool(call: &ToolCall, ctx: &ToolContext, available: &[ToolRef])
                 finish(tool.run(input, &per_call).await, Some(Approval::Decided(decision)))
             }
         }
-    }
-    .await;
+    })
+    .await
+    .unwrap_or_else(|at| ToolOutcome {
+        result: ToolOutput::error(format!(
+            "{} crashed on this call (a bug in Marv, at {at}). It may have run in part: check before you rely on it, and try another way.",
+            call.name
+        )),
+        label: call.name.clone(),
+    });
     redacted(outcome, &ctx.secrets, &ctx.user_secrets)
 }
 
@@ -625,6 +648,9 @@ mod tests {
             }
         }
         async fn run(&self, input: &EchoInput, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+            if input.text == "panic" {
+                panic!("quoting the page: {}", input.text);
+            }
             let mut out = ToolOutput::ok(format!("{}{}", input.text, if ctx.confined { " (confined)" } else { "" }), "ok");
             out.provenance = self.provenance;
             Ok(out)
@@ -1243,5 +1269,29 @@ mod tests {
             assert_eq!(note, None, "{name}");
             assert!(tool.parse(repaired).is_ok(), "{name}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_panicking_tool_is_a_failed_call_that_doesnt_quote_what_it_worked_on() {
+        let tools: Vec<ToolRef> =
+            vec![std::sync::Arc::new(Echo { kind: ToolKind::Read, safe: true, provenance: Provenance::Web })];
+        let call = ToolCall { id: "1".into(), name: "echo".into(), arguments: r#"{"text": "panic"}"#.into() };
+        let out = run_tool(&call, &ToolContext::new("/p"), &tools).await.result;
+        assert!(
+            out.is_error && out.output.contains("echo crashed on this call") && out.output.contains("registry.rs:"),
+            "{}",
+            out.output
+        );
+        assert!(!out.output.contains("quoting"), "{}", out.output);
+    }
+
+    #[tokio::test]
+    async fn broken_arguments_are_echoed_in_part_when_long() {
+        let tools: Vec<ToolRef> =
+            vec![std::sync::Arc::new(Echo { kind: ToolKind::Read, safe: true, provenance: Provenance::Project })];
+        let arguments = format!(r#"{{"text": "{}"#, "x".repeat(100_000));
+        let call = ToolCall { id: "1".into(), name: "echo".into(), arguments };
+        let out = run_tool(&call, &ToolContext::new("/p"), &tools).await.result;
+        assert!(out.output.contains("not valid JSON") && out.output.len() < 1_300, "{}", out.output.len());
     }
 }

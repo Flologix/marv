@@ -188,6 +188,19 @@ async fn a_screenshot_comes_back_as_an_image_and_a_file() {
     assert_eq!(sent(&log, "Page.captureScreenshot")[0]["captureBeyondViewport"], true);
 }
 
+/// A second browser in the session counts from 1 again, in the same folder ("File exists").
+#[tokio::test]
+async fn a_screenshot_never_collides_with_an_earlier_browsers() {
+    let dir = TempDir::new("browser-shot-again");
+    let (ctx, _log, _) = fake_ctx(&dir, false).await;
+    let shots = dir.path().join("browser-screenshots");
+    std::fs::create_dir_all(&shots).unwrap();
+    std::fs::write(shots.join(format!("{}-1.png", std::process::id())), "earlier").unwrap();
+    run_tool(&call(json!({"action": "open", "url": "http://localhost:5173/"})), &ctx, &tools()).await;
+    let out = run_tool(&call(json!({"action": "screenshot"})), &ctx, &tools()).await.result;
+    assert_eq!(out.figures, vec![shots.join(format!("{}-2.png", std::process::id()))], "{}", out.output);
+}
+
 #[tokio::test]
 async fn another_site_asks_per_site_and_never_runs_on_yolo_and_eval_asks_every_time() {
     let dir = TempDir::new("browser-ask");

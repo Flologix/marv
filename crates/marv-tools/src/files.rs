@@ -224,14 +224,25 @@ fn walk(root: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Files under `dir` (project-relative, `.` for everything).
+/// Files under `dir` (project-relative, `.` for everything). git lists a symlinked folder, a submodule and a repository
+/// inside the project as one entry, never what's in them: asked for by name, such a folder is listed from inside. Not
+/// with a worktree subagent's pinned git paths, which say nothing about another repository.
 pub async fn files_under(root: &Path, dir: &str, git_env: &[(String, String)]) -> Result<Vec<String>, ToolError> {
     let all = list_project_files(root, git_env, LIST_TIMEOUT).await?;
     if dir == "." {
         return Ok(all);
     }
     let prefix = format!("{dir}/");
-    Ok(all.into_iter().filter(|p| p.starts_with(&prefix) || p == dir).collect())
+    let folder = root.join(dir);
+    let is_folder = is_directory(&folder);
+    // A folder's own entry (`docs`, `vendor/`) is no file under it.
+    let under: Vec<String> =
+        all.into_iter().filter(|p| if is_folder { p.len() > prefix.len() && p.starts_with(&prefix) } else { p == dir }).collect();
+    if !under.is_empty() || !is_folder || !git_env.is_empty() {
+        return Ok(under);
+    }
+    let inside = list_project_files(&folder, &[], LIST_TIMEOUT).await?;
+    Ok(inside.into_iter().map(|file| format!("{prefix}{file}")).collect())
 }
 
 /// Whether a path is a regular file (following a symlink).
@@ -366,6 +377,22 @@ mod tests {
         let root = project("list-under");
         assert_eq!(files_under(root.path(), "src/ui", &[]).await.unwrap(), ["src/ui/view.tsx"]);
         assert_eq!(files_under(root.path(), "src", &[]).await.unwrap().len(), 3);
+    }
+
+    /// 0.21.0: git lists these as one entry (`docs`, `sub`, `vendor/`), and glob panicked cutting the folder off it.
+    #[tokio::test]
+    async fn a_symlinked_folder_and_a_nested_repository_are_listed_from_inside() {
+        let root = project("list-nested");
+        git(root.path(), &["init", "-q"]);
+        std::os::unix::fs::symlink("src", root.path().join("docs")).unwrap();
+        root.write("vendor/lib/a.c", "a\n");
+        root.write("vendor/lib/.gitignore", "*.o\n");
+        root.write("vendor/lib/a.o", "o\n");
+        git(&root.path().join("vendor/lib"), &["init", "-q"]);
+        let under = async |dir: &str| files_under(root.path(), dir, &[]).await.unwrap();
+        assert_eq!(under("docs").await.len(), 3);
+        assert!(under("docs").await.contains(&"docs/ui/view.tsx".to_string()));
+        assert_eq!(under("vendor/lib").await, ["vendor/lib/.gitignore", "vendor/lib/a.c"]);
     }
 
     #[test]
