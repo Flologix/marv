@@ -926,6 +926,55 @@ impl FileConfig {
     }
 
     /// As saved: Marv's key names, absent fields left out.
+    /// Every key [`FileConfig::to_value`] writes (a test compares them): any other is left as it is in the file.
+    const KEYS: &[&str] = &[
+        "provider",
+        "model",
+        "apiKey",
+        "zaiApiKey",
+        "kimiApiKey",
+        "deepseekApiKey",
+        "qwenApiKey",
+        "anthropicApiKey",
+        "baseUrl",
+        "thinking",
+        "reasoningEffort",
+        "contextLength",
+        "compactTokens",
+        "compaction",
+        "compactTailTokens",
+        "sandbox",
+        "yolo",
+        "approveSandboxed",
+        "trajectories",
+        "diagnostics",
+        "checks",
+        "checkpoints",
+        "hooks",
+        "statusLine",
+        "suggestions",
+        "updateCheck",
+        "mcpTools",
+        "approve",
+        "writable",
+        "maxSteps",
+        "formatter",
+        "mesh",
+        "herdr",
+        "style",
+        "imageModel",
+        "images",
+        "answerCheckpoint",
+        "secrets",
+        "databases",
+        "providers",
+        "llamaCpp",
+        "braveApiKey",
+        "tavilyApiKey",
+        "webSearch",
+        "notify",
+    ];
+
     pub fn to_value(&self) -> Value {
         let mut map = Map::new();
         let mut put = |k: &str, v: Option<Value>| {
@@ -1440,12 +1489,24 @@ impl ConfigStore {
 
     /// The file can hold an API key, so only the current user may read it (0600 in a 0700 folder).
     pub fn save(&self, config: &FileConfig) -> std::io::Result<()> {
-        if let Some(dir) = self.path.parent() {
-            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        let mut value = config.to_value();
+        // Keys this Marv doesn't know stay (a newer Marv's setting, a typo the person will look for): changing the
+        // model in /setup removed them.
+        if let (Value::Object(new), Some(old)) = (&mut value, self.unknown_keys()) {
+            new.extend(old);
         }
-        let text = serde_json::to_string_pretty(&config.to_value()).map_err(std::io::Error::other)? + "\n";
-        std::fs::write(&self.path, text)?;
-        std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o600)) // `mode` only applies on create
+        let text = serde_json::to_string_pretty(&value).map_err(std::io::Error::other)? + "\n";
+        // Whole or not at all: a crash mid-write left a cut-off file, and Marv didn't start. Where a link leads (a
+        // dotfiles repository's file), so the link stays.
+        let path = std::fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
+        marv_fs::write_private_now(&path, &text)
+    }
+
+    /// The saved file's top-level keys that [`FileConfig`] doesn't read. None when there's no readable file.
+    fn unknown_keys(&self) -> Option<Map<String, Value>> {
+        let raw: Value = serde_json::from_str(&std::fs::read_to_string(&self.path).ok()?).ok()?;
+        let Value::Object(raw) = raw else { return None };
+        Some(raw.into_iter().filter(|(key, _)| !FileConfig::KEYS.contains(&key.as_str())).collect())
     }
 }
 
@@ -2265,5 +2326,34 @@ mod tests {
         assert_eq!(f.to_value()["statusLine"], raw["statusLine"]);
         let bad = FileConfig::from_value(&json!({"statusLine": {"command": "x", "refreshMs": 1}})).unwrap_err();
         assert!(bad.contains("statusLine.refreshMs"), "{bad}");
+    }
+
+    /// A key missing from the list would come back after the person turned it off.
+    #[test]
+    fn keys_names_every_key_to_value_writes() {
+        let source = include_str!("config.rs");
+        let start = source.find("let mut put = |k: &str").unwrap();
+        let body = &source[start..start + source[start..].find("Value::Object(map)").unwrap()];
+        let put: Vec<&str> =
+            regex::Regex::new(r#"put\(\s*"(\w+)""#).unwrap().captures_iter(body).map(|c| c.get(1).unwrap().as_str()).collect();
+        assert!(put.len() > 30);
+        assert_eq!(put, FileConfig::KEYS);
+    }
+
+    #[test]
+    fn saving_keeps_unknown_keys_and_the_link_and_clears_what_was_unset() {
+        let dir = std::env::temp_dir().join(format!("marv-config-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("dotfiles.json");
+        std::fs::write(&real, r#"{"model": "old", "style": "terse", "fromTheFuture": {"a": 1}}"#).unwrap();
+        let store = ConfigStore::new(&dir);
+        std::os::unix::fs::symlink(&real, &store.path).unwrap();
+        let config = store.load().unwrap().unwrap();
+        store.save(&FileConfig { model: Some("new".into()), style: None, ..config }).unwrap();
+        assert!(std::fs::symlink_metadata(&store.path).unwrap().is_symlink());
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&real).unwrap()).unwrap();
+        assert_eq!(saved, serde_json::json!({"model": "new", "fromTheFuture": {"a": 1}}));
+        assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

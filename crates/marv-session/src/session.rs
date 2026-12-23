@@ -992,6 +992,10 @@ struct State {
     /// Snapshots, numbered; `written` is the last one on disk, per session file: a write that lost the race to a newer
     /// one of the same file is skipped.
     save_seq: u64,
+    /// Keeps other Marvs out of this conversation's file.
+    file_lock: crate::session_lock::SessionLock,
+    /// A save failed: the person was told, once.
+    save_failed: Arc<AtomicBool>,
     written: Arc<tokio::sync::Mutex<HashMap<String, u64>>>,
     /// #202: the resumed conversation's last turn was cut off: the notice, for a client that resumed through the
     /// builder (`take_cut_off_notice`).
@@ -1622,6 +1626,8 @@ impl MarvSession {
             radio_turn: RadioTurnFacts::default(),
             turn_open: None,
             save_seq: 0,
+            file_lock: Default::default(),
+            save_failed: Arc::default(),
             written: Arc::default(),
             cut_off_notice: None,
             failed_turns: Default::default(),
@@ -4110,6 +4116,7 @@ impl MarvSession {
             // The last turn's save may still be waiting: it must go to the old file, with the old conversation.
             self.save_now(&mut s, transcript);
             s.saved = new_session(&self.inner.init.root, s.factory.id(), s.factory.model(), crate::time::now_ms());
+            s.file_lock.release();
             s.new_chain(&self.inner.checkpoints);
             s.conversation = Arc::default();
             s.messages.clear();
@@ -4171,6 +4178,22 @@ impl MarvSession {
             ResumeTarget::Id(id) => store.load(root, id).await,
         };
         let Some(saved) = saved else { return Ok(None) };
+        // A turn may have started while it loaded: refused before anything of it is stopped.
+        self.idle(&self.state())?;
+        // Before anything of this conversation goes: refused, it carries on as it was. A lock just let go can look held
+        // for a moment (a process being started has a copy of it until it runs its program), so it's tried again.
+        let file = store.file(root, &saved.id);
+        let started = std::time::Instant::now();
+        loop {
+            let held = self.state().file_lock.hold(&file);
+            match held {
+                Ok(()) => break,
+                Err(e) if started.elapsed() >= crate::session_lock::GRACE => return Err(SessionError::Invalid(e.message())),
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(25)).await,
+            }
+        }
+        // Again after that wait.
+        self.idle(&self.state())?;
         // #319: the subagents of the conversation being left go with it (stopped, their reports dropped). Not under
         // the state lock: it tells the UI, which reads the session back.
         self.inner.browser.close();
@@ -4503,6 +4526,7 @@ impl MarvSession {
             let mut s = self.state();
             let saved = self.snapshot(&mut s, transcript);
             s.save_seq += 1;
+            let _ = s.file_lock.hold(&store.file(&self.inner.init.root, &saved.id));
             (saved, s.save_seq, s.written.clone())
         };
         let mut written = written.lock().await;
@@ -4615,14 +4639,26 @@ impl MarvSession {
         };
         let saved = self.snapshot(s, transcript);
         s.save_seq += 1;
+        // From its second save on (there's no file before the first); a conversation left for a new id lets its lock go.
+        let _ = s.file_lock.hold(&store.file(&self.inner.init.root, &saved.id));
         let (seq, written) = (s.save_seq, s.written.clone());
+        let (warn, failed) = (self.inner.init.on_warning.clone(), s.save_failed.clone());
         s.flushing.retain(|h| !h.is_finished());
         s.flushing.push(handle.spawn(async move {
             // Saves overlap now (#202: mid-turn ones): an older snapshot never lands after a newer one.
             let mut written = written.lock().await;
             if written.get(&saved.id).is_none_or(|last| seq > *last) {
-                let _ = store.save(&saved).await;
-                written.insert(saved.id.clone(), seq);
+                match store.save(&saved).await {
+                    Ok(()) => {
+                        written.insert(saved.id.clone(), seq);
+                    }
+                    // Said once: a full disk fails every save, and the person believed the conversation was kept.
+                    Err(e) => {
+                        if let Some(warn) = warn.filter(|_| !failed.swap(true, Ordering::Relaxed)) {
+                            warn(format!("This conversation couldn't be saved ({e}): /resume may not have its latest turns."));
+                        }
+                    }
+                }
             }
         }));
     }
@@ -7956,6 +7992,56 @@ mod turn_tests {
         assert_eq!(b.id(), a.id());
         collect(go(&b, "what was it?")).await;
         assert_eq!(provider.requests()[0].0.iter().map(text_of).collect::<Vec<_>>(), ["remember 42", "Noted.", "what was it?"]);
+    }
+
+    /// Two Marvs in one conversation overwrote each other's turns.
+    #[tokio::test]
+    async fn a_conversation_open_in_another_marv_isnt_resumed_and_the_current_one_goes_on() {
+        let dirs = Dirs::new();
+        let sessions = Arc::new(SessionStore::new(&dirs.dir));
+        let a = scripted(&dirs, &Scripted::new(vec![say("Noted.")]), |i| i.sessions = Some(sessions.clone()));
+        collect(go(&a, "remember 42")).await;
+        a.flush().await;
+        let file = sessions.file(&dirs.project, &a.id());
+        let lock = crate::session_lock::lock_file(&file);
+        a.save().await.unwrap();
+        assert!(lock.exists(), "held while it's open");
+        a.close().await;
+        drop(a);
+        let _ = std::fs::remove_file(&lock);
+        // Another process has it open.
+        std::fs::write(&lock, "1").unwrap();
+        let theirs = std::fs::File::open(&lock).unwrap();
+        theirs.lock().unwrap();
+        let b = scripted(&dirs, &Scripted::new(vec![say("Hi.")]), |i| i.sessions = Some(sessions.clone()));
+        let id = b.id();
+        let error = b.resume(ResumeTarget::Latest).await.unwrap_err().to_string();
+        assert!(error.contains("open in another Marv (process 1)"), "{error}");
+        assert_eq!(b.id(), id);
+        drop(theirs);
+        assert!(b.resume(ResumeTarget::Latest).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_save_that_fails_is_said_once() {
+        let dirs = Dirs::new();
+        let sessions = Arc::new(SessionStore::new(&dirs.dir));
+        let said: Arc<Mutex<Vec<String>>> = Arc::default();
+        let log = said.clone();
+        let a = scripted(&dirs, &Scripted::new(vec![say("One."), say("Two.")]), |i| {
+            i.sessions = Some(sessions.clone());
+            i.on_warning = Some(Arc::new(move |text: String| log.lock().unwrap().push(text)));
+        });
+        // A file where the project's folder goes: no save can land.
+        let folder = sessions.file(&dirs.project, "x").parent().unwrap().to_path_buf();
+        std::fs::write(&folder, "").unwrap();
+        for text in ["one", "two"] {
+            collect(go(&a, text)).await;
+            tokio::time::sleep(SAVE_DELAY * 2).await;
+        }
+        a.flush().await;
+        let said = said.lock().unwrap();
+        assert_eq!(said.iter().filter(|t| t.contains("couldn't be saved")).count(), 1, "{said:?}");
     }
 
     /// Never answers: the person never got to it (Marv was force-quit). Says when it was asked.

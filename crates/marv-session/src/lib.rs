@@ -58,6 +58,7 @@ pub mod runner;
 pub mod schedule;
 pub mod sdk;
 pub mod session;
+mod session_lock;
 pub mod sessions;
 pub mod skills;
 pub mod sources;

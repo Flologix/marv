@@ -400,6 +400,7 @@ impl SessionStore {
         if std::fs::symlink_metadata(&images).is_ok_and(|m| m.is_dir()) {
             tokio::fs::remove_dir_all(&images).await?;
         }
+        let _ = tokio::fs::remove_file(crate::session_lock::lock_file(&file)).await;
         match tokio::fs::remove_file(&file).await {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),

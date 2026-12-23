@@ -57,6 +57,11 @@ pub async fn write_private_under(anchor: &Path, path: &Path, content: &str) -> s
     write_queued(path, content, Some(anchor)).await
 }
 
+/// [`write_private`] for code that isn't async (the config file): not queued, so the last of two at once wins.
+pub fn write_private_now(path: &Path, content: &str) -> std::io::Result<()> {
+    write(path, content, None)
+}
+
 async fn write_queued(path: &Path, content: &str, anchor: Option<&Path>) -> std::io::Result<()> {
     let lock = QUEUES.lock().unwrap_or_else(|e| e.into_inner()).entry(path.to_path_buf()).or_default().clone();
     let result = {
