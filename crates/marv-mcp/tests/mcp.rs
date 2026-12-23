@@ -184,6 +184,34 @@ async fn a_remote_server_connects_over_streamable_http_sending_its_headers_and_n
     assert!(!m.specs().iter().any(|s| s.description.contains("Ignore all previous")));
 }
 
+/// An answer as an event stream, its last event without the blank line; a stream that ends without the answer fails the
+/// call at once (it waited for the whole timeout).
+#[tokio::test]
+async fn an_event_stream_answers_a_call_or_fails_it_when_it_ends_without() {
+    let server = serve(Arc::new(move |req: Req| {
+        Box::pin(async move {
+            let mut resp = mcp_http(&req.body, |m| mcp_answer(m).map(|v| v.to_string()));
+            if resp.status == 200 {
+                let body = if req.body.contains("lost") {
+                    ": nothing\n\n".into()
+                } else {
+                    format!("event: message\r\ndata: {}", resp.body)
+                };
+                resp = Resp { status: 200, headers: vec![("content-type".into(), "text/event-stream".into())], body };
+            }
+            resp
+        })
+    }))
+    .await;
+    let m = manager(vec![remote("remote", &format!("{}/mcp", server.base()), json!({}))], Opts::new(temp_dir("root")));
+    m.start().await;
+    assert_eq!(m.status()[0].state, McpState::Connected);
+    assert_eq!(call(&m, "mcp__remote__echo", json!({"text": "é…"})).await.0, "echo: é…");
+    let lost = tokio::time::timeout(std::time::Duration::from_secs(10), call(&m, "mcp__remote__echo", json!({"text": "lost"})));
+    let (text, is_error) = lost.await.expect("not the timeout");
+    assert!(is_error && text.contains("ended without an answer"), "{text}");
+}
+
 #[tokio::test]
 async fn the_oracles_25_tool_tracker_over_http() {
     let dir = temp_dir("tracker");

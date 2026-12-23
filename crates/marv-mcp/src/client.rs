@@ -34,7 +34,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -53,6 +53,8 @@ use crate::tool::McpCallResult;
 pub const REQUEST_TIMED_OUT: &str = "MCP error -32001: Request timed out";
 /// How long a closing server gets to exit after its stdin ends.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
+/// Bytes of a stderr line taken at a time.
+const MAX_STDERR_LINE: u64 = 64 * 1024;
 
 /// What a stdio server's stderr keeps: its last lines, for `/mcp`.
 pub type Stderr = Arc<Mutex<VecDeque<String>>>;
@@ -184,7 +186,9 @@ impl Client {
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr);
                 let mut line = Vec::new();
-                while matches!(lines.read_until(b'\n', &mut line).await, Ok(n) if n > 0) {
+                // A line longer than the cap comes in pieces: a server writing without newlines (a progress bar, a
+                // binary dump) would fill the memory.
+                while matches!((&mut lines).take(MAX_STDERR_LINE).read_until(b'\n', &mut line).await, Ok(n) if n > 0) {
                     let text = String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n']).to_string();
                     line.clear();
                     if text.is_empty() {
@@ -581,30 +585,114 @@ fn without_url(e: &reqwest::Error) -> String {
     text
 }
 
-/// A POST answered with an SSE stream: each event's data is one message. Ends when the stream does, or once the
-/// response to the request arrived.
+/// Splits an SSE body into events. By bytes: a chunk can end inside a character (each half read as U+FFFD, and the
+/// message's text was damaged), and only what's new is searched for an event's end (a large result comes in many chunks).
+#[derive(Default)]
+struct EventSplitter {
+    buffer: Vec<u8>,
+    /// No event ends before here.
+    searched: usize,
+}
+
+impl EventSplitter {
+    /// The data of the next whole event; an event without any (a comment, a keep-alive) is skipped.
+    fn next_event(&mut self) -> Option<String> {
+        while let Some((end, next)) = self.boundary() {
+            let data = Self::data(&self.buffer[..end]);
+            self.buffer.drain(..next);
+            self.searched = 0;
+            if data.is_some() {
+                return data;
+            }
+        }
+        None
+    }
+
+    /// The stream ended: what's left is its last event, which may lack the blank line.
+    fn last(self) -> Option<String> {
+        Self::data(&self.buffer)
+    }
+
+    /// The first blank line: where the event before it ends, and where the next one starts.
+    fn boundary(&mut self) -> Option<(usize, usize)> {
+        let b = &self.buffer;
+        for i in self.searched..b.len() {
+            if b[i] == b'\n' {
+                match (b.get(i + 1), b.get(i + 2)) {
+                    (Some(b'\n'), _) => return Some((i, i + 2)),
+                    (Some(b'\r'), Some(b'\n')) => return Some((i, i + 3)),
+                    _ => {}
+                }
+            }
+        }
+        // A blank line can be split between chunks: its first two bytes are looked at again.
+        self.searched = b.len().saturating_sub(2);
+        None
+    }
+
+    fn data(event: &[u8]) -> Option<String> {
+        let text = String::from_utf8_lossy(event);
+        let data: Vec<&str> = text
+            .split('\n')
+            .map(|l| l.strip_suffix('\r').unwrap_or(l))
+            .filter_map(|l| l.strip_prefix("data:"))
+            .map(|d| d.strip_prefix(' ').unwrap_or(d))
+            .collect();
+        (!data.is_empty()).then(|| data.join("\n"))
+    }
+}
+
+/// A POST answered with an SSE stream: each event's data is one message. Ends once the response to the request
+/// arrived. A stream that ends without it is an error: the request waited for its whole timeout.
 async fn read_events(inner: &Arc<Inner>, response: reqwest::Response, sent: &Message) -> crate::Result<()> {
     let wanted = if let Message::Request(r) = sent { Some(r.id.clone()) } else { None };
+    let deliver = |raw: String| {
+        let Ok(message) = serde_json::from_str::<Message>(&raw) else { return false };
+        let done = matches!(&message, Message::Response(r) if Some(&r.id) == wanted.as_ref());
+        Inner::dispatch(inner, message, raw);
+        done
+    };
     let mut stream = response.bytes_stream();
-    let mut buffer = String::new();
+    let mut events = EventSplitter::default();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| McpError::Server(format!("the server's event stream broke off: {e}")))?;
-        buffer.push_str(&String::from_utf8_lossy(&chunk).replace("\r\n", "\n"));
-        while let Some(end) = buffer.find("\n\n") {
-            let event: String = buffer.drain(..end + 2).collect();
-            let data: Vec<&str> =
-                event.lines().filter_map(|l| l.strip_prefix("data:")).map(|d| d.strip_prefix(' ').unwrap_or(d)).collect();
-            if data.is_empty() {
-                continue;
-            }
-            let raw = data.join("\n");
-            let Ok(message) = serde_json::from_str::<Message>(&raw) else { continue };
-            let done = matches!(&message, Message::Response(r) if Some(&r.id) == wanted.as_ref());
-            Inner::dispatch(inner, message, raw);
-            if done {
+        let chunk = chunk.map_err(|e| McpError::Server(format!("the server's event stream broke off: {}", without_url(&e))))?;
+        events.buffer.extend_from_slice(&chunk);
+        while let Some(raw) = events.next_event() {
+            if deliver(raw) {
                 return Ok(());
             }
         }
     }
-    Ok(())
+    if events.last().is_some_and(deliver) || wanted.is_none() {
+        return Ok(());
+    }
+    Err(McpError::Server("the server's event stream ended without an answer".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// All events of `body`, delivered `size` bytes at a time.
+    fn split(body: &[u8], size: usize) -> Vec<String> {
+        let (mut events, mut out) = (EventSplitter::default(), Vec::new());
+        for chunk in body.chunks(size) {
+            events.buffer.extend_from_slice(chunk);
+            while let Some(data) = events.next_event() {
+                out.push(data);
+            }
+        }
+        out.extend(events.last());
+        out
+    }
+
+    #[test]
+    fn events_are_the_same_however_the_body_is_cut() {
+        let body = "event: message\r\ndata: {\"a\":\"é…🛸\"}\r\n\r\n: ping\n\ndata: one\ndata:two\n\ndata: last, no blank line"
+            .as_bytes();
+        for size in 1..=body.len() {
+            assert_eq!(split(body, size), ["{\"a\":\"é…🛸\"}", "one\ntwo", "last, no blank line"], "{size} bytes at a time");
+        }
+        assert_eq!(split(b": ping\n\n", 3), Vec::<String>::new());
+    }
 }

@@ -57,6 +57,12 @@ live), 400 (bad request).
 `GET /sessions/{id}/events` is a [Server-Sent Events](https://html.spec.whatwg.org/multipage/server-sent-events.html)
 stream. Each event is one JSON object on a `data:` line, with an `id:`. The server keeps the last 2000 events of each
 session: reconnect with `Last-Event-ID: <id>` (or `?after=<id>`) to get what you missed, or `?after=0` for all of it.
+Ids only grow, also across a resume or a restart of the server, but don't start at 1: treat them as opaque.
+
+When events you haven't seen are no longer kept (more than 2000 behind, or your last id is from before the session was
+resumed), the stream starts with `{"type":"reset"}`, without an `id`. Read `GET /sessions/{id}/conversation` and
+`/pending` again, then go on with the events that follow.
+
 A `: ping` comment comes every 15 s when nothing else does.
 
 SSE rather than WebSockets: the stream only goes one way (a client says things with plain POSTs), it's plain HTTP that
@@ -75,6 +81,7 @@ ends with stream-json's `result` line (`reply`, `reason`, `steps`, `usage`, `ref
 | `question` | `id`, `questions [{question, header, options [{label, description}], multi_select}]`, `plan`? | The model asks (`ask_user`) |
 | `question_resolved` | `id`, `dismissed`, `timed_out`? | It was answered or withdrawn |
 | `warning` | `text` | A startup problem or an MCP notice |
+| `reset` | | First on a stream that can't give you everything you missed (see above) |
 | `closed` | | The session was closed; the stream ends |
 
 ## Safety
