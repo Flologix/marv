@@ -14,6 +14,9 @@ use std::io::{Read, Seek, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+/// How long a resume waits for a lock that looks held.
+pub(crate) const GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// The lock of the conversation a session is in. Dropped, it's let go.
 #[derive(Debug, Default)]
 pub(crate) struct SessionLock {
@@ -112,7 +115,12 @@ mod tests {
         assert_eq!(mine.hold(&a), Err(OpenElsewhere { pid: Some(1) }));
         assert_eq!(mine.held.as_ref().unwrap().0, lock_file(&b), "the one it has stays");
         drop(theirs);
-        assert_eq!(mine.hold(&a), Ok(()));
+        // Another test starting a process can hold a copy of it for a moment.
+        let started = std::time::Instant::now();
+        while mine.hold(&a).is_err() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(5), "never let go");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert_eq!(std::fs::read_to_string(lock_file(&a)).unwrap(), std::process::id().to_string());
         // Another session of this process isn't kept out.
         assert_eq!(SessionLock::default().hold(&a), Ok(()));

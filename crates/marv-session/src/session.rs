@@ -4177,14 +4177,22 @@ impl MarvSession {
             ResumeTarget::Id(id) => store.load(root, id).await,
         };
         let Some(saved) = saved else { return Ok(None) };
-        {
-            let mut s = self.state();
-            // A turn may have started while it loaded: refused before anything of it is stopped.
-            self.idle(&s)?;
-            // Before anything of this conversation goes: refused, it carries on as it was.
-            let file = store.file(root, &saved.id);
-            s.file_lock.hold(&file).map_err(|e| SessionError::Invalid(e.message()))?;
+        // A turn may have started while it loaded: refused before anything of it is stopped.
+        self.idle(&self.state())?;
+        // Before anything of this conversation goes: refused, it carries on as it was. A lock just let go can look held
+        // for a moment (a process being started has a copy of it until it runs its program), so it's tried again.
+        let file = store.file(root, &saved.id);
+        let started = std::time::Instant::now();
+        loop {
+            let held = self.state().file_lock.hold(&file);
+            match held {
+                Ok(()) => break,
+                Err(e) if started.elapsed() >= crate::session_lock::GRACE => return Err(SessionError::Invalid(e.message())),
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(25)).await,
+            }
         }
+        // Again after that wait.
+        self.idle(&self.state())?;
         // #319: the subagents of the conversation being left go with it (stopped, their reports dropped). Not under
         // the state lock: it tells the UI, which reads the session back.
         self.inner.browser.close();
