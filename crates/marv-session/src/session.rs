@@ -5826,6 +5826,12 @@ mod turn_tests {
             .collect()
     }
 
+    /// A hook that adds its input to `log` as one line, in one write: hooks run at the same time, and with `cat` then
+    /// `echo` their lines got mixed up.
+    fn append_line(log: &Path) -> String {
+        format!("line=$(cat); printf '%s\\n' \"$line\" >> '{}'", log.display())
+    }
+
     /// A temp project with notes.txt, and a temp folder for stores; removed on drop.
     struct Dirs {
         project: PathBuf,
@@ -10487,7 +10493,7 @@ mod turn_tests {
         let dirs = Dirs::new();
         let provider = Scripted::new(vec![say("One."), say("The summary.")]);
         let log = dirs.dir.join("events");
-        let append = format!("cat >> '{0}'; echo >> '{0}'", log.display());
+        let append = append_line(&log);
         let session = scripted(&dirs, &provider, |i| {
             i.event_hooks = lifecycle(vec![
                 (HookEvent::Notification, None, append.clone()),
@@ -10522,7 +10528,7 @@ mod turn_tests {
             {"label": "Postgres", "description": "Postgres it"}, {"label": "SQLite", "description": "SQLite it"}]}]});
         let provider = Scripted::new(vec![use_tools(vec![call("c1", "ask_user", question)]), say("Ok.")]);
         let log = dirs.dir.join("events");
-        let append = format!("cat >> '{0}'; echo >> '{0}'", log.display());
+        let append = append_line(&log);
         let ask = r#"echo '{"hookSpecificOutput":{"permissionDecision":"ask"}}'"#.to_string();
         let session = scripted(&dirs, &provider, |i| {
             i.ask = Some(Arc::new(Picks(vec![vec!["Postgres".into()]])));
@@ -10548,7 +10554,7 @@ mod turn_tests {
             {"label": "Postgres", "description": "Postgres it"}, {"label": "SQLite", "description": "SQLite it"}]}]});
         let provider = Scripted::new(vec![use_tools(vec![call("c1", "ask_user", question)]), say("Ok.")]);
         let log = dirs.dir.join("events");
-        let append = format!("cat >> '{0}'; echo >> '{0}'", log.display());
+        let append = append_line(&log);
         let mut hook = crate::notify::tests::Listener::start().await;
         let settings = crate::notify::NotifySettings { webhook: Some(hook.url.clone()), ..Default::default() };
         let notifier = crate::notify::Notifier::new(settings, false);
