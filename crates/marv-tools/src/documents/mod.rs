@@ -369,20 +369,42 @@ impl Capped {
 thread_local! {
     /// Set on the reading thread: a panic there is an answer, not something to print.
     static QUIET: Cell<bool> = const { Cell::new(false) };
+    /// Where the last quiet panic on this thread happened.
+    static PANICKED_AT: Cell<Option<String>> = const { Cell::new(None) };
 }
 
-/// Wraps the process's panic hook once, at the first document read (after the TUI installed its own), so a panic on
-/// a reading thread neither prints nor runs the TUI's hook, which would leave the terminal under a running TUI.
-fn quiet_reader_panics() {
+/// Wraps the process's panic hook once, at the first document read or tool call (after the TUI installed its own), so a
+/// caught panic neither prints nor runs the TUI's hook, which would leave the terminal under a running TUI.
+fn quiet_caught_panics() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            if !QUIET.with(Cell::get) {
+            if QUIET.with(Cell::get) {
+                PANICKED_AT.with(|at| at.set(info.location().map(|l| format!("{}:{}", l.file(), l.line()))));
+            } else {
                 previous(info);
             }
         }));
     });
+}
+
+/// Runs `work`, catching a panic in it quietly: Err is where it happened (`file:line`). Never the panic's message,
+/// which can quote the text being worked on (a page's, a server's) and would pass it off as Marv's own words.
+pub(crate) async fn catch_panic<T>(work: impl Future<Output = T>) -> Result<T, String> {
+    quiet_caught_panics();
+    let mut work = std::pin::pin!(work);
+    std::future::poll_fn(move |cx| {
+        // Per poll: the task may move to another thread between two.
+        let before = QUIET.with(|q| q.replace(true));
+        let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.as_mut().poll(cx)));
+        QUIET.with(|q| q.set(before));
+        match polled {
+            Ok(poll) => poll.map(Ok),
+            Err(_) => std::task::Poll::Ready(Err(PANICKED_AT.with(Cell::take).unwrap_or_else(|| "unknown".into()))),
+        }
+    })
+    .await
 }
 
 /// Runs `work` on its own thread (big stack, panics caught and quiet) and waits at most [`HARD_LIMIT`]. `work`
@@ -390,7 +412,7 @@ fn quiet_reader_panics() {
 pub async fn run_bounded<T: Send + 'static>(
     work: impl FnOnce(Instant) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    quiet_reader_panics();
+    quiet_caught_panics();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let deadline = Instant::now() + SOFT_LIMIT;
     std::thread::Builder::new()

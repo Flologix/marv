@@ -35,6 +35,12 @@ pub const MAX_LINE_CHARS: usize = 500;
 /// file would otherwise flood it).
 pub const LINE_BUDGET_CHARS: usize = 30_000;
 
+/// The most one read returns, in characters: past it the page ends early and says where to go on. 2000 lines of 500
+/// characters (a CSV, a JSONL log) were 250k tokens in one result.
+pub const MAX_PAGE_CHARS: usize = 60_000;
+/// Larger files aren't loaded (a multi-GB log would take several times its size in memory to show 400 lines).
+pub const MAX_READ_BYTES: u64 = 100 << 20;
+
 /// A line as read_file shows it: its number (padded to 5), →, then the line exactly as in the file.
 pub fn numbered_line(n: usize, line: &str) -> String {
     format!("{n:>5}→{line}")
@@ -70,6 +76,11 @@ pub struct ReadFile;
 
 /// The page of `text` the model reads, and its summary. `shown` names the file in errors.
 pub fn render(text: &str, offset: usize, limit: usize, shown: &str) -> Result<ToolOutput, ToolError> {
+    render_up_to(text, offset, limit, shown, MAX_PAGE_CHARS)
+}
+
+/// [`render`] with a cap of the caller's own (an `@` mention has a budget per message).
+pub fn render_up_to(text: &str, offset: usize, limit: usize, shown: &str, max_chars: usize) -> Result<ToolOutput, ToolError> {
     if text.is_empty() {
         return Ok(ToolOutput::ok("(empty file)", "empty"));
     }
@@ -81,7 +92,7 @@ pub fn render(text: &str, offset: usize, limit: usize, shown: &str) -> Result<To
     }
     let end = total.min(offset + limit - 1);
     let cap = MAX_LINE_CHARS.max(LINE_BUDGET_CHARS / (end - offset + 1));
-    let numbered: Vec<String> = lines[offset - 1..end]
+    let mut numbered: Vec<String> = lines[offset - 1..end]
         .iter()
         .enumerate()
         .map(|(i, line)| {
@@ -99,6 +110,13 @@ pub fn render(text: &str, offset: usize, limit: usize, shown: &str) -> Result<To
             numbered_line(n, &format!("{head}… (line truncated: {len} characters; offset={n} and limit=1 {whole})"))
         })
         .collect();
+    let mut chars = 0;
+    let fits = numbered.iter().take_while(|line| {
+        chars += line.chars().count() + 1;
+        chars <= max_chars
+    });
+    numbered.truncate(fits.count().max(1));
+    let end = offset + numbered.len() - 1;
     let numbered = numbered.join("\n");
     let partial = offset > 1 || end < total;
     let range = format!("lines {offset}-{end} of {total}");
@@ -178,6 +196,14 @@ impl Tool for ReadFile {
                 "pages works only for PDFs and slide decks (.pptx, .odp); use offset and limit for {shown}."
             )));
         }
+        let size = tokio::fs::metadata(&absolute).await.map_err(|e| ToolError(format!("Couldn't read {shown}: {e}")))?.len();
+        if size > MAX_READ_BYTES {
+            return Err(ToolError(format!(
+                "{shown} is {} MB; read_file reads files up to {} MB. Read the part you need with bash (head, tail, sed -n '100,200p', grep).",
+                size >> 20,
+                MAX_READ_BYTES >> 20
+            )));
+        }
         let bytes = tokio::fs::read(&absolute).await.map_err(|e| ToolError(format!("Couldn't read {shown}: {e}")))?;
         if looks_binary(&bytes) {
             ctx.file_versions.saw(&absolute, &bytes);
@@ -248,6 +274,26 @@ mod tests {
         let tools: Vec<ToolRef> = vec![Arc::new(ReadFile)];
         let call = ToolCall { id: "c".into(), name: "read_file".into(), arguments: args.to_string() };
         run_tool(&call, &ToolContext { home: "/nonexistent-home".into(), ..ToolContext::new(root.path()) }, &tools).await
+    }
+
+    #[tokio::test]
+    async fn a_page_ends_at_its_character_cap_and_says_where_to_go_on() {
+        let root = TempDir::new("read-cap");
+        root.write("log.csv", format!("{}\n", "x".repeat(499)).repeat(1000));
+        let out = run(&root, json!({"path": "log.csv", "limit": 1000})).await.result.output;
+        assert!(out.chars().count() < MAX_PAGE_CHARS + 200, "{}", out.chars().count());
+        let shown = out.lines().filter(|l| l.contains('→')).count();
+        assert!(shown > 100, "{shown}");
+        assert!(out.contains(&format!("Use offset={} to read more.", shown + 1)), "{}", &out[out.len() - 200..]);
+    }
+
+    #[tokio::test]
+    async fn a_huge_file_isnt_loaded() {
+        let root = TempDir::new("read-huge");
+        // Sparse: takes no space.
+        std::fs::File::create(root.path().join("big.log")).unwrap().set_len(MAX_READ_BYTES + 1).unwrap();
+        let out = run(&root, json!({"path": "big.log"})).await.result;
+        assert!(out.is_error && out.output.contains("reads files up to 100 MB"), "{}", out.output);
     }
 
     #[tokio::test]

@@ -170,6 +170,15 @@ mod tests {
         assert!(not_dir.is_error && not_dir.output.contains("is not a directory"));
     }
 
+    /// 0.21.0: git lists a symlinked folder as one entry, `docs`, and cutting `docs/` off it panicked.
+    #[tokio::test]
+    async fn searches_inside_a_symlinked_directory() {
+        let root = project("glob-link");
+        git(root.path(), &["init", "-q"]);
+        std::os::unix::fs::symlink("src", root.path().join("docs")).unwrap();
+        assert_eq!(run(&root, json!({"pattern": "*.ts", "path": "docs"})).await.result.output, "docs/app.ts\ndocs/greet.ts");
+    }
+
     #[tokio::test]
     async fn skips_node_modules_even_outside_git() {
         let root = project("glob-nm");

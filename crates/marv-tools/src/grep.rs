@@ -3,7 +3,8 @@
 //! Ports Marv's `src/tools/grep.ts`.
 //!
 //! - Output `path:line:text`, at most [`MAX_MATCHES`] = 100 lines (then "N more matches not shown"), each cut at
-//!   [`MAX_LINE_CHARS`] = 300; files over 1 MB and binary files are skipped; the summary counts matches and files.
+//!   [`MAX_LINE_CHARS`] = 300; binary files are skipped, and so are files over 1 MB unless
+//!   named by `path` (the result says which); the summary counts matches and files.
 //!   marv-rs (#61): a long line whose match lies past those 300 shows the 300 around the match instead (`…` and
 //!   where it starts), so a one-line JSON or a long report saved whole can be searched for what's deep in it.
 //! - A glob without a slash matches the file name anywhere (`*.ts`); with one, the project path.
@@ -137,15 +138,35 @@ impl Tool for Grep {
 
         // A saved output is searched whatever its size: it's there to be searched, and Marv wrote it (bash keeps 2M
         // characters at most).
-        let max_bytes = if is_tool_output(ctx, &target) { u64::MAX } else { MAX_FILE_BYTES };
+        // A file asked for by name is searched up to what read_file reads.
+        let max_bytes = if is_tool_output(ctx, &target) {
+            u64::MAX
+        } else if is_directory(&target) {
+            MAX_FILE_BYTES
+        } else {
+            crate::read_file::MAX_READ_BYTES
+        };
         let root = ctx.root.clone();
         let cancel = ctx.cancel.clone();
         let found = tokio::task::spawn_blocking(move || search(&root, &files, &matcher, max_bytes, &cancel))
             .await
             .map_err(|e| ToolError(format!("The search failed: {e}")))?;
 
+        // Said, or "No matches." would claim more than was looked at.
+        let skipped = if found.too_big.is_empty() {
+            String::new()
+        } else {
+            let named = found.too_big.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+            let more = if found.too_big.len() > 3 { ", …" } else { "" };
+            format!(
+                "\n\n({} over {} MB not searched: {named}{more}. Search {} with grep in bash.)",
+                plural(found.too_big.len(), "file"),
+                max_bytes / 1_000_000,
+                if is_directory(&target) { "one by its path, or" } else { "it" },
+            )
+        };
         if found.count == 0 {
-            return Ok(ToolOutput::ok("No matches.", "0 matches"));
+            return Ok(ToolOutput::ok(format!("No matches.{skipped}"), "0 matches"));
         }
         let more = if found.count > MAX_MATCHES {
             format!("\n\n({} more matches not shown; narrow the search.)", found.count - MAX_MATCHES)
@@ -153,7 +174,7 @@ impl Tool for Grep {
             String::new()
         };
         let out = ToolOutput::ok(
-            format!("{}{more}", found.lines.join("\n")),
+            format!("{}{more}{skipped}", found.lines.join("\n")),
             format!("{} in {}", plural(found.count, "match"), plural(found.files, "file")),
         );
         // Lines of a saved MCP output are still the server's text (#61).
@@ -167,6 +188,8 @@ struct Found {
     lines: Vec<String>,
     count: usize,
     files: usize,
+    /// The files left out for their size.
+    too_big: Vec<String>,
 }
 
 /// Searches the files (project-relative, or absolute: a saved output) one by one, skipping those over `max_bytes`;
@@ -185,8 +208,13 @@ fn search(
             break;
         }
         let path = root.join(file);
-        if std::fs::metadata(&path).map_or(true, |m| m.len() > max_bytes) {
-            continue;
+        match std::fs::metadata(&path) {
+            Ok(m) if m.len() > max_bytes => {
+                found.too_big.push(file.clone());
+                continue;
+            }
+            Ok(_) => {}
+            Err(_) => continue,
         }
         let Ok(bytes) = std::fs::read(&path) else { continue };
         if looks_binary(&bytes) {
@@ -287,7 +315,10 @@ mod tests {
         root.write("big.txt", format!("hit\n{}", "y".repeat(1_100_000)));
         let out = run(&root, json!({"pattern": "hit"})).await.result;
         assert_eq!(out.summary, "121 matches in 2 files");
-        assert!(out.output.ends_with("\n\n(21 more matches not shown; narrow the search.)"));
+        assert!(
+            out.output
+                .contains("\n\n(21 more matches not shown; narrow the search.)\n\n(1 file over 1 MB not searched: big.txt.")
+        );
         assert_eq!(out.output.lines().filter(|l| l.contains(":hit")).count(), 100);
         let long = run(&root, json!({"pattern": "hit", "path": "long.txt"})).await.result;
         assert_eq!(long.output.chars().count(), "long.txt:1:".len() + MAX_LINE_CHARS);
@@ -367,6 +398,17 @@ mod tests {
         ctx.cancel.cancel();
         let out = Grep.run(&GrepInput { pattern: "greet".into(), path: None, glob: None, ignore_case: None }, &ctx).await;
         assert_eq!(out.unwrap().output, "No matches.");
+    }
+
+    /// "No matches." over a file that was never looked at read as proof the name isn't there.
+    #[tokio::test]
+    async fn a_file_too_big_to_search_is_named_and_searched_when_asked_for() {
+        let root = project("grep-big");
+        root.write("data.jsonl", format!("{}needle\n", "filler line\n".repeat(100_000)));
+        let out = run(&root, json!({"pattern": "needle"})).await.result.output;
+        assert!(out.starts_with("No matches.") && out.contains("1 file over 1 MB not searched: data.jsonl"), "{out}");
+        let out = run(&root, json!({"pattern": "needle", "path": "data.jsonl"})).await.result.output;
+        assert_eq!(out, "data.jsonl:100001:needle");
     }
 
     #[test]
