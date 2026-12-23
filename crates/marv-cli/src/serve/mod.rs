@@ -576,6 +576,7 @@ fn send(served: &Arc<Served>, text: String) -> Response<Body> {
 /// `GET /sessions/{id}/events`: the logged events after `after`, then each new one, as Server-Sent Events.
 fn events(live: Arc<Live>, after: u64) -> Response<Body> {
     struct Stream {
+        missed: bool,
         backlog: VecDeque<Logged>,
         rx: tokio::sync::broadcast::Receiver<Logged>,
         last: u64,
@@ -586,13 +587,17 @@ fn events(live: Arc<Live>, after: u64) -> Response<Body> {
     fn frame((n, event): &Logged) -> Bytes {
         Bytes::from(format!("id: {n}\ndata: {event}\n\n"))
     }
-    let (backlog, rx) = live.subscribe(after);
+    let live::Subscription { missed, backlog, rx } = live.subscribe(after);
     let mut ping = tokio::time::interval(PING);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let state = Stream { backlog: backlog.into(), rx, last: after, live, ping, done: false };
+    let state = Stream { missed, backlog: backlog.into(), rx, last: 0, live, ping, done: false };
     let stream = futures::stream::unfold(state, |mut s| async move {
         if s.done {
             return None;
+        }
+        if std::mem::take(&mut s.missed) {
+            // No `id`: it isn't one of the log's, and mustn't move the client's Last-Event-ID.
+            return Some((Bytes::from_static(b"data: {\"type\":\"reset\"}\n\n"), s));
         }
         if let Some(entry) = s.backlog.pop_front() {
             s.last = entry.0;

@@ -5,7 +5,7 @@
 //! for stream-json reads this stream too. What a person answers arrives as events of its own: `approval_request` /
 //! `approval_resolved` and `question` / `question_resolved`. Each event gets a sequence number (the SSE `id`), and the
 //! last [`LOG_CAP`] are kept, so a client that connects late or reconnects (`Last-Event-ID`) misses nothing recent,
-//! pending requests included.
+//! pending requests included. One that missed more is told so first (a `reset` event): it reads the conversation again.
 //!
 //! The safety model is the TUI's: the session's own approval layer ("always" scopes, must-ask, once) runs first, and
 //! only what it would ask a person reaches [`ServeApprover`]. With no client attached, a request waits (an event in
@@ -29,6 +29,14 @@ pub const LOG_CAP: usize = 2000;
 /// One logged event: its number and its JSON text.
 pub type Logged = (u64, Arc<str>);
 
+/// [`Live::subscribe`]'s answer.
+pub struct Subscription {
+    /// Events before the backlog are gone (dropped past [`LOG_CAP`], or from before the session was resumed).
+    pub missed: bool,
+    pub backlog: Vec<Logged>,
+    pub rx: broadcast::Receiver<Logged>,
+}
+
 /// A session's event log and the requests waiting on a person.
 pub struct Live {
     log: Mutex<Log>,
@@ -42,10 +50,27 @@ pub struct Live {
     pub closed: CancellationToken,
 }
 
-#[derive(Default)]
 struct Log {
+    /// The last event's number.
     next: u64,
+    /// The number before the first event's.
+    start: u64,
     events: VecDeque<Logged>,
+}
+
+impl Log {
+    /// Numbers start at the clock's milliseconds, not at 1: a session resumed (or a server restarted) numbers past
+    /// everything a client saw before, so its old `Last-Event-ID` can't pass for one of this log's.
+    fn new() -> Self {
+        let start = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        Self { next: start, start, events: VecDeque::new() }
+    }
+
+    /// A client that has the events up to `after` (0: none) can't be brought up to date from what's kept.
+    fn missed(&self, after: u64) -> bool {
+        let kept_from = self.events.front().map_or(self.next, |(n, _)| n - 1);
+        if after == 0 { kept_from > self.start } else { after < kept_from || after > self.next }
+    }
 }
 
 struct PendingApproval {
@@ -74,7 +99,7 @@ impl Live {
     pub fn new(timeout: Option<Duration>) -> Arc<Self> {
         let (tx, _) = broadcast::channel(1024);
         Arc::new(Self {
-            log: Mutex::default(),
+            log: Mutex::new(Log::new()),
             tx,
             approvals: Mutex::default(),
             questions: Mutex::default(),
@@ -97,11 +122,14 @@ impl Live {
         let _ = self.tx.send(entry);
     }
 
-    /// The logged events after `after`, and a receiver for what comes next.
-    pub fn subscribe(&self, after: u64) -> (Vec<Logged>, broadcast::Receiver<Logged>) {
+    /// What a client that has the events up to `after` (0: none) gets first, and a receiver for what comes next.
+    pub fn subscribe(&self, after: u64) -> Subscription {
         let log = self.log.lock().unwrap_or_else(|e| e.into_inner());
         let rx = self.tx.subscribe();
-        (log.events.iter().filter(|(n, _)| *n > after).cloned().collect(), rx)
+        let missed = log.missed(after);
+        // A number from another run of the session says nothing about this one's events: all of them.
+        let after = if after > log.next { 0 } else { after };
+        Subscription { missed, backlog: log.events.iter().filter(|(n, _)| *n > after).cloned().collect(), rx }
     }
 
     fn new_id(&self, prefix: &str) -> String {
@@ -332,7 +360,7 @@ mod tests {
         live.answer_approval(&id, "no", Some("use the cached build")).unwrap();
         assert_eq!(asked.await.unwrap(), Decision::Declined("use the cached build".into()));
         assert_eq!(live.answer_approval(&id, "yes", None), Err(AnswerError::Unknown), "answered once");
-        let (log, _) = live.subscribe(0);
+        let log = live.subscribe(0).backlog;
         let types: Vec<String> =
             log.iter().map(|(_, e)| serde_json::from_str::<Value>(e).unwrap()["type"].as_str().unwrap().to_string()).collect();
         assert_eq!(types, ["approval_request", "approval_resolved"]);
@@ -368,7 +396,30 @@ mod tests {
         for n in 0..3 {
             live.publish(json!({"type": "note", "n": n}));
         }
-        let (log, _) = live.subscribe(1);
-        assert_eq!(log.iter().map(|(n, _)| *n).collect::<Vec<_>>(), [2, 3]);
+        let first = live.subscribe(0).backlog[0].0;
+        let log = live.subscribe(first).backlog;
+        assert_eq!(log.iter().map(|(n, _)| *n).collect::<Vec<_>>(), [first + 1, first + 2]);
+    }
+
+    #[test]
+    fn a_client_that_missed_events_is_told() {
+        let live = Live::new(None);
+        assert!(!live.subscribe(0).missed, "nothing happened yet");
+        for n in 0..LOG_CAP {
+            live.publish(json!({"n": n}));
+        }
+        let all = live.subscribe(0);
+        assert!(!all.missed);
+        let (first, last) = (all.backlog[0].0, all.backlog[LOG_CAP - 1].0);
+        assert!(!live.subscribe(first).missed && !live.subscribe(last).missed);
+        live.publish(json!({"n": "one more"}));
+        live.publish(json!({"n": "two more"}));
+        assert!(live.subscribe(0).missed && live.subscribe(first).missed);
+        assert!(!live.subscribe(first + 1).missed, "it has the last one dropped");
+        // A number from before a resume, or from a clock set back since: everything kept, and the word that it isn't all.
+        for elsewhere in [3, last + 1_000_000] {
+            let got = live.subscribe(elsewhere);
+            assert!(got.missed && got.backlog.len() == LOG_CAP, "{elsewhere}");
+        }
     }
 }
