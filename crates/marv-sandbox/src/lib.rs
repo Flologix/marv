@@ -19,6 +19,7 @@
 //! - [`seatbelt_backend`]: the Seatbelt backend (macOS): `sandbox-exec`, `marv __guard`, the private `TMPDIR` (#166).
 //! - [`fs`]: the file system as the sandbox checks it ([`FsProbe`]), injectable for tests.
 //! - [`git_guard`]: `.git` read-only or a placeholder for commands that run without asking; worktree records.
+//! - [`mise`]: the folders mise's shims lead to, on the sandbox's `PATH`.
 //! - [`notes`]: the `Marv:` notes bash appends (stand-in home, missing network, gh, read-only .git).
 //! - [`roots`]: the session's added folders (#307, `--add-dir`): which folders may be added, what stays read-only in them.
 //! - [`runtime`]: Marv's runtime folder (mesh and process sockets): one rule per platform, `MARV_RUNTIME_DIR`.
@@ -30,6 +31,7 @@ pub mod fs;
 pub mod git_guard;
 pub mod home;
 pub mod host_env;
+pub mod mise;
 pub mod notes;
 pub mod paths;
 pub mod plan;
@@ -257,7 +259,7 @@ impl Sandbox {
             root: root.to_path_buf(),
             other_home,
             network: mounts.network,
-            path: self.path.clone(),
+            path: mise::sandbox_path(&self.path, root, &home),
             lang: self.lang.clone(),
             read_only: mounts.read_only.iter().chain(&added_read_only).cloned().collect(),
             // The session's extra writable folders (#98) and added folders (#307), with this command's own on top.
