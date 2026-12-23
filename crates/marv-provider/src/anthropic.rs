@@ -685,9 +685,10 @@ impl ReplyAssembler {
         }
     }
 
-    /// #64: a tool call is mid-stream (a drop now can't be continued).
+    /// #64: the reply has a tool call, mid-stream or whole (a drop now can't be continued: the calls go out only with a
+    /// finished reply, so continuing from the text would lose one).
     pub fn tool_call_in_progress(&self) -> bool {
-        self.open_tool.is_some()
+        self.open_tool.is_some() || !self.calls.is_empty()
     }
 
     fn usage(&mut self, usage: Option<WireUsage>) {
@@ -848,7 +849,8 @@ impl ReplyAssembler {
             match r.as_str() {
                 "end_turn" | "stop_sequence" => "stop",
                 "tool_use" => "tool_calls",
-                "max_tokens" => "length",
+                // The prompt and the reply filled the window: cut off, as at the output limit.
+                "max_tokens" | "model_context_window_exceeded" => "length",
                 other => other,
             }
             .to_string()

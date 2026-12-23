@@ -353,6 +353,9 @@ async fn ask(options: &SummarizeOptions<'_>, request: &[ChatTurn], tool_choice: 
     while let Some(event) = events.next().await {
         match event {
             ProviderEvent::TextDelta(t) => text.push_str(&t),
+            // #64: the next attempt goes on from what this one sent. Dropping it left a summary that began mid-way, in
+            // place of the history.
+            ProviderEvent::Retry { continued: true, .. } => {}
             ProviderEvent::Retry { .. } | ProviderEvent::Discard { .. } => {
                 // The provider is asking again from the start: drop what the failed attempt sent.
                 text.clear();
@@ -740,6 +743,24 @@ mod tests {
             ProviderEvent::Done { reason: None },
         ]]);
         assert_eq!(run(&model, &history(), &[], None).await, Ok("Summary: scroll glide added.".into()));
+    }
+
+    /// #64: a continued retry sends only the rest.
+    #[tokio::test]
+    async fn a_continued_retry_mid_summary_keeps_its_start() {
+        let model = ScriptedProvider::new(vec![vec![
+            ProviderEvent::TextDelta("Summary: the objective, ".into()),
+            ProviderEvent::Retry {
+                attempt: 1,
+                max: 2,
+                message: "connection lost, retrying (1/2)…".into(),
+                continued: true,
+                cause: Default::default(),
+            },
+            ProviderEvent::TextDelta("then the rest.".into()),
+            ProviderEvent::Done { reason: None },
+        ]]);
+        assert_eq!(run(&model, &history(), &[], None).await, Ok("Summary: the objective, then the rest.".into()));
     }
 
     #[tokio::test]

@@ -2952,6 +2952,7 @@ impl MarvSession {
                 crate::mesh::parent_id(),
                 taint,
                 radio_read,
+                stop.clone(),
             ));
         }
         // A direct call to a deferred MCP tool runs as the mcp_call it meant (#14), and its result says so.

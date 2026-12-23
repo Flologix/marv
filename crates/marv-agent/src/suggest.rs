@@ -71,7 +71,7 @@ pub async fn suggest(options: SuggestOptions<'_>) -> Option<String> {
     while let Some(event) = events.next().await {
         match event {
             ProviderEvent::TextDelta(t) => text.push_str(&t),
-            ProviderEvent::Retry { .. } => text.clear(),
+            ProviderEvent::Retry { continued, .. } if !continued => text.clear(),
             ProviderEvent::ToolCall(_) | ProviderEvent::Error(_) => return None,
             ProviderEvent::Done { reason } if reason.as_deref() == Some("length") => return None,
             ProviderEvent::Usage(usage, _) => {
