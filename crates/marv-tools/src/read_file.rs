@@ -76,6 +76,11 @@ pub struct ReadFile;
 
 /// The page of `text` the model reads, and its summary. `shown` names the file in errors.
 pub fn render(text: &str, offset: usize, limit: usize, shown: &str) -> Result<ToolOutput, ToolError> {
+    render_up_to(text, offset, limit, shown, MAX_PAGE_CHARS)
+}
+
+/// [`render`] with a cap of the caller's own (an `@` mention has a budget per message).
+pub fn render_up_to(text: &str, offset: usize, limit: usize, shown: &str, max_chars: usize) -> Result<ToolOutput, ToolError> {
     if text.is_empty() {
         return Ok(ToolOutput::ok("(empty file)", "empty"));
     }
@@ -108,7 +113,7 @@ pub fn render(text: &str, offset: usize, limit: usize, shown: &str) -> Result<To
     let mut chars = 0;
     let fits = numbered.iter().take_while(|line| {
         chars += line.chars().count() + 1;
-        chars <= MAX_PAGE_CHARS
+        chars <= max_chars
     });
     numbered.truncate(fits.count().max(1));
     let end = offset + numbered.len() - 1;

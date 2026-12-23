@@ -343,7 +343,7 @@ fn file_part(resolved: &Resolved, budget: &mut usize, seen: &mut Vec<(PathBuf, V
     *budget = budget.saturating_sub(used);
     // A file bigger than what was read: the rest is counted as unknown, so read_file's note still offers the rest.
     let body = if whole { text.into_owned() } else { format!("{text}\n…") };
-    match marv_tools::read_file::render(&body, 1, lines, shown) {
+    match marv_tools::read_file::render_up_to(&body, 1, lines, shown, usize::MAX) {
         Ok(out) => {
             let summary = if out.summary.starts_with("lines ") { format!("{}, cut", out.summary) } else { out.summary };
             (crate::provenance::fence(Provenance::Project, shown, &out.output), summary)
