@@ -211,7 +211,7 @@ pub use crate::announce::{
 pub use crate::claims::{UNCHECKED_CLAIM_NOTE, claims_a_passing_check};
 use crate::repetition::{
     FailureLoopState, LoopVerdict, ReadPages, RepeatState, ToolCallKey, ToolLoopState, detect_text_repetition, failed_unchanged,
-    failing_command_note, make_tool_key, only_reads, read_on_note, tool_loop_detected, with_offset,
+    failing_command_note, make_tool_key, only_reads, read_on_note, tool_loop_detected, waits, with_offset,
 };
 pub use crate::send_now::{SendNow, at_step_boundary};
 
@@ -1851,7 +1851,12 @@ impl LoopState {
                 ToolCallKey { args: format!("{}\u{0}{last}", key.args), name: key.name }
             })
             .collect();
-        let hit = !aborted && !calls.is_empty() && tool_loop_detected(&mut self.tool_loop, keys.clone());
+        // Waiting isn't looping: what such a call returns changes with time, and so may what the others read.
+        let waiting = calls.iter().any(|call| waits(&call.name, &call.arguments));
+        if waiting {
+            self.tool_loop.forget_steps();
+        }
+        let hit = !aborted && !calls.is_empty() && !waiting && tool_loop_detected(&mut self.tool_loop, keys.clone());
         // The first time every call is answered with the note (showing the call) instead of running; after the
         // warning, with the final-turn note; after that the turn stops, every call answered (the history must be
         // valid) with what happened (Marv: the cut-off text, which misled the model).
@@ -2114,8 +2119,11 @@ impl LoopState {
                 }
                 let ran = run.result.summary.as_deref() != Some("not run") && !run.declined;
                 let unchanged = failed_unchanged(&call.name, run.invalid.is_some(), run.result.is_error, &run.changed);
-                let repeat =
-                    if ran { self.repeats.record(&call.name, &call.arguments, &run.result.output, unchanged) } else { None };
+                let repeat = if ran {
+                    self.repeats.record(&call.name, &call.arguments, &run.result.output, run.result.is_error, unchanged)
+                } else {
+                    None
+                };
                 // Progress for the tool-loop guard: a call that ran and succeeded (not a guard's "not run" note), and
                 // that didn't only return what it had returned before.
                 if run.invalid.is_none()
@@ -2139,11 +2147,11 @@ impl LoopState {
                 }
                 let footer = time_left_note(self.options.deadline);
                 // After the tool's own text, in the history only (like the footer): the guards compare that text.
-                let note = repeat.as_ref().map(|note| format!("\n\n{note}")).unwrap_or_default();
+                let note = repeat.as_ref().map(|r| format!("\n\n{}", r.note)).unwrap_or_default();
                 self.answer_with(&call, &run.result.output, &format!("{note}{footer}"), unchanged);
-                if let Some(text) = repeat {
-                    tools.repeated += 1;
-                    self.emit(LoopEvent::Note { kind: NoteKind::ToolLoop, text });
+                if let Some(repeat) = repeat {
+                    tools.repeated += usize::from(repeat.looping);
+                    self.emit(LoopEvent::Note { kind: NoteKind::ToolLoop, text: repeat.note });
                 }
                 if !footer.is_empty() {
                     self.emit(LoopEvent::Note { kind: NoteKind::TimeLeft, text: footer.trim().to_string() });
@@ -5298,6 +5306,59 @@ mod tests {
         assert_eq!(tool_loops(&events), [true, true, true, true, true, true, false]);
         assert_eq!(end(&events), Some(StopReason::Loop));
         assert!(tool_texts(&history)[3].contains("the 4th time"));
+    }
+
+    /// Runs `calls`, one a step; the `n`th (from 1) returns what `output` says.
+    async fn one_by_one(
+        calls: Vec<ToolCall>,
+        output: impl Fn(usize) -> String + Send + Sync + 'static,
+    ) -> (Vec<LoopEvent>, usize) {
+        let ran = Arc::new(AtomicUsize::new(0));
+        let count = ran.clone();
+        let run: RunFn = Arc::new(move |c, _| {
+            let text = output(count.fetch_add(1, Ordering::SeqCst) + 1);
+            Box::pin(async move { Ok(ok(text, c.id.clone())) })
+        });
+        let mut script: Vec<_> = calls.iter().map(|c| use_tools(std::slice::from_ref(c))).collect();
+        script.push(say("Done."));
+        let runner = FakeRunner { run, parallel: |_| false };
+        let events = collect(options(Arc::new(ScriptedProvider::new(script)), &history(vec![user("go")]), runner)).await;
+        (events, ran.load(Ordering::SeqCst))
+    }
+    fn tool_call(i: usize, name: &str, args: serde_json::Value) -> ToolCall {
+        ToolCall { id: format!("t{i}"), name: name.into(), arguments: args.to_string() }
+    }
+
+    #[tokio::test]
+    async fn waiting_for_a_slow_job_is_not_a_loop() {
+        // A 35-minute build awaited with the default 300 s: the 4th wait was refused and the 6th ended the run.
+        let wait = |i| tool_call(i, "wait", serde_json::json!({"conditions": [{"type": "port", "port": 3000}]}));
+        let timed_out = |n: usize| if n < 7 { "Timed out after 300 s: none fired.".into() } else { "After 12 s: open.".into() };
+        let (events, ran) = one_by_one((1..=7).map(wait).collect(), timed_out).await;
+        assert!(tool_loops(&events).is_empty() && notes(&events, NoteKind::ToolLoop).is_empty());
+        assert_eq!((ran, end(&events)), (7, Some(StopReason::End)));
+
+        // A quiet build's log: every look runs, so the one with something new gets through.
+        let logs = |i| tool_call(i, "process", serde_json::json!({"action": "logs", "name": "build"}));
+        let quiet = |n: usize| if n < 8 { "Logs of build (running), last 1 line:\n...".into() } else { "built".into() };
+        let (events, ran) = one_by_one((1..=8).map(logs).collect(), quiet).await;
+        assert!(tool_loops(&events).is_empty());
+        assert_eq!(notes(&events, NoteKind::ToolLoop), (4..=7).map(crate::repetition::poll_note).collect::<Vec<_>>());
+        assert_eq!((ran, end(&events)), (8, Some(StopReason::End)));
+
+        // Reads between waits are looks at something that may have changed.
+        let mixed = |i: usize| if i % 2 == 0 { wait(i) } else { read_call(&format!("r{i}"), "log", serde_json::json!({})) };
+        let (events, ran) = one_by_one((1..=30).map(mixed).collect(), |n| format!("{}", n % 2)).await;
+        assert!(tool_loops(&events).is_empty() && notes(&events, NoteKind::ToolLoop).is_empty());
+        assert_eq!((ran, end(&events)), (30, Some(StopReason::End)));
+    }
+
+    #[tokio::test]
+    async fn waiting_for_what_never_happens_ends_in_the_end() {
+        let wait = |i| tool_call(i, "wait", serde_json::json!({"conditions": [{"type": "port", "port": 3000}]}));
+        let (events, ran) = one_by_one((1..=40).map(wait).collect(), |_| "Timed out after 300 s: none fired.".into()).await;
+        assert_eq!(tool_loops(&events), [true, true, true, true, true, true, false]);
+        assert_eq!((ran, end(&events)), (crate::repetition::WAIT_REPEATS + 6, Some(StopReason::Loop)));
     }
 
     #[tokio::test]

@@ -53,6 +53,12 @@
 //!   [`FailureLoopState`] nor [`RepeatState`], and [`RepeatState`] counts it: the same call failing the same way
 //!   [`EDIT_FAILURE_REPEATS`] (3) times gets [`same_failure_note`]. It still runs (an edit refused as "not read yet"
 //!   works after a read). A read-only command counts like a read, unless it waits ([`waits`]).
+//! - **Waiting isn't looping** (marv-rs): a `wait` that times out, or `process` logs of a quiet build, returns the same
+//!   text again because nothing happened yet, and the cycle check refused the 4th and ended the run on the 6th: a
+//!   25-minute build awaited with the default 300 s waits. A step with a call that waits or looks at something that
+//!   changes by itself ([`waits`]) is left out of the cycle check, always runs, and is judged by its result: from the
+//!   [`POLL_HINT_AT`]th identical look the model is pointed to the wait tool, and only [`WAIT_REPEATS`] (20) identical
+//!   results in a row are escalated, like a loop of reads.
 //! - **Counts in the notes are real** (marv-rs): [`ToolLoopState::times`] counts one call's own repeats; the length of
 //!   the history (which the note used) also counted the other steps in it.
 //!
@@ -290,6 +296,14 @@ fn cycle_detected(history: &[Vec<ToolCallKey>]) -> bool {
     false
 }
 
+impl ToolLoopState {
+    /// Forgets the steps so far: something changed, or time passed.
+    pub fn forget_steps(&mut self) {
+        self.history.clear();
+        self.sent.clear();
+    }
+}
+
 /// Adds a step's calls to the state. Returns true when a loop is detected.
 pub fn tool_loop_detected(state: &mut ToolLoopState, calls: Vec<ToolCallKey>) -> bool {
     // A write tool resets the entire history: re-reading a file after editing it is legitimate.
@@ -494,12 +508,54 @@ pub fn failed_unchanged(name: &str, invalid: bool, is_error: bool, changed: &[St
     invalid || (is_error && changed.is_empty() && name != "bash" && WRITE_TOOLS.contains(&name))
 }
 
-/// Whether a call spends time waiting: what it returns may change with time alone.
+/// The same result from this many waits, or looks at a process, in a row (with nothing changed in between) is a loop:
+/// 100 minutes of `wait` at its default timeout, of something that never happens.
+pub const WAIT_REPEATS: usize = 20;
+/// From this many identical looks at a process, its result says to use the wait tool.
+pub const POLL_HINT_AT: usize = 4;
+
+/// What an unchanged look at a background process ends with.
+pub fn poll_note(times: usize) -> String {
+    format!(
+        "Marv: nothing new in {times} looks. Don't poll: if you have the wait tool, call it with a process_output condition (the process's name and a pattern), and it returns as soon as that is printed."
+    )
+}
+
+/// What the result of a wait that keeps ending the same way ends with.
+pub fn wait_note(times: usize) -> String {
+    format!(
+        "Marv: {times} times in a row this returned the same thing. Check that what you're waiting for is still running and can still happen. If not, stop waiting and do something else, or tell the user what's in the way."
+    )
+}
+
+/// Whether a call waits, or looks at something that changes by itself: what it returns may change with time alone.
+/// The wait tool, herdr's `wait`, a background process's logs and list, a command that sleeps or waits.
 pub fn waits(name: &str, arguments: &str) -> bool {
-    name == "bash"
-        && command_of(arguments).is_some_and(|c| {
+    let action = || Some(serde_json::from_str::<Value>(arguments).ok()?.get("action")?.as_str()?.to_string());
+    match name {
+        "wait" => true,
+        "process" => matches!(action().as_deref(), Some("logs" | "list")),
+        "herdr" => action().as_deref() == Some("wait"),
+        "bash" => command_of(arguments).is_some_and(|c| {
             c.split(|ch: char| ch.is_whitespace() || ";&|()".contains(ch)).any(|word| word == "sleep" || word == "wait")
-        })
+        }),
+        _ => false,
+    }
+}
+
+/// A call that returned what it had returned before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Repeat {
+    /// What its result ends with.
+    pub note: String,
+    /// It counts as a loop's call; otherwise the note is only a hint.
+    pub looping: bool,
+}
+
+impl Repeat {
+    fn at(times: usize, limit: usize, note: fn(usize) -> String) -> Option<Self> {
+        (times >= limit).then(|| Self { note: note(times), looping: true })
+    }
 }
 
 /// One call's results: what it returned last, and when (in calls) it returned that.
@@ -517,39 +573,53 @@ pub struct RepeatState {
 }
 
 impl RepeatState {
-    /// Notes a call that ran and its result (the tool's own text). The note for the model when it's repeating itself.
+    /// Notes a call that ran and its result (the tool's own text). What to tell the model when it's repeating itself.
     /// `unchanged`: it failed before it changed anything ([`failed_unchanged`]).
-    pub fn record(&mut self, name: &str, arguments: &str, output: &str, unchanged: bool) -> Option<String> {
+    pub fn record(&mut self, name: &str, arguments: &str, output: &str, is_error: bool, unchanged: bool) -> Option<Repeat> {
         self.calls += 1;
+        let reads = reads(name, arguments);
+        // A command that waits and then does something (`sleep 5; npm test`) is that something.
+        if waits(name, arguments) && (reads || name != "bash") {
+            // However far apart: a wait is a step of its own. One that fails ("no process named x") isn't waiting.
+            let times = self.count(name, arguments, output, u32::MAX);
+            // Time passed for everything else: a log file read again after each wait isn't a loop of reads.
+            if !is_error {
+                self.seen.retain(|key, _| waits(&key.name, &key.args));
+            }
+            return match name {
+                _ if is_error => Repeat::at(times, RESULT_REPEATS, same_result_note),
+                _ if times >= WAIT_REPEATS => Repeat::at(times, WAIT_REPEATS, wait_note),
+                "process" if times >= POLL_HINT_AT => Some(Repeat { note: poll_note(times), looping: false }),
+                _ => None,
+            };
+        }
         if unchanged {
             // Other tools' refusals are left to the cycle check, which these reset.
             if !WRITE_TOOLS.contains(&name) {
                 return None;
             }
-            let times = self.count(name, arguments, output);
-            return (times >= EDIT_FAILURE_REPEATS).then(|| same_failure_note(times));
+            let times = self.count(name, arguments, output, REPEAT_WINDOW);
+            return Repeat::at(times, EDIT_FAILURE_REPEATS, if name == "bash" { same_result_note } else { same_failure_note });
         }
-        if !reads(name, arguments) {
+        if !reads {
             if may_have_changed(name, output) {
                 self.seen.clear();
             }
             return None;
         }
-        if waits(name, arguments) {
-            return None;
-        }
-        let times = self.count(name, arguments, output);
-        (times >= RESULT_REPEATS).then(|| same_result_note(times))
+        let times = self.count(name, arguments, output, REPEAT_WINDOW);
+        Repeat::at(times, RESULT_REPEATS, same_result_note)
     }
 
-    fn count(&mut self, name: &str, arguments: &str, output: &str) -> usize {
+    /// How many of the last `window` calls were this one and returned this.
+    fn count(&mut self, name: &str, arguments: &str, output: &str, window: u32) -> usize {
         let result = crate::agent::result_hash(output);
         let now = self.calls;
         let seen = self.seen.entry(make_tool_key(name, arguments)).or_insert(Seen { result, at: Vec::new() });
         if seen.result != result {
             *seen = Seen { result, at: Vec::new() };
         }
-        seen.at.retain(|at| now - at < REPEAT_WINDOW);
+        seen.at.retain(|at| now - at < window);
         seen.at.push(now);
         seen.at.len()
     }
@@ -1008,37 +1078,41 @@ mod tests {
         assert!(failed.repeated("bash", &test).is_some());
     }
 
+    fn looping(note: String) -> Option<Repeat> {
+        Some(Repeat { note, looping: true })
+    }
+
     #[test]
     fn the_same_result_a_fourth_time_is_a_repeat_whatever_ran_between_unless_something_changed() {
         let mut state = RepeatState::default();
         let (a, b) = (r#"{"path": "a"}"#, r#"{"path": "b"}"#);
         for _ in 0..3 {
-            assert_eq!(state.record("read_file", a, "A", false), None);
-            assert_eq!(state.record("read_file", b, "B", false), None);
+            assert_eq!(state.record("read_file", a, "A", false, false), None);
+            assert_eq!(state.record("read_file", b, "B", false, false), None);
             // Neither a command that only reads nor one that failed hides it.
-            assert_eq!(state.record("bash", &bash("ls"), "a b\n\n[exit code 0]", false), None);
-            assert_eq!(state.record("bash", &bash("make"), "error: x\n\n[exit code 2]", false), None);
+            assert_eq!(state.record("bash", &bash("ls"), "a b\n\n[exit code 0]", false, false), None);
+            assert_eq!(state.record("bash", &bash("make"), "error: x\n\n[exit code 2]", false, false), None);
         }
-        assert_eq!(state.record("read_file", a, "A", false), Some(same_result_note(4)));
+        assert_eq!(state.record("read_file", a, "A", false, false), looping(same_result_note(4)));
         // Another result starts over; so does a change.
-        assert_eq!(state.record("read_file", a, "A2", false), None);
-        assert_eq!(state.record("edit_file", a, "Edited a", false), None);
-        assert_eq!(state.record("read_file", b, "B", false), None);
+        assert_eq!(state.record("read_file", a, "A2", false, false), None);
+        assert_eq!(state.record("edit_file", a, "Edited a", false, false), None);
+        assert_eq!(state.record("read_file", b, "B", false, false), None);
     }
 
     #[test]
     fn an_edit_failing_the_same_way_a_third_time_is_a_repeat_and_resets_nothing() {
         let mut state = RepeatState::default();
         let edit = r#"{"path": "a", "old_string": "x", "new_string": "y"}"#;
-        assert_eq!(state.record("edit_file", edit, "old_string was not found", true), None);
-        assert_eq!(state.record("edit_file", edit, "old_string was not found", true), None);
-        assert_eq!(state.record("edit_file", edit, "old_string was not found", true), Some(same_failure_note(3)));
+        assert_eq!(state.record("edit_file", edit, "old_string was not found", true, true), None);
+        assert_eq!(state.record("edit_file", edit, "old_string was not found", true, true), None);
+        assert_eq!(state.record("edit_file", edit, "old_string was not found", true, true), looping(same_failure_note(3)));
         // Another error is news, and a change (here a patch that stopped part-way) starts over.
-        assert_eq!(state.record("edit_file", edit, "a wasn't read yet", true), None);
-        assert_eq!(state.record("edit_file", edit, "a wasn't read yet", true), None);
+        assert_eq!(state.record("edit_file", edit, "a wasn't read yet", true, true), None);
+        assert_eq!(state.record("edit_file", edit, "a wasn't read yet", true, true), None);
         assert!(!failed_unchanged("apply_patch", false, true, &["b".into()]));
-        assert_eq!(state.record("apply_patch", "{}", "The patch stopped part-way.", false), None);
-        assert_eq!(state.record("edit_file", edit, "a wasn't read yet", true), None);
+        assert_eq!(state.record("apply_patch", "{}", "The patch stopped part-way.", false, false), None);
+        assert_eq!(state.record("edit_file", edit, "a wasn't read yet", true, true), None);
         // A failed subagent may have changed something; a refused call never ran.
         assert!(!failed_unchanged("agent", false, true, &[]) && !failed_unchanged("bash", false, true, &[]));
         assert!(failed_unchanged("agent", true, true, &[]) && failed_unchanged("write_file", false, true, &[]));
@@ -1060,7 +1134,7 @@ mod tests {
         let mut state = RepeatState::default();
         let mut times = |command: &str| {
             state.clear();
-            (0..4).filter_map(|_| state.record("bash", &bash(command), "same\n\n[exit code 0]", false)).count()
+            (0..4).filter_map(|_| state.record("bash", &bash(command), "same\n\n[exit code 0]", false, false)).count()
         };
         assert_eq!(times("cat src/a.rs"), 1);
         assert_eq!(times("sed -n '1,80p' src/a.rs"), 1);
@@ -1072,10 +1146,52 @@ mod tests {
     fn a_file_read_again_now_and_then_over_a_long_exploration_is_not_a_repeat() {
         let mut state = RepeatState::default();
         for i in 0..200 {
-            assert_eq!(state.record("read_file", &format!(r#"{{"path": "f{i}"}}"#), "text", false), None);
+            assert_eq!(state.record("read_file", &format!(r#"{{"path": "f{i}"}}"#), "text", false, false), None);
             if i % 25 == 0 {
-                assert_eq!(state.record("read_file", r#"{"path": "README.md"}"#, "readme", false), None);
+                assert_eq!(state.record("read_file", r#"{"path": "README.md"}"#, "readme", false, false), None);
             }
+        }
+    }
+
+    #[test]
+    fn a_wait_or_a_look_at_a_process_is_no_loop_until_twenty_in_a_row() {
+        let mut state = RepeatState::default();
+        let (wait, logs) = (r#"{"conditions": [{"type": "port", "port": 80}]}"#, r#"{"action": "logs", "name": "web"}"#);
+        for n in 1..=WAIT_REPEATS {
+            let waited = state.record("wait", wait, "Timed out after 300 s", false, false);
+            let looked = state.record("process", logs, "Logs of web (running)", false, false);
+            if n < WAIT_REPEATS {
+                assert_eq!(waited, None);
+                assert_eq!(looked, (n >= POLL_HINT_AT).then(|| Repeat { note: poll_note(n), looping: false }));
+            } else {
+                assert_eq!((waited, looked), (looping(wait_note(n)), looping(wait_note(n))));
+            }
+        }
+        // A new line in the log starts over; a call that fails isn't waiting for anything.
+        assert_eq!(state.record("process", logs, "Logs of web (running)\nready", false, false), None);
+        for _ in 0..3 {
+            assert_eq!(state.record("process", logs, "No process named web", true, false), None);
+        }
+        assert!(state.record("process", logs, "No process named web", true, false).is_some_and(|r| r.looping));
+    }
+
+    #[test]
+    fn what_waits() {
+        for (name, args) in [
+            ("wait", "{}".to_string()),
+            ("process", r#"{"action": "logs", "name": "x"}"#.into()),
+            ("herdr", r#"{"action": "wait", "pane": "w1:p5"}"#.into()),
+            ("bash", bash("sleep 30 && tail build.log")),
+        ] {
+            assert!(waits(name, &args), "{name} {args}");
+        }
+        for (name, args) in [
+            ("process", r#"{"action": "start", "command": "npm run dev"}"#.to_string()),
+            ("herdr", r#"{"action": "list"}"#.into()),
+            ("bash", bash("cat sleeper.rs")),
+            ("read_file", r#"{"path": "wait"}"#.into()),
+        ] {
+            assert!(!waits(name, &args), "{name} {args}");
         }
     }
 
