@@ -1680,6 +1680,11 @@ impl LoopState {
             && !at_step_limit(self.step + 1, self.options.max_steps)
     }
 
+    /// Whether a background subagent is at work: it may change files between two calls.
+    fn others_work(&self) -> bool {
+        self.options.background.as_ref().is_some_and(|b| b.running() > 0)
+    }
+
     /// #289: the once-a-turn nudge to answer, after `answer_checkpoint` calls with no text to the user and no file
     /// changed.
     fn answer_checkpoint(&mut self) {
@@ -1930,7 +1935,9 @@ impl LoopState {
         if waiting {
             self.tool_loop.forget_steps();
         }
-        let hit = !aborted && !calls.is_empty() && !waiting && tool_loop_detected(&mut self.tool_loop, keys.clone());
+        // Nor is reading a file a background subagent may be changing: it runs, and its result is judged.
+        let watching = self.others_work() && calls.iter().all(|call| only_reads(&[&call.name]));
+        let hit = !aborted && !calls.is_empty() && !waiting && !watching && tool_loop_detected(&mut self.tool_loop, keys.clone());
         // The first time every call is answered with the note (showing the call) instead of running; after the
         // warning, with the final-turn note; after that the turn stops, every call answered (the history must be
         // valid) with what happened (Marv: the cut-off text, which misled the model).
@@ -5708,6 +5715,20 @@ mod tests {
         };
         let (events, _) = answered((0..60).map(read).collect(), None, page).await;
         assert_eq!(tool_loops(&events), [true, true, true, true, true, true, false]);
+        assert_eq!(end(&events), Some(StopReason::Loop));
+    }
+
+    #[tokio::test]
+    async fn a_file_a_background_agent_may_be_changing_is_read_again() {
+        // The 4th read was refused, and every one after it, so the model never saw the change.
+        let working = crate::background::BackgroundReports::default();
+        working.started();
+        let read = |i: usize| read_call(&format!("c{i}"), "status.md", serde_json::json!({}));
+        let status = |_: &ToolCall, n: usize| if n < 5 { "working".into() } else { "done".into() };
+        let (events, texts) = answered((0..6).map(read).collect(), Some(working.clone()), status).await;
+        assert_eq!((texts[5].as_str(), end(&events)), ("done", Some(StopReason::End)));
+        // One that never changes still ends the run.
+        let (events, _) = answered((0..20).map(read).collect(), Some(working), |_, _| "working".into()).await;
         assert_eq!(end(&events), Some(StopReason::Loop));
     }
 
