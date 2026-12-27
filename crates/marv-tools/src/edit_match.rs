@@ -160,15 +160,17 @@ pub fn apply_edit(text: &str, old_string: &str, new_string: &str, replace_all: b
         if starts.len() > 1 && !replace_all {
             return EditResult::Ambiguous { count: starts.len() };
         }
-        let mut new_lines: Vec<String> = replacement.split(eol).map(str::to_string).collect();
+        let new_lines: Vec<&str> = replacement.split(eol).collect();
+        let mut inserted = vec![replacement.clone(); starts.len()];
         if fuzzy == Fuzzy::Indentation {
-            // Every match must re-indent the same way; one rule from the first is applied to all.
-            let block = |s: usize| &file_lines[s..s + old_lines.len()];
-            let Some(reindent) = reindenter(block(starts[0]), &old_lines) else { return EditResult::NotFound };
-            if starts.iter().any(|&s| reindenter(block(s), &old_lines).is_none()) {
-                return EditResult::NotFound;
+            // One rule per match: the same block can sit at another depth in each place (`replace_all`), and the first
+            // one's indentation at the others wrote wrong code without a word.
+            for (&start, inserted) in starts.iter().zip(&mut inserted) {
+                let Some(reindent) = reindenter(&file_lines[start..start + old_lines.len()], &old_lines) else {
+                    return EditResult::NotFound;
+                };
+                *inserted = new_lines.iter().enumerate().map(|(i, l)| reindent(l, i)).collect::<Vec<_>>().join(eol);
             }
-            new_lines = new_lines.iter().enumerate().map(|(i, l)| reindent(l, i)).collect();
         }
         // Splice by offsets: each matched block runs from its first line's start to its last line's end, plus that
         // line's break when old_string ended with one.
@@ -176,17 +178,16 @@ pub fn apply_edit(text: &str, old_string: &str, new_string: &str, replace_all: b
         for line in &file_lines {
             line_start.push(line_start.last().unwrap() + line.len() + eol.len());
         }
-        let inserted = new_lines.join(eol);
         let mut out = String::with_capacity(text.len());
         let mut at = 0;
-        for &start in &starts {
+        for (&start, inserted) in starts.iter().zip(&inserted) {
             let last = start + old_lines.len() - 1;
             let mut end = line_start[last] + file_lines[last].len();
             if trailing && last < file_lines.len() - 1 {
                 end += eol.len();
             }
             out.push_str(&text[at..line_start[start]]);
-            out.push_str(&inserted);
+            out.push_str(inserted);
             at = end;
         }
         out.push_str(&text[at..]);
@@ -456,6 +457,21 @@ mod tests {
         let (text, _, fuzzy) = applied(edit(file, "m() {\n    return 1;\n}", "m() {\n    return 2;\n}"));
         assert_eq!(text, "class A {\n    m() {\n        return 2;\n    }\n}\n");
         assert_eq!(fuzzy, Some(Fuzzy::Indentation));
+    }
+
+    #[test]
+    fn replace_all_reindents_each_match_from_its_own_lines() {
+        // The first match's indentation was written at every one: the second block lost its nesting.
+        let file = "def f():\n    if x:\n        log(1)\n\nclass A:\n    def g(self):\n        if x:\n            log(1)\n";
+        let (text, count, fuzzy) = applied(apply_edit(file, "if x:\n    log(1)", "if x:\n    log(2)", true));
+        assert_eq!(text, file.replace("log(1)", "log(2)"));
+        assert_eq!((count, fuzzy), (2, Some(Fuzzy::Indentation)));
+        let tabs = "\tif (x) {\n\t\ta();\n\t}\n\t\tif (x) {\n\t\t\ta();\n\t\t}\n";
+        let (text, ..) = applied(apply_edit(tabs, "  if (x) {\n    a();\n  }", "  if (x) {\n    b();\n  }", true));
+        assert_eq!(text, tabs.replace("a();", "b();"));
+        // One match no single shift explains: none is changed.
+        let odd = "    if x:\n        a()\n    if x:\n     a()\n";
+        assert_eq!(apply_edit(odd, "  if x:\n      a()", "  if x:\n      b()", true), EditResult::NotFound);
     }
 
     #[test]
