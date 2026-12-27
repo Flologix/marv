@@ -14,6 +14,8 @@
 //!   and are only complete at the end. Each fragment is also passed on as `ToolCallDelta` (display
 //!   only: a long `write_file` being written); the first time a call's name is known it's worth
 //!   telling the screen even before any arguments. A call without an id gets `call_<index>`.
+//!   marv-rs: some servers use one index for several calls, or none ([`ReplyAssembler::slot`]), send `null` for the
+//!   fields a chunk doesn't use ([`null_default`]), or send the arguments as an object ([`arguments_text`]).
 //! - Errors can arrive **mid-stream**, after the 200 status was already sent.
 //! - **A stream that ends without `[DONE]` or a `finish_reason` is partial** (a proxy closed it
 //!   cleanly halfway: the text is partial and a tool call's arguments are cut off): retried, like
@@ -455,9 +457,28 @@ pub fn request_body<'a>(
 
 // ---- Response (stream) types: only the fields Marv reads. ----
 
+/// `null` read as the default. `#[serde(default)]` covers only a missing field, and some servers serialize every one
+/// (SGLang's `tool_calls: null`): refusing it broke the whole stream, blamed on the connection.
+pub(crate) fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Tool-call arguments as text: OpenAI's string, or (some servers) the object itself, whose bytes are kept as they came.
+fn arguments_text<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    let Some(raw) = Option::<Box<serde_json::value::RawValue>>::deserialize(deserializer)? else { return Ok(None) };
+    match raw.get().starts_with('"') {
+        true => serde_json::from_str(raw.get()).map(Some).map_err(serde::de::Error::custom),
+        false => Ok(Some(raw.get().to_string())),
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub struct Chunk {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub choices: Vec<Choice>,
     #[serde(default)]
     pub usage: Option<ChunkUsage>,
@@ -484,7 +505,7 @@ pub struct Delta {
     /// #57: OpenRouter's structured reasoning blocks (some encrypted or redacted).
     #[serde(default)]
     pub reasoning_details: Option<Vec<Value>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub tool_calls: Vec<ToolCallFragment>,
 }
 
@@ -502,15 +523,15 @@ pub struct ToolCallFragment {
 pub struct FunctionFragment {
     #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "arguments_text")]
     pub arguments: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ChunkUsage {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub prompt_tokens: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub completion_tokens: u64,
     #[serde(default)]
     pub prompt_tokens_details: Option<PromptTokensDetails>,
@@ -545,8 +566,13 @@ pub struct Incomplete;
 #[derive(Debug)]
 pub struct ReplyAssembler {
     label: String,
-    /// Tool calls arrive in fragments keyed by index; they're only complete at the end.
+    /// Tool calls arrive in fragments keyed by index; they're only complete at the end. The key is the call's slot
+    /// ([`Self::slot`]), which is the server's index unless that was used for more than one call.
     pending: BTreeMap<usize, ToolCall>,
+    /// The slot the server's index stands for now.
+    slots: BTreeMap<usize, usize>,
+    /// The slot of the last fragment.
+    last_slot: Option<usize>,
     reason: Option<String>,
     /// Whether the server said the reply was complete (`[DONE]` or a `finish_reason`).
     complete: bool,
@@ -578,6 +604,8 @@ impl ReplyAssembler {
         Self {
             label: label.into(),
             pending: BTreeMap::new(),
+            slots: BTreeMap::new(),
+            last_slot: None,
             reason: None,
             complete: false,
             reasoning: Vec::new(),
@@ -592,6 +620,38 @@ impl ReplyAssembler {
     /// #64: a tool call is mid-stream (a drop now can't be continued).
     pub fn tool_call_in_progress(&self) -> bool {
         !self.pending.is_empty()
+    }
+
+    /// The slot in `pending` a fragment belongs to. A fragment with a name and an id other than its index's call has is
+    /// another call: Gemini's OpenAI-compatible endpoint sends parallel calls all under index 0, and they used to be
+    /// merged into one with arguments `{…}{…}`. The name is required because some servers make up an id per fragment.
+    /// Without an index: the call with its id, else (nameless) the call being written, else a new one.
+    fn slot(&mut self, fragment: &ToolCallFragment) -> usize {
+        let id = fragment.id.as_deref().filter(|id| !id.is_empty());
+        let named = fragment.function.as_ref().and_then(|f| f.name.as_deref()).is_some_and(|n| !n.is_empty());
+        let known = match fragment.index {
+            Some(index) => self.slots.get(&index).copied().filter(|slot| {
+                let have = self.pending.get(slot).map_or("", |call| call.id.as_str());
+                !(named && !have.is_empty() && id.is_some_and(|id| id != have))
+            }),
+            None => id
+                .and_then(|id| self.pending.iter().find(|(_, call)| call.id == id).map(|(slot, _)| *slot))
+                .or(self.last_slot.filter(|_| !named)),
+        };
+        let slot = known.unwrap_or_else(|| {
+            let wanted = fragment.index.unwrap_or(self.pending.len());
+            if !self.pending.contains_key(&wanted) {
+                return wanted;
+            }
+            // After every other call, so they stay in the order they came.
+            let after = self.pending.last_key_value().and_then(|(last, _)| last.checked_add(1));
+            after.unwrap_or_else(|| (0..).find(|slot| !self.pending.contains_key(slot)).unwrap_or(wanted))
+        });
+        if let Some(index) = fragment.index {
+            self.slots.insert(index, slot);
+        }
+        self.last_slot = Some(slot);
+        slot
     }
 
     /// Handles one SSE event's data, pushing what it yields onto `out`.
@@ -666,7 +726,7 @@ impl ReplyAssembler {
             out.push(ProviderEvent::TextDelta(text));
         }
         for fragment in delta.tool_calls {
-            let index = fragment.index.unwrap_or(self.pending.len());
+            let index = self.slot(&fragment);
             let call = self.pending.entry(index).or_insert_with(|| ToolCall {
                 id: String::new(),
                 name: String::new(),
@@ -1699,6 +1759,109 @@ mod tests {
                 json!({"type": "reasoning.text", "index": 0, "text": "bc", "signature": "s2", "id": ""}),
             ]
         );
+    }
+
+    fn calls_of(events: &[ProviderEvent]) -> Vec<(String, String, String)> {
+        let call = |e: &ProviderEvent| match e {
+            ProviderEvent::ToolCall(c) => Some((c.id.clone(), c.name.clone(), c.arguments.clone())),
+            _ => None,
+        };
+        events.iter().filter_map(call).collect()
+    }
+
+    fn call_of(id: &str, name: &str, arguments: &str) -> (String, String, String) {
+        (id.into(), name.into(), arguments.into())
+    }
+
+    /// Servers that serialize every field send `null` for the ones a chunk doesn't use (SGLang's `tool_calls: null`):
+    /// that's an absent field, not a broken stream.
+    #[test]
+    fn a_null_field_reads_as_an_absent_one() {
+        for chunk in [
+            r#"{"choices":[{"delta":{"content":"hi","tool_calls":null}}]}"#,
+            r#"{"choices":[{"delta":{"content":"hi","tool_calls":[{"index":0,"id":null,"function":null}]}}]}"#,
+            r#"{"choices":[{"delta":{"content":"hi"}}],"usage":{"prompt_tokens":null,"completion_tokens":null,"prompt_tokens_details":{"cached_tokens":null}}}"#,
+            r#"{"choices":[{"delta":{"content":"hi","reasoning":null,"reasoning_content":null,"reasoning_details":null},"finish_reason":null}],"usage":null,"error":null}"#,
+        ] {
+            let (events, result) = run(&[chunk, r#"{"choices":null}"#, "[DONE]"]);
+            assert_eq!(result, Ok(()), "{chunk}");
+            assert!(events.contains(&ProviderEvent::TextDelta("hi".into())), "{chunk}: {events:?}");
+        }
+    }
+
+    /// Arguments sent as an object are taken with the server's own bytes (key order and spacing included).
+    #[test]
+    fn arguments_may_come_as_an_object_and_keep_their_text() {
+        let (events, result) = run(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"grep","arguments":{"z": 1, "a":"\u00e9"}}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"b","function":{"name":"glob","arguments":null}}]}}]}"#,
+            "[DONE]",
+        ]);
+        assert_eq!(result, Ok(()));
+        assert_eq!(calls_of(&events), [call_of("a", "grep", r#"{"z": 1, "a":"\u00e9"}"#), call_of("b", "glob", "")]);
+    }
+
+    /// Gemini's OpenAI-compatible endpoint sends parallel calls all under index 0, each whole with its own id.
+    #[test]
+    fn two_calls_under_one_index_are_two_calls() {
+        let (events, _) = run(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"glob","arguments":"{\"p\":1}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"b","function":{"name":"grep","arguments":"{\"q\""}}]}}]}"#,
+            // A later piece under that index belongs to the newest call.
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":":2}"}}]}}]}"#,
+            // The slot after 0 was taken by b: a call the server numbers 1 still gets its own.
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c","function":{"name":"ls","arguments":"{}"}}]}}]}"#,
+            "[DONE]",
+        ]);
+        let expected = [call_of("a", "glob", r#"{"p":1}"#), call_of("b", "grep", r#"{"q":2}"#), call_of("c", "ls", "{}")];
+        assert_eq!(calls_of(&events), expected);
+        // The screen's drafts are told apart the same way.
+        let drafts: Vec<_> = events
+            .iter()
+            .filter_map(|e| if let ProviderEvent::ToolCallDelta { index, .. } = e { Some(*index) } else { None })
+            .collect();
+        assert_eq!(drafts, [0, 1, 1, 2]);
+    }
+
+    /// A server that makes up an id for every fragment is still sending one call: only a named fragment starts another.
+    #[test]
+    fn a_fresh_id_on_every_fragment_is_one_call() {
+        let (events, _) = run(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"glob","arguments":"{\"p\""}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"b","function":{"name":"","arguments":":1}"}}]}}]}"#,
+            "[DONE]",
+        ]);
+        let calls = calls_of(&events);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!((calls[0].1.as_str(), calls[0].2.as_str()), ("glob", r#"{"p":1}"#));
+    }
+
+    /// Fragments without an index go to the call with their id, else (nameless) to the call being written.
+    #[test]
+    fn fragments_without_an_index_continue_their_call() {
+        let (events, _) = run(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"id":"a","function":{"name":"glob","arguments":"{"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"\"p\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"id":"b","function":{"name":"grep","arguments":"{}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"id":"a","function":{"arguments":"1}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"function":{"name":"ls","arguments":"{}"}}]}}]}"#,
+            "[DONE]",
+        ]);
+        let expected = [call_of("a", "glob", r#"{"p":1}"#), call_of("b", "grep", "{}"), call_of("call_2", "ls", "{}")];
+        assert_eq!(calls_of(&events), expected);
+    }
+
+    /// The index comes from the server: the largest one there is doesn't overflow.
+    #[test]
+    fn an_absurd_index_is_only_a_key() {
+        let huge = usize::MAX;
+        let named = |id: &str| {
+            format!(
+                r#"{{"choices":[{{"delta":{{"tool_calls":[{{"index":{huge},"id":"{id}","function":{{"name":"ls","arguments":"{{}}"}}}}]}}}}]}}"#
+            )
+        };
+        let (events, _) = run(&[&named("a"), &named("b"), "[DONE]"]);
+        assert_eq!(calls_of(&events).len(), 2);
     }
 
     #[test]

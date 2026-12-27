@@ -52,7 +52,7 @@ use crate::degenerate::DegenerateGuard;
 use crate::errors::{ErrorHints, http_error, unreachable};
 use crate::openai_compat::{
     DropCause, Emit, Incomplete, Read, after_degenerate, backoff, channel_stream, is_network_failure, keep_or_restart,
-    read_error, root_cause, status_wait, until_cancelled, with_continuation,
+    null_default, read_error, root_cause, status_wait, until_cancelled, with_continuation,
 };
 use crate::retry::{MAX_ATTEMPTS, RetryTiming, retriable_http_status, sleep_abortable};
 use crate::{EventStream, Provider, StreamOptions};
@@ -96,7 +96,7 @@ pub fn normalize_base_url(base_url: &str) -> String {
 pub struct Line {
     #[serde(default)]
     pub message: Option<LineMessage>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub done: bool,
     #[serde(default)]
     pub done_reason: Option<String>,
@@ -114,7 +114,7 @@ pub struct LineMessage {
     pub content: Option<String>,
     #[serde(default)]
     pub thinking: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub tool_calls: Vec<LineToolCall>,
 }
 
@@ -352,7 +352,12 @@ impl LineAssembler {
             }
             for call in message.tool_calls {
                 let id = call.id.unwrap_or_else(|| format!("call_{}", self.calls.len()));
-                let arguments = call.function.arguments.unwrap_or_else(|| Value::Object(Default::default())).to_string();
+                let arguments = match call.function.arguments {
+                    None => "{}".to_string(),
+                    // A server speaking Ollama's API with OpenAI's arguments: already JSON text.
+                    Some(Value::String(text)) => text,
+                    Some(object) => object.to_string(),
+                };
                 self.calls.push(ToolCall { id, name: call.function.name, arguments });
             }
         }
@@ -847,6 +852,27 @@ mod tests {
         let mut assembler = LineAssembler::default();
         assert!(!assembler.on_line(r#"{"error":"model 'x' not found"}"#, &mut out).unwrap());
         assert_eq!(out.last(), Some(&ProviderEvent::Error("Ollama: model 'x' not found".into())));
+    }
+
+    /// An Ollama-compatible server that sends `null` for a field it doesn't use, or the arguments as OpenAI's string.
+    #[test]
+    fn null_fields_read_as_absent_and_arguments_may_be_a_string() {
+        let mut assembler = LineAssembler::default();
+        let mut out = Vec::new();
+        for line in [
+            r#"{"message":{"content":"hi","tool_calls":null},"done":null}"#,
+            r#"{"message":{"tool_calls":[{"function":{"name":"glob","arguments":"{\"p\": 1}"}},{"function":{"name":"ls","arguments":null}}]}}"#,
+            r#"{"message":null,"done":true,"done_reason":"stop"}"#,
+        ] {
+            assert!(assembler.on_line(line, &mut out).expect(line));
+        }
+        assembler.finish(&mut out).unwrap();
+        assert_eq!(out[0], ProviderEvent::TextDelta("hi".into()));
+        let call = |id: &str, name: &str, args: &str| {
+            ProviderEvent::ToolCall(ToolCall { id: id.into(), name: name.into(), arguments: args.into() })
+        };
+        assert!(out.contains(&call("call_0", "glob", r#"{"p": 1}"#)), "{out:?}");
+        assert!(out.contains(&call("call_1", "ls", "{}")), "{out:?}");
     }
 
     #[test]
