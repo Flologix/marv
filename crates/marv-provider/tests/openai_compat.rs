@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use marv_core::{ChatTurn, ProviderEvent, RetryCause, ToolCall, ToolSpec, Usage};
 use marv_provider::degenerate::DEGENERATE_NOTE;
-use marv_provider::openai_compat::{DROPPED_STREAM_NOTE, JITTER, OpenAiCompatOptions, OpenAiCompatProvider, jittered};
+use marv_provider::openai_compat::{
+    DROPPED_STREAM_NOTE, JITTER, OpenAiCompatOptions, OpenAiCompatProvider, jittered, server_mark,
+};
 use marv_provider::retry::RetryTiming;
 use marv_provider::{EventStream, Provider, StreamOptions};
 use serde_json::{Value, json};
@@ -127,6 +129,10 @@ async fn streams_reasoning_as_thinking_deltas_from_either_field_name() {
             ProviderEvent::ThinkingDelta("Hmm, ".into()),
             ProviderEvent::ThinkingDelta("ok.".into()),
             text("Hi!"),
+            // marv-rs: what came as `reasoning_content` is kept, to go back to this server.
+            ProviderEvent::Reasoning(marv_core::Reasoning(json!([
+                {"type": "reasoning_content", "server": server_mark(&v1(&server)), "text": "ok."}
+            ]))),
             ProviderEvent::Done { reason: None }
         ]
     );
@@ -1053,4 +1059,116 @@ async fn an_attached_image_is_an_image_url_part_with_a_data_url() {
         OpenAiCompatOptions { base_url: v1(&server), model: "anthropic/claude-x".into(), timing: FAST, ..Default::default() };
     collect(OpenAiCompatProvider::new(options).stream(&history, StreamOptions::default())).await;
     assert_eq!(server.last().json()["messages"][0]["content"][1]["cache_control"], json!({"type": "ephemeral"}));
+}
+
+// marv-rs: the reasoning of a server that sends `reasoning_content` goes back to it.
+
+fn reading(server: &Value) -> Vec<Value> {
+    let call = json!([{"index": 0, "id": "c1", "function": {"name": "read_file", "arguments": "{\"path\":\"a\"}"}}]);
+    vec![
+        server.clone(),
+        json!({"choices": [{"delta": {"tool_calls": call}}]}),
+        json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+        done(),
+    ]
+}
+
+/// One step of a tool loop: streams `history`, then appends the reply and the call's result to it.
+async fn step(provider: &OpenAiCompatProvider, history: &mut Vec<ChatTurn>) {
+    let mut turn = (String::new(), Vec::new(), None);
+    for event in collect(provider.stream(history, StreamOptions::default())).await {
+        match event {
+            ProviderEvent::TextDelta(t) => turn.0.push_str(&t),
+            ProviderEvent::ToolCall(call) => turn.1.push(call),
+            ProviderEvent::Reasoning(r) => turn.2 = Some(r),
+            _ => {}
+        }
+    }
+    let results: Vec<_> = turn
+        .1
+        .iter()
+        .map(|c: &ToolCall| ChatTurn::Tool { call_id: c.id.clone(), name: c.name.clone(), text: "result".into() })
+        .collect();
+    history.push(ChatTurn::Assistant { text: turn.0, tool_calls: turn.1, reasoning: turn.2 });
+    history.extend(results);
+}
+
+/// DeepSeek and Kimi refuse the second step of a tool loop when the first one's `reasoning_content` is missing.
+#[tokio::test]
+async fn reasoning_content_goes_back_to_the_server_that_sent_it_and_to_no_other() {
+    let reasoned = |text: &str| json!({"choices": [{"delta": {"reasoning_content": text}}]});
+    let server = FakeServer::start(move |_| {
+        let mut events = vec![reasoned("Let me ")];
+        events.extend(reading(&reasoned("look.")));
+        Reply::sse(&events)
+    })
+    .await;
+    let sender = provider(&v1(&server), None);
+    let mut history = hi();
+    step(&sender, &mut history).await;
+    step(&sender, &mut history).await;
+    let body = server.last().json();
+    assert_eq!(body["messages"][1]["reasoning_content"], "Let me look.");
+    assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "c1");
+    assert_eq!(body["messages"][1].get("reasoning_details"), None);
+    // The same history goes to it with the same bytes again (prompt cache).
+    step(&sender, &mut history).await;
+    let (second, third) = (server.requests()[1].text(), server.requests()[2].text());
+    let prefix = second.split(r#","tool_call_id""#).next().unwrap();
+    assert!(third.starts_with(prefix), "{second}\n{third}");
+
+    // Another server that never sent the field gets the turn without it.
+    let other = FakeServer::start(|_| Reply::sse(&[delta("ok"), stop(), done()])).await;
+    collect(provider(&v1(&other), None).stream(&history, StreamOptions::default())).await;
+    assert!(!other.last().text().contains("reasoning"), "{}", other.last().text());
+}
+
+/// OpenRouter and newer vLLM name the field `reasoning`: that text is never sent back under another name.
+#[tokio::test]
+async fn reasoning_under_another_name_is_not_sent_back() {
+    for chunk in
+        [json!({"choices": [{"delta": {"reasoning": "hm"}}]}), json!({"choices": [{"delta": {"reasoning_content": ""}}]})]
+    {
+        let server = FakeServer::start(move |_| Reply::sse(&reading(&chunk))).await;
+        let provider = provider(&v1(&server), None);
+        let mut history = hi();
+        step(&provider, &mut history).await;
+        step(&provider, &mut history).await;
+        assert!(!server.last().text().contains("reasoning"), "{}", server.last().text());
+    }
+    // With `reasoning_details` in the reply, those go back and nothing else.
+    let both = json!({"choices": [{"delta": {"reasoning_content": "hm", "reasoning_details": [{"type": "reasoning.text", "text": "hm"}]}}]});
+    let server = FakeServer::start(move |_| Reply::sse(&reading(&both))).await;
+    let provider = provider(&v1(&server), None);
+    let mut history = hi();
+    step(&provider, &mut history).await;
+    step(&provider, &mut history).await;
+    let turn = &server.last().json()["messages"][1];
+    assert_eq!(turn["reasoning_details"], json!([{"type": "reasoning.text", "text": "hm"}]));
+    assert_eq!(turn.get("reasoning_content"), None);
+}
+
+/// After a `/model` switch the history holds another provider's reasoning blocks: they aren't `reasoning_details`.
+#[tokio::test]
+async fn another_providers_reasoning_blocks_are_not_sent_as_reasoning_details() {
+    let server = FakeServer::start(|_| Reply::sse(&[done()])).await;
+    let turn = |blocks: Value| ChatTurn::Assistant {
+        text: "ok".into(),
+        tool_calls: vec![],
+        reasoning: Some(marv_core::Reasoning(blocks)),
+    };
+    let ours = json!([{"type": "reasoning.encrypted", "data": "xyz", "index": 0}]);
+    let history = vec![
+        ChatTurn::user("hi"),
+        turn(json!([{"type": "thinking", "thinking": "a", "signature": "s"}, {"type": "text"}, {"type": "tool_use"}])),
+        ChatTurn::user("more"),
+        turn(json!([{"type": "reasoning", "summary": [], "encrypted_content": "enc"}])),
+        ChatTurn::user("more"),
+        turn(ours.clone()),
+    ];
+    collect(provider(&v1(&server), None).stream(&history, StreamOptions::default())).await;
+    let messages = server.last().json()["messages"].clone();
+    assert_eq!(messages[1], json!({"role": "assistant", "content": "ok"}));
+    assert_eq!(messages[3], json!({"role": "assistant", "content": "ok"}));
+    assert_eq!(messages[5]["reasoning_details"], ours);
 }

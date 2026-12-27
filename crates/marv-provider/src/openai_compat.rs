@@ -34,6 +34,12 @@
 //!   other models' requests stay byte-identical to today's.
 //! - **#57 reasoning round-trip**: collect `reasoning_details` from the stream, emit them as
 //!   [`ProviderEvent::Reasoning`], and send them back on the assistant message in later requests.
+//! - **`reasoning_content` round-trip**: DeepSeek and Kimi refuse the next step of a tool loop when an assistant turn's
+//!   `reasoning_content` is missing, and other servers' models lose their reasoning between steps. A reply that reasoned
+//!   in that field (and sent no `reasoning_details`) keeps it as a [`REASONING_CONTENT`] block with the server's mark
+//!   ([`server_mark`]); it goes back only to that server, since strict gateways refuse fields they don't know. With
+//!   [`OpenAiCompatOptions::needs_reasoning`] a turn without one gets [`REASONING_NOT_KEPT`]. `reasoning_details` leaves
+//!   out other providers' blocks (Anthropic's, the Responses API's), as those adapters do.
 //! - **#59 `tool_choice: "none"`** for the wrap-up reply at the step limit (tools still sent).
 //! - **#64 continue after a dropped stream**: a drop after text arrived, with no tool call
 //!   mid-stream ([`crate::retry::drop_recovery`]), sends the next attempt with the partial text as
@@ -208,6 +214,20 @@ impl Room {
     }
 }
 
+/// The type of the reasoning block that holds a reply's `reasoning_content`.
+pub const REASONING_CONTENT: &str = "reasoning_content";
+
+/// Sent as `reasoning_content` where a turn has none and the provider requires it. Not empty: Kimi is reported to read
+/// an empty string as missing.
+pub const REASONING_NOT_KEPT: &str = "(The reasoning for this step wasn't kept.)";
+
+/// Tells one server's `reasoning_content` from another's in a saved history: the start of the base URL's SHA-256, since
+/// the URL itself may name a private host.
+pub fn server_mark(base_url: &str) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, base_url.as_bytes());
+    digest.as_ref()[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct OpenAiCompatOptions {
     /// Shown in the status bar.
@@ -236,6 +256,9 @@ pub struct OpenAiCompatOptions {
     /// #116: the model's context window (the model list's `context_length`), so `max_tokens` is clamped to the room
     /// the prompt leaves. `None`: learned from the first refusal that says it.
     pub context_length: Option<u64>,
+    /// The provider refuses an assistant turn without `reasoning_content` (DeepSeek, Kimi): one that has none gets
+    /// [`REASONING_NOT_KEPT`].
+    pub needs_reasoning: bool,
 }
 
 /// Marv #56: models that cache only (or more reliably) with explicit breakpoints. One small table.
@@ -324,6 +347,9 @@ pub enum WireMessage {
         /// #57: the opaque reasoning payload, re-sent byte for byte.
         #[serde(skip_serializing_if = "Option::is_none")]
         reasoning_details: Option<Value>,
+        /// The reasoning this same server sent in this field, or a placeholder where the provider requires one.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reasoning_content: Option<String>,
     },
     Tool {
         tool_call_id: String,
@@ -377,6 +403,36 @@ pub struct ChatRequest<'a> {
     pub extra: &'a serde_json::Map<String, Value>,
 }
 
+/// The blocks of a turn's reasoning that are OpenRouter's `reasoning_details` (`reasoning.text`, `reasoning.encrypted`…),
+/// unchanged. Another provider's, from before a `/model` switch, are left out.
+fn reasoning_details(reasoning: Option<&marv_core::Reasoning>) -> Option<Value> {
+    let foreign = |block: &Value| block.get("type").and_then(Value::as_str).is_some_and(|t| !t.starts_with("reasoning."));
+    let blocks: Vec<Value> = reasoning?.0.as_array()?.iter().filter(|block| !foreign(block)).cloned().collect();
+    (!blocks.is_empty()).then_some(Value::Array(blocks))
+}
+
+/// The `reasoning_content` the server marked `server` sent with this turn.
+fn reasoning_content(reasoning: Option<&marv_core::Reasoning>, server: &str) -> Option<String> {
+    let block = reasoning?.0.as_array()?.iter().find(|block| {
+        block.get("type").and_then(Value::as_str) == Some(REASONING_CONTENT)
+            && block.get("server").and_then(Value::as_str) == Some(server)
+    })?;
+    block.get("text").and_then(Value::as_str).map(str::to_string)
+}
+
+/// Fills in `reasoning_content` on the assistant messages made from `history` (`messages` ends with them, in order).
+fn echo_reasoning(messages: &mut [WireMessage], history: &[ChatTurn], options: &OpenAiCompatOptions) {
+    let server = server_mark(&options.base_url);
+    let first = messages.len() - history.len();
+    for (message, turn) in messages[first..].iter_mut().zip(history) {
+        if let (WireMessage::Assistant { reasoning_content: field, .. }, ChatTurn::Assistant { reasoning, .. }) = (message, turn)
+        {
+            *field = reasoning_content(reasoning.as_ref(), &server)
+                .or_else(|| options.needs_reasoning.then(|| REASONING_NOT_KEPT.to_string()));
+        }
+    }
+}
+
 /// Marv's conversation in OpenAI's message format. Deterministic, so repeated requests share a
 /// cacheable prefix. With `breakpoints` (#56) the system prompt and the last message carry
 /// `cache_control`; every other message keeps exactly the bytes it has without them.
@@ -397,7 +453,8 @@ pub fn to_messages(history: &[ChatTurn], system: Option<&str>, breakpoints: bool
                     })
                     .collect()
             }),
-            reasoning_details: reasoning.as_ref().map(|r| r.0.clone()),
+            reasoning_details: reasoning_details(reasoning.as_ref()),
+            reasoning_content: None,
         },
         ChatTurn::Tool { call_id, text: t, .. } => WireMessage::Tool { tool_call_id: call_id.clone(), content: text(t) },
     }));
@@ -443,11 +500,13 @@ pub fn request_body<'a>(
     tools: &'a [ToolSpec],
     tool_choice: ToolChoice,
 ) -> ChatRequest<'a> {
+    let mut messages = to_messages(history, system, needs_cache_breakpoints(&options.model));
+    echo_reasoning(&mut messages, history, options);
     ChatRequest {
         model: &options.model,
         stream: true,
         stream_options: StreamFlags { include_usage: true },
-        messages: to_messages(history, system, needs_cache_breakpoints(&options.model)),
+        messages,
         tools: tools.iter().map(|t| WireTool { kind: "function", function: t }).collect(),
         tool_choice: (tool_choice == ToolChoice::None).then_some("none"),
         max_tokens: options.max_tokens,
@@ -578,6 +637,10 @@ pub struct ReplyAssembler {
     complete: bool,
     /// #57: reasoning blocks in arrival order.
     reasoning: Vec<Value>,
+    /// What arrived as `reasoning_content`, kept for the turn when no block did.
+    reasoning_content: String,
+    /// The mark of the server the reply comes from ([`server_mark`]).
+    server: String,
     /// The usage chunk, sent with the finish reason in [`Self::finish`] (#90): the usage chunk
     /// often arrives before the finish_reason chunk, and the record wants both together.
     usage: Option<Usage>,
@@ -609,12 +672,20 @@ impl ReplyAssembler {
             reason: None,
             complete: false,
             reasoning: Vec::new(),
+            reasoning_content: String::new(),
+            server: String::new(),
             usage: None,
             raw: debug_raw.then(Vec::new),
             text_received: false,
             upstream: None,
             detail_text: String::new(),
         }
+    }
+
+    /// The reply comes from the server at `base_url`: its `reasoning_content` is marked as that server's.
+    pub fn from_server(mut self, base_url: &str) -> Self {
+        self.server = server_mark(base_url);
+        self
     }
 
     /// #64: a tool call is mid-stream (a drop now can't be continued).
@@ -702,6 +773,9 @@ impl ReplyAssembler {
             self.complete = true;
         }
         let Some(delta) = choice.delta else { return Flow::Continue };
+        if let Some(text) = &delta.reasoning_content {
+            self.reasoning_content.push_str(text);
+        }
         let thinking = delta.reasoning.or(delta.reasoning_content).filter(|t| !t.is_empty());
         if thinking.is_none() {
             // #96: a model that reasons only in blocks would otherwise get past the degenerate guard.
@@ -753,7 +827,7 @@ impl ReplyAssembler {
     /// The body ended. Complete: the assembled calls (in index order), the reasoning (#57),
     /// the usage with how the reply ended (#90), and `Done`. Not complete (no `[DONE]` nor
     /// `finish_reason`): [`Incomplete`], retry.
-    pub fn finish(self, out: &mut Vec<ProviderEvent>) -> Result<(), Incomplete> {
+    pub fn finish(mut self, out: &mut Vec<ProviderEvent>) -> Result<(), Incomplete> {
         if !self.complete {
             return Err(Incomplete);
         }
@@ -762,6 +836,10 @@ impl ReplyAssembler {
                 call.id = format!("call_{index}");
             }
             out.push(ProviderEvent::ToolCall(call));
+        }
+        if self.reasoning.is_empty() && !self.reasoning_content.is_empty() {
+            let block = serde_json::json!({"type": REASONING_CONTENT, "server": self.server, "text": self.reasoning_content});
+            self.reasoning.push(block);
         }
         if !self.reasoning.is_empty() {
             out.push(ProviderEvent::Reasoning(marv_core::Reasoning(Value::Array(self.reasoning))));
@@ -1010,7 +1088,8 @@ async fn run(
         if response.status().is_success() {
             // Stream the SSE body. If the connection drops mid-stream, retry (#64: or continue).
             let mut prompt_tokens = None;
-            let read = read_reply(response, label, o.idle_timeout, &cancel, debug_raw, &emit, &mut prompt_tokens).await;
+            let assembler = ReplyAssembler::with_debug(label, debug_raw).from_server(&o.base_url);
+            let read = read_reply(response, assembler, o.idle_timeout, &cancel, &emit, &mut prompt_tokens).await;
             // #116: the measured prompt size, so the next request's cap fits beside it.
             if let Some(tokens) = prompt_tokens {
                 shared.update(|room| room.record(tokens, bytes));
@@ -1121,14 +1200,12 @@ impl DropCause {
 /// Parses the SSE body, sending events as they come. `idle` (#88): the longest silence allowed between chunks.
 async fn read_reply(
     response: reqwest::Response,
-    label: &str,
+    mut assembler: ReplyAssembler,
     idle: Option<Duration>,
     cancel: &CancellationToken,
-    debug_raw: bool,
     emit: &Emit,
     prompt_tokens: &mut Option<u64>,
 ) -> Read {
-    let mut assembler = ReplyAssembler::with_debug(label, debug_raw);
     let mut guard = DegenerateGuard::default();
     let mut text = String::new();
     let mut out = Vec::new();

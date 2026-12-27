@@ -300,6 +300,40 @@ async fn kimi_deepseek_and_qwen_send_their_key_and_name_marv() {
     }
 }
 
+/// DeepSeek and Kimi refuse an assistant turn without `reasoning_content` in a tool loop, so a turn that has none (from
+/// another model, a resumed session, compaction's acknowledgement) goes with a placeholder. Nobody else gets the field.
+#[tokio::test]
+async fn only_deepseek_and_kimi_get_a_placeholder_for_missing_reasoning() {
+    use marv_provider::openai_compat::REASONING_NOT_KEPT;
+    let call = marv_core::ToolCall { id: "c1".into(), name: "ls".into(), arguments: "{}".into() };
+    let details = marv_core::Reasoning(json!([{"type": "thinking", "thinking": "Claude's", "signature": "s"}]));
+    let history = vec![
+        ChatTurn::user("hi"),
+        ChatTurn::Assistant { text: "".into(), tool_calls: vec![call], reasoning: Some(details) },
+        ChatTurn::Tool { call_id: "c1".into(), name: "ls".into(), text: "a".into() },
+        ChatTurn::Assistant { text: "done".into(), tool_calls: vec![], reasoning: None },
+        ChatTurn::user("again"),
+    ];
+    for (kind, needed) in [
+        (ProviderKind::DeepSeek, true),
+        (ProviderKind::Kimi, true),
+        (ProviderKind::Qwen, false),
+        (ProviderKind::Zai, false),
+        (ProviderKind::OpenRouter, false),
+    ] {
+        let server = FakeServer::start(|_| Reply::sse(&[json!("[DONE]")])).await;
+        let config = ProviderConfig { provider: kind, ..openrouter(&format!("{}/v1", server.url()), false) };
+        create_provider(&config, None, None).stream(&history, StreamOptions::default()).collect::<Vec<_>>().await;
+        let body = server.last().json();
+        for i in [1, 3] {
+            let sent = body["messages"][i].get("reasoning_content").and_then(Value::as_str);
+            assert_eq!(sent, needed.then_some(REASONING_NOT_KEPT), "{kind:?} message {i}");
+        }
+        assert!(!server.last().text().contains("Claude's"), "{kind:?}");
+    }
+    assert!(!REASONING_NOT_KEPT.trim().is_empty(), "Kimi reads an empty string as missing");
+}
+
 // #275: a custom provider from the config. Requests go to its URL with its key, headers and extra body.
 
 fn endpoint(base_url: String, wire: marv_provider::endpoint::Wire) -> ProviderConfig {
