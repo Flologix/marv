@@ -1405,6 +1405,17 @@ impl LoopState {
         self.phase = Phase::Top;
     }
 
+    /// What the loop guards remember no longer holds: the person said something, a background subagent finished (it may
+    /// have changed files), or the history was rewritten and the earlier results are gone from it. The same call is
+    /// a new one then. A warning already given stands unless the person spoke ([`ToolLoopState::forgive`]).
+    fn fresh_start(&mut self) {
+        self.failures = FailureLoopState::default();
+        self.last_result.clear();
+        self.repeats.clear();
+        self.read_pages.clear();
+        self.tool_loop.forget_steps();
+    }
+
     fn call_key(call: &ToolCall) -> (String, String) {
         let key = make_tool_key(&call.name, &call.arguments);
         (key.name, key.args)
@@ -1535,8 +1546,7 @@ impl LoopState {
                 {
                     // A fresh history (the summary and a note): none of it was sent yet, and the pages read are gone.
                     self.sent_len = 0;
-                    self.read_pages.clear();
-                    self.repeats.clear();
+                    self.fresh_start();
                     self.emit(LoopEvent::Compacted);
                     if self.aborted() {
                         return self.finish(StopReason::Aborted);
@@ -1788,8 +1798,7 @@ impl LoopState {
                 // The hook rewrote the history (as a mid-turn compaction does): none of it was carried by a request
                 // that got through, so "send now" may join its last user turn until the resend below carries it.
                 self.sent_len = 0;
-                self.read_pages.clear();
-                self.repeats.clear();
+                self.fresh_start();
                 self.overflows += 1;
                 let tool_choice = if wrap_up.is_some() { ToolChoice::None } else { ToolChoice::Auto };
                 // The rewritten history may have lost the step limit's note: the wrap-up asks for it again.
@@ -1993,6 +2002,10 @@ impl LoopState {
             }
             (texts, reports)
         };
+        self.fresh_start();
+        if !texts.is_empty() {
+            self.tool_loop.forgive();
+        }
         for text in texts {
             self.emit(LoopEvent::SentNow { text });
         }
@@ -5474,6 +5487,64 @@ mod tests {
         assert!(tool_loops(&events).is_empty());
         assert_eq!((edits.load(Ordering::SeqCst), bash_runs.load(Ordering::SeqCst)), (1, 3));
         assert_eq!(end(&events), Some(StopReason::End));
+    }
+
+    #[tokio::test]
+    async fn a_failing_command_runs_again_when_the_person_says_so_or_a_background_agent_reports() {
+        // Refused before: "nothing changed in between", though the person had just started the server.
+        for person in [true, false] {
+            let (q, r) = (SendNow::new(), crate::background::BackgroundReports::default());
+            if !person {
+                r.started();
+            }
+            let ran = Arc::new(AtomicUsize::new(0));
+            let (queue, reports, count) = (q.clone(), r.clone(), ran.clone());
+            let run: RunFn = Arc::new(move |c, _| {
+                let n = count.fetch_add(1, Ordering::SeqCst) + 1;
+                // The third try was refused; then the word comes, during another call.
+                if c.name == "read_file" {
+                    if person {
+                        _ = queue.push("I started it, retry".into())
+                    } else {
+                        reports.finished("Fixed it.".into())
+                    }
+                    return Box::pin(async move { Ok(ok("text", c.id.clone())) });
+                }
+                let out = if n > 3 { "hi\n\n[exit code 0]" } else { "curl: (7) Failed to connect\n\n[exit code 7]" };
+                Box::pin(async move { Ok(ok(out, c.id.clone())) })
+            });
+            let curl = |i: usize| use_tools(&[bash_call(&format!("c{i}"), "curl localhost:3000")]);
+            let read = use_tools(&[read_call("r", "a", serde_json::json!({}))]);
+            let script = vec![curl(1), curl(2), curl(3), read, curl(4), say("It answers.")];
+            let h = history(vec![user("go")]);
+            let runner = FakeRunner { run, parallel: |_| false };
+            let provider = Arc::new(ScriptedProvider::new(script));
+            let events = collect(AgentOptions { send_now: Some(q), background: Some(r), ..options(provider, &h, runner) }).await;
+            assert_eq!(tool_loops(&events), [true], "only the third try, before the news");
+            assert_eq!(tool_texts(&h).last().map(String::as_str), Some("hi\n\n[exit code 0]"), "person: {person}");
+            assert_eq!(end(&events), Some(StopReason::End));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_runs_again_after_a_compaction_took_its_result_away() {
+        let read = |i: usize| use_tools(&[read_call(&format!("c{i}"), "a.ts", serde_json::json!({}))]);
+        let mut script: Vec<_> = (1..=4).map(read).collect();
+        script.push(say("Done."));
+        let h = history(vec![user("go")]);
+        let (steps, compacted) = (Arc::new(AtomicUsize::new(0)), h.clone());
+        let on_full: OnFull = Arc::new(move || {
+            let full = steps.fetch_add(1, Ordering::SeqCst) == 2;
+            if full {
+                *compacted.lock().unwrap() = vec![user("(summary)")];
+            }
+            Box::pin(async move { full })
+        });
+        let events =
+            collect(AgentOptions { on_full: Some(on_full), ..options(Arc::new(ScriptedProvider::new(script)), &h, plain()) })
+                .await;
+        assert!(tool_loops(&events).is_empty());
+        assert_eq!(tool_texts(&h), ["contents of a.ts"]);
     }
 
     #[tokio::test]

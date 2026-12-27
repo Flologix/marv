@@ -297,6 +297,15 @@ fn cycle_detected(history: &[Vec<ToolCallKey>]) -> bool {
 }
 
 impl ToolLoopState {
+    /// The person said something: whatever was warned about before, they may have asked for it. The final turns given
+    /// ([`Self::rescues`]) stay, so the hard stop holds.
+    pub fn forgive(&mut self) {
+        self.warned = false;
+        self.final_chance = false;
+        self.read_only_warnings = 0;
+        self.progress.clear();
+    }
+
     /// Forgets the steps so far: something changed, or time passed.
     pub fn forget_steps(&mut self) {
         self.history.clear();
@@ -1210,6 +1219,16 @@ mod tests {
         assert_eq!(state.escalate(), LoopVerdict::Warn);
         assert_eq!(state.escalate(), LoopVerdict::FinalChance);
         assert_eq!(state.escalate(), LoopVerdict::Stop);
+    }
+
+    #[test]
+    fn a_persons_word_takes_the_warnings_back_but_not_the_final_turns() {
+        let mut state = ToolLoopState::default();
+        for _ in 0..MAX_TOOL_LOOP_RESCUES {
+            assert_eq!([state.escalate(), state.escalate()], [LoopVerdict::Warn, LoopVerdict::FinalChance]);
+            state.forgive();
+        }
+        assert_eq!([state.escalate(), state.escalate()], [LoopVerdict::Warn, LoopVerdict::Stop]);
     }
 
     #[test]
