@@ -245,6 +245,38 @@ fn closing_a_session_with_a_slow_hook_answers_soon_and_still_finishes() {
     assert!(done.exists(), "the hook ran to its end");
 }
 
+// DELETE answers before the closing is done. A resume meanwhile put the conversation in two live sessions, and the old
+// one's last save could land on top of what the new one had saved.
+#[test]
+fn a_session_still_closing_cant_be_resumed_until_it_has() {
+    let dirs = Dirs::new("resume-closing");
+    let fake = FakeServer::start(vec![reply(json!({"text": "Hello."}))], Vec::new()).unwrap();
+    let done = dirs.path().join("done");
+    configure(&dirs, &fake, json!({"hooks": {"sessionEnd": [format!("sleep 4; touch '{}'", done.display())]}}));
+    let served = start(&dirs);
+    let id = served.create(json!({}));
+    let events = served.events(&id);
+    assert_eq!(served.post(&id, "messages", json!({"text": "hi"})).0, 202);
+    wait_for(&events, "result");
+    assert_eq!(served.call("DELETE", &format!("/sessions/{id}"), None).0, 200);
+    assert!(!done.exists());
+    for resume in [id.as_str(), "latest"] {
+        let (status, body) = served.call("POST", "/sessions", Some(json!({"resume": resume})));
+        assert_eq!(status, 409, "{resume}: {body}");
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (status, body) = served.call("POST", "/sessions", Some(json!({"resume": id})));
+        if status == 201 {
+            assert_eq!(body["id"], id.as_str());
+            break;
+        }
+        assert!(status == 409 && Instant::now() < deadline, "{status}: {body}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(done.exists());
+}
+
 /// The fake provider's settings in `dirs`' config, with `more` on top.
 fn configure(dirs: &Dirs, fake: &FakeServer, more: Value) {
     let mut settings = marv_oracle::runner::default_config(&fake.base_url());

@@ -129,11 +129,14 @@ async fn a_recovered_worktrees_commit_trusts_nothing_it_says() {
     let odd = trees.path().join("a b.json");
     std::fs::write(&odd, json!({"base": wt.base, "description": "x"}).to_string()).unwrap();
 
-    assert!(recover(repo.path(), trees.path()).await.is_empty(), "its subagent is at work");
+    let lines = std::sync::Mutex::new(Vec::new());
+    let tell = |line: String| lines.lock().unwrap().push(line);
+    recover(repo.path(), trees.path(), &tell).await;
+    assert!(lines.lock().unwrap().is_empty(), "its subagent is at work");
     assert!(wt.dir.exists());
     drop(held);
-    let lines = recover(repo.path(), trees.path()).await;
-    assert_eq!(lines.len(), 1, "{lines:?}");
+    recover(repo.path(), trees.path(), &tell).await;
+    assert_eq!(lines.lock().unwrap().len(), 1, "{lines:?}");
     assert!(!pwned.exists(), "a planted program ran");
     assert_eq!(git(repo.path(), &["show", &format!("{}:b.txt", wt.branch)]), "bee");
     assert_eq!(git(repo.path(), &["log", "--format=%s", "main"]), "first");

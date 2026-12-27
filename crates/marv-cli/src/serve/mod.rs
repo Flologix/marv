@@ -73,8 +73,15 @@ struct Server {
     sessions: Mutex<BTreeMap<String, Arc<Served>>>,
     /// One session built at a time, so two resumes of one saved session can't both go live.
     creating: tokio::sync::Mutex<()>,
-    /// Sessions a client closed that haven't finished it yet (a slow sessionEnd hook): the server's exit waits for them.
-    closing: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// Sessions a client closed that haven't finished it yet (a slow sessionEnd hook): the server's exit waits for them,
+    /// and they can't be resumed.
+    closing: Mutex<Vec<Closing>>,
+}
+
+struct Closing {
+    id: String,
+    cwd: PathBuf,
+    task: tokio::task::JoinHandle<()>,
 }
 
 /// How long a request waits for a session to close.
@@ -179,8 +186,8 @@ pub async fn run(options: ServeOptions, quit: crate::signals::Quit) -> i32 {
         served.end_streams();
     }))
     .await;
-    let closing = std::mem::take(&mut *server.closing.lock().unwrap_or_else(|e| e.into_inner()));
-    let _ = tokio::time::timeout(CLOSE_WAIT, futures::future::join_all(closing)).await;
+    let closing = std::mem::take(&mut *server.closing());
+    let _ = tokio::time::timeout(CLOSE_WAIT, futures::future::join_all(closing.into_iter().map(|c| c.task))).await;
     0
 }
 
@@ -201,14 +208,26 @@ impl Server {
     /// Closes a session: the client waits [`CLOSE_WAIT`] at most, the closing goes on to its end.
     async fn close(&self, served: &Served) {
         served.stop();
-        let session = served.session.clone();
-        let mut closing = tokio::spawn(async move { session.close().await });
-        if tokio::time::timeout(CLOSE_WAIT, &mut closing).await.is_err() {
-            let mut all = self.closing.lock().unwrap_or_else(|e| e.into_inner());
-            all.retain(|task| !task.is_finished());
-            all.push(closing);
+        let (id, session) = (served.session.id(), served.session.clone());
+        let task = tokio::spawn(async move { session.close().await });
+        // Before it leaves the live ones: a resume always finds it in one of the two.
+        self.closing().push(Closing { id: id.clone(), cwd: served.cwd.clone(), task });
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        if tokio::time::timeout(CLOSE_WAIT, served.session.close()).await.is_ok() {
+            self.closing().retain(|c| c.id != id);
         }
         served.end_streams();
+    }
+
+    fn closing(&self) -> std::sync::MutexGuard<'_, Vec<Closing>> {
+        let mut all = self.closing.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|c| !c.task.is_finished());
+        all
+    }
+
+    /// Whether what `resume` names may be a session still closing. Its last save would land on top of the resumed one's.
+    fn still_closing(&self, resume: &str, cwd: &std::path::Path) -> bool {
+        self.closing().iter().any(|c| c.id == resume || (resume == "latest" && c.cwd == cwd))
     }
 }
 
@@ -350,10 +369,8 @@ async fn session_route(
     match (&method, rest) {
         (&Method::GET, []) => full(StatusCode::OK, info(served)),
         (&Method::DELETE, []) => {
-            let id = served.session.id();
-            server.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
             server.close(served).await;
-            full(StatusCode::OK, json!({"closed": id}))
+            full(StatusCode::OK, json!({"closed": served.session.id()}))
         }
         (&Method::POST, ["messages"]) => match read_json_up_to::<Message>(req, MAX_MESSAGE_BODY).await {
             Ok(m) => send(served, m).await,
@@ -543,6 +560,9 @@ async fn create(server: &Arc<Server>, body: CreateBody) -> Response<Body> {
         && server.get(id).is_some()
     {
         return error(StatusCode::CONFLICT, "That session is live already: use its id.");
+    }
+    if body.resume.as_deref().is_some_and(|resume| server.still_closing(resume, &cwd)) {
+        return error(StatusCode::CONFLICT, "That session is still closing: try again in a moment.");
     }
     let live = Live::new(server.patience);
     let session = match build_session(&cwd, body.resume.as_deref(), mode, &live).await {

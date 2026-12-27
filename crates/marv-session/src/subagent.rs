@@ -631,7 +631,7 @@ async fn drive(
         system: system.clone(),
         tools: specs.clone(),
         history: launch.history.clone(),
-        asked: std::iter::once(launch.input.prompt.clone()).chain(launch.message.clone()).collect(),
+        asked: std::iter::once(launch.input.prompt.clone()).chain(launch.message.clone()).collect::<Vec<_>>().into(),
         taint: child_taint.clone(),
         nested: runner.nested.clone(),
         cancel: ctx.cancel.clone(),
@@ -679,6 +679,7 @@ async fn drive(
                     tally.used += usage.prompt_tokens + usage.completion_tokens;
                     host.sink.usage(&usage, model.as_deref());
                 }
+                LoopEvent::SentNow { text } => compactor.told(text),
                 LoopEvent::Assistant { text } => run.text = text,
                 LoopEvent::ToolStart { call, label } => {
                     tally.tool_count += 1;
@@ -1304,6 +1305,34 @@ mod run_tests {
         assert!(user_text(&sent[0]).contains("Older messages were dropped"));
         assert!(user_text(&sent[0]).contains("What's in notes.txt?"));
         assert!(sent.len() < provider.requests()[3].0.len());
+    }
+
+    // What the main agent told it while it ran went with the dropped turns: it carried on with its old task.
+    #[tokio::test]
+    async fn a_message_sent_while_it_runs_survives_dropped_turns_too() {
+        let f = Fixture::new();
+        let provider =
+            Scripted::new(vec![read("r1"), big(&f, "r2"), big(&f, "r3"), overflow(), read("x"), read("y"), say("Milk.")]);
+        let (host, _) = f.host(provider.clone(), vec![general_purpose()], true);
+        let subagents = host.subagents.clone();
+        let ctx = ctx_with(host, &Asker::yes(), &f.root.0);
+        let sent = provider.clone();
+        let tell = async {
+            while sent.requests().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            assert!(subagents.follow_up("agent-1", "Only count whole milk.", false, &CancellationToken::new()).is_ok());
+        };
+        let (out, ()) = tokio::join!(
+            run(agent_call(serde_json::json!({"description": "x", "prompt": "What's in notes.txt?"}), "a1"), &ctx),
+            tell
+        );
+        assert_eq!(without_id(&out.result.output), "Milk.");
+        let requests = provider.requests();
+        let heard = |history: &[ChatTurn]| format!("{history:?}").contains("Only count whole milk.");
+        assert!(heard(&requests[3].0), "it was told before the drop");
+        let first = user_text(&requests[6].0[0]);
+        assert!(first.contains("What's in notes.txt?") && heard(&requests[6].0), "{first}");
     }
 
     #[tokio::test]

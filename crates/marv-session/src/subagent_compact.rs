@@ -8,8 +8,8 @@
 //! - **Too long** ([`Compactor::recover`], the loop's `on_overflow`): a summary asked over a cut-down history at 70, 50
 //!   and 35% of the window, then the oldest turns are dropped with no request.
 //!
-//! What it was asked (its task, and the follow-up it works on) is put after the summary word for word: nobody can
-//! repeat it to a subagent. Differences from the main agent: always the v1 summary (no `compaction: v2`), no saved pages
+//! What it was asked (its task, the follow-up it works on, and what it was told while it ran) is put after the summary
+//! word for word: nobody can repeat it to a subagent. Differences from the main agent: always the v1 summary (no `compaction: v2`), no saved pages
 //! (a subagent has no `recall`), no preCompact hooks and no compaction notice. A summary's tokens count like any of its
 //! requests'.
 
@@ -43,8 +43,8 @@ pub(crate) struct Compactor {
     pub system: String,
     pub tools: Vec<ToolSpec>,
     pub history: History,
-    /// Its task, then the follow-up this run is for.
-    pub asked: Vec<String>,
+    /// Its task, then the follow-up this run is for, then what it was told meanwhile ([`Self::told`]).
+    pub asked: Mutex<Vec<String>>,
     pub taint: Arc<TaintState>,
     /// Its nested instruction files: the results that carried them go with the summary, so they're given again.
     pub nested: Option<Arc<NestedInstructions>>,
@@ -92,6 +92,15 @@ impl Compactor {
         self.measured().last = Some(usage.prompt_tokens + usage.completion_tokens);
     }
 
+    /// A message reached it while it runs.
+    pub fn told(&self, text: String) {
+        self.asked_so_far().push(text);
+    }
+
+    fn asked_so_far(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.asked.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn take_spent(&self) -> u64 {
         self.spent.swap(0, Ordering::SeqCst)
     }
@@ -136,7 +145,7 @@ impl Compactor {
         let instruction = summary_instructions(SummaryKind::V1, None);
         let keep = summary_head(&history);
         // The turn with what it works on now, if a summary hasn't replaced it: never left out of what's summarized.
-        let newest = self.asked.last().and_then(|asked| {
+        let newest = self.asked_so_far().last().and_then(|asked| {
             history.iter().rposition(|t| matches!(t, ChatTurn::User { text, .. } if text.contains(asked.as_str())))
         });
         loop {
@@ -209,7 +218,8 @@ impl Compactor {
     /// What it was asked, but for what `kept` still says; at most about `tokens`.
     fn asked(&self, kept: &[ChatTurn], tokens: u64) -> Option<String> {
         let said = |asked: &str| kept.iter().any(|t| matches!(t, ChatTurn::User { text, .. } if text.contains(asked)));
-        let missing: Vec<&str> = self.asked.iter().map(String::as_str).filter(|asked| !said(asked)).collect();
+        let all = self.asked_so_far();
+        let missing: Vec<&str> = all.iter().map(String::as_str).filter(|asked| !said(asked)).collect();
         (!missing.is_empty()).then(|| format!("{ASKED}\n\n{}", cut_with(&missing.join("\n\n"), tokens, MESSAGE_CUT)))
     }
 

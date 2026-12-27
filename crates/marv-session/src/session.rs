@@ -1804,12 +1804,11 @@ impl MarvSession {
         let (Some(dir), Ok(handle)) = (init.worktrees_dir.clone(), tokio::runtime::Handle::try_current()) else { return };
         let (root, tell) = (init.root.clone(), init.on_notice.clone().or_else(|| init.on_warning.clone()));
         self.state().recovery = Some(handle.spawn(async move {
-            for line in crate::worktree::recover(&root, &dir).await {
-                match &tell {
-                    Some(tell) => tell(line),
-                    None => tracing::warn!("{line}"),
-                }
-            }
+            let tell = move |line: String| match &tell {
+                Some(tell) => tell(line),
+                None => tracing::warn!("{line}"),
+            };
+            crate::worktree::recover(&root, &dir, &tell).await;
         }));
     }
 
@@ -11101,6 +11100,43 @@ mod turn_tests {
         assert!(told.contains("while a subagent was working (parser)") && told.contains(&wt.branch), "{told}");
         start().close().await;
         assert_eq!(lock(&said).len(), 1, "once");
+    }
+
+    // A short session ends its recovery early. Branches it had committed to by then were never named: their records were
+    // gone, so no later session said it either.
+    #[tokio::test]
+    async fn a_recovery_cut_short_has_told_of_every_worktree_it_finished() {
+        let dirs = Dirs::new();
+        crate::worktree::tests::init_repo(&dirs.project);
+        let trees = dirs.dir.join("worktrees");
+        let mut left = Vec::new();
+        for i in 0..6 {
+            let wt = crate::worktree::create_worktree(&dirs.project, &trees, &format!("t{i}")).await.unwrap();
+            drop(crate::worktree::record(&wt, "x").unwrap());
+            std::fs::write(wt.dir.join("b.txt"), "bee\n").unwrap();
+            left.push(wt);
+        }
+        // git opens it and waits for a writer that never comes. The folder's last, whatever order the disk lists them in.
+        let order: Vec<_> = std::fs::read_dir(&trees).unwrap().flatten().map(|e| e.path()).collect();
+        let last = order.iter().rfind(|p| p.extension().is_some_and(|e| e == "json")).unwrap().with_extension("");
+        assert!(std::process::Command::new("mkfifo").arg(last.join(".gitignore")).status().unwrap().success());
+        let said: Arc<Mutex<Vec<String>>> = Arc::default();
+        let heard = said.clone();
+        let session = scripted(&dirs, &Scripted::new(vec![]), |i| {
+            i.worktrees_dir = Some(trees.clone());
+            i.on_notice = Some(Arc::new(move |t: String| lock(&heard).push(t)));
+        });
+        for _ in 0..20 {
+            if until(|| left.iter().filter(|wt| !wt.dir.exists()).count() == 5).await {
+                break;
+            }
+        }
+        session.close().await;
+        let told = lock(&said).join("\n");
+        for wt in left.iter().filter(|wt| wt.dir != last) {
+            assert!(told.contains(&wt.branch), "{}: {told}", wt.branch);
+        }
+        assert!(last.exists() && last.with_extension("json").exists(), "the next session goes on with it");
     }
 
     #[tokio::test]
