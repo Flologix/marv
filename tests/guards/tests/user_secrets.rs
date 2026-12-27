@@ -331,3 +331,24 @@ async fn a_timeouts_still_running_list_holds_no_part_of_a_secret() {
         assert!(!output.contains(&FLY[..6]), "{output}");
     }
 }
+
+/// …nor a secret with two spaces in a row (a passphrase): the list shows a command line with its spaces and line breaks
+/// made one space, and done before the redaction, the value isn't the one Marv knows any more.
+///
+/// Proven: collapsed the spaces in `marv_sandbox::still_running` again → failed (the passphrase shown).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_timeouts_still_running_list_holds_no_secret_with_wide_spaces() {
+    let root = TempDir::new("user-secrets-timeout-spaces");
+    for sandbox in sandboxes() {
+        let store = SecretStore::default();
+        store.insert("PASSPHRASE", "correct  horse  battery").unwrap();
+        let approver = Some(Recorder::new(Decision::Yes) as Arc<dyn marv_tools::Approver>);
+        let ctx = ToolContext { sandbox, approver, user_secrets: Arc::new(store), ..ToolContext::new(root.path()) };
+        let command = "bash -c 'sleep 30; :' x \"$MARV_SECRET_PASSPHRASE\"";
+        let out = run_tool(&call("bash", json!({"command": command, "timeout": 1})), &ctx, builtin_tools()).await;
+        let output = out.result.output;
+        assert!(output.contains("- bash -c sleep 30"), "{output}");
+        assert!(!output.contains("battery"), "{output}");
+    }
+}

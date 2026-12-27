@@ -264,7 +264,8 @@ pub fn wait_exited(pid: u32) -> bool {
 }
 
 /// What still runs under `pid` (a command's sandbox program, or its shell outside the sandbox), as command lines, at
-/// most 5, whole (the caller takes secrets out of them before it cuts them short): for a timeout's note. A model that saw only "timed out" blamed the wrong process (its
+/// most 5, whole and with their spaces and line breaks as they are (the caller takes secrets out of them before it
+/// shortens them): for a timeout's note. A model that saw only "timed out" blamed the wrong process (its
 /// own `node shot.mjs`, kept alive by an open socket, read as Chromium lingering). Marv's own processes are left out:
 /// bwrap, the command's shell and the subshells it forks (`bash -c "exec 2>&1…"`), the port relay. Linux only (from
 /// `/proc`); elsewhere empty.
@@ -301,8 +302,8 @@ fn still_running_os(_pid: u32) -> Vec<String> {
     Vec::new()
 }
 
-/// A `/proc/<pid>/cmdline` as one line, or None for one of Marv's own processes (see [`still_running`]) or a zombie
-/// (an empty command line).
+/// A `/proc/<pid>/cmdline` with spaces between the arguments, or None for one of Marv's own processes (see
+/// [`still_running`]) or a zombie (an empty command line).
 #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 fn shown_command(raw: &[u8]) -> Option<String> {
     let args: Vec<String> =
@@ -314,8 +315,7 @@ fn shown_command(raw: &[u8]) -> Option<String> {
     if ours {
         return None;
     }
-    // One line, whatever the arguments hold: a `python -c` script's lines would read as the tool's own output.
-    Some(args.join(" ").split_whitespace().collect::<Vec<_>>().join(" "))
+    Some(args.join(" "))
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -378,7 +378,7 @@ mod tests {
         assert_eq!(shown_command(b"node\0shot.mjs\0"), Some("node shot.mjs".into()));
         assert_eq!(
             shown_command(b"python3\0-c\0import time\ntime.sleep(9)\0"),
-            Some("python3 -c import time time.sleep(9)".into())
+            Some("python3 -c import time\ntime.sleep(9)".into())
         );
         assert_eq!(shown_command(b"/usr/bin/bwrap\0--die-with-parent\0"), None);
         assert_eq!(shown_command(b"bash\0-c\0exec 2>&1\n\nnode shot.mjs\0"), None);

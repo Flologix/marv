@@ -449,9 +449,9 @@ pub fn prompt_context(said: &[&Said]) -> String {
     )
 }
 
-/// The common `tool_input`: the arguments as the model sent them, parsed (`{}` when they aren't JSON), each field under
-/// the name its tool reads it by: a hook that refuses by `command` sees the command of a call that sent `cmd`, which
-/// runs (`marv_tools::arguments_as_read`). Never written back into the call (prompt cache).
+/// The common `tool_input`: the arguments parsed (`{}` when they aren't JSON), as the tool reads them: a hook that
+/// refuses by `command` sees the command of a call that sent `cmd`, which runs (`marv_tools::arguments_as_read`). Never
+/// written back into the call (prompt cache).
 pub fn tool_input(call: &marv_core::ToolCall, tools: &[marv_tools::ToolRef]) -> Value {
     marv_tools::arguments_as_read(call, tools).unwrap_or_else(|| Value::Object(Map::new()))
 }

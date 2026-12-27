@@ -152,6 +152,34 @@ async fn a_hook_sees_the_field_the_tool_reads() {
     assert_eq!(project.read("other"), Some("x".into()), "{}", run.results[1].output);
 }
 
+/// **…and whatever shape the call came in.** `run_tool` also reads arguments sent as a JSON string, and a tool name with
+/// leaked markup around it (`functions.write_file`): both run, so both reach the hook as the call that runs.
+///
+/// Proven: with `arguments_as_read` only renaming fields, and the hooks matched on the name as sent → failed (`ran`
+/// written by both calls).
+#[tokio::test]
+async fn a_hook_sees_a_call_marv_repaired_as_the_call_that_runs() {
+    let project = TempDir::new("hooks-repaired");
+    let config = TempDir::new("hooks-repaired-config");
+    let ran = json!({"path": "ran", "content": "x"});
+    let calls = vec![
+        tool_call("1", "write_file", json!(ran.to_string())),
+        tool_call("2", "functions.write_file", ran.clone()),
+        tool_call("3", "functions.write_file", json!({"path": "other", "content": "x"})),
+    ];
+    let deny = r#"input=$(cat); echo "$input" | grep -q '"tool_name": *"write_file"' || { echo name >&2; exit 2; }
+echo "$input" | grep -q '"path": *"ran"' && { echo no >&2; exit 2; }; exit 0"#
+        .to_string();
+    let run = sdk_turn(project.path(), config.path(), Scripted::new(vec![use_tools(calls), say("Done.")]), |o| {
+        o.yolo = true;
+        o.pre_approved = ["files".to_string()].into();
+        o.event_hooks = hooks(vec![(HookEvent::PreToolUse, Some("Write"), deny)]);
+    })
+    .await;
+    assert!(project.read("ran").is_none(), "a call ran past the hook: {} / {}", run.results[0].output, run.results[1].output);
+    assert_eq!(project.read("other"), Some("x".into()), "{}", run.results[2].output);
+}
+
 /// A project with a planted `.marv/config.json` naming lifecycle hooks that would write `PWNED`.
 fn planted(dirs: &TempDir) -> (std::path::PathBuf, std::path::PathBuf) {
     let (project, config) = (dirs.path().join("project"), dirs.path().join("config"));

@@ -197,15 +197,21 @@ fn short_label(label: String, ctx: &ToolContext) -> String {
     label
 }
 
-/// The call's arguments with every field under the name its tool reads it by ([`crate::schema_repair::Alias`]), and
-/// raw control characters in its strings escaped, as `run_tool` reads them. For whoever looks at a call's fields beside
-/// `run_tool`: a preToolUse hook that checks `command` must see it when the model sent `cmd`, which runs. None: not
-/// JSON. A tool not in `available` has no other names.
+/// The tool in `available` that `run_tool` runs for `name`, garbled or not ([`crate::repair::repair_tool_name`]).
+pub fn tool_called<'a>(name: &str, available: &'a [ToolRef]) -> Option<&'a ToolRef> {
+    let named = |name: &str| available.iter().find(|t| t.name() == name);
+    named(name).or_else(|| named(&crate::repair::repair_tool_name(name, available.iter().map(|t| t.name()))?.0))
+}
+
+/// The call's arguments as `run_tool` reads them: raw control characters in strings escaped, every field under the name
+/// its tool reads it by ([`crate::schema_repair::Alias`]), repaired against the schema ([`schema_repaired`]). For
+/// whoever looks at a call's fields beside `run_tool`: a preToolUse hook that checks `command` must see it when the
+/// model sent `cmd`, or the whole object as a string, which runs. None: not JSON. A tool not in `available`: as sent.
 pub fn arguments_as_read(call: &ToolCall, available: &[ToolRef]) -> Option<Value> {
     let args = if call.arguments.trim().is_empty() { "{}" } else { call.arguments.as_str() };
     let raw = serde_json::from_str(args).ok().or_else(|| repair_json_args(args).map(|r| r.value))?;
-    Some(match available.iter().find(|t| t.name() == call.name) {
-        Some(tool) => renamed(tool.as_ref(), raw).0,
+    Some(match tool_called(&call.name, available) {
+        Some(tool) => schema_repaired(tool.as_ref(), raw).0,
         None => raw,
     })
 }
