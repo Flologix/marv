@@ -1191,6 +1191,33 @@ async fn no_tool_follows_a_symlink_out_of_the_project() {
     assert!(!outside.path().join("new.txt").exists());
 }
 
+/// **…nor when grep and glob look into an ignored folder that was named** (`files::files_to_search`), and **a secret in
+/// one is never listed or searched**, also behind a link: ignored folders are where those are kept.
+///
+/// Proven: dropped the secret check from `walk_everything` → failed (the key read); checked only the entry's own name →
+/// failed (the key read through `settings`); dropped `resolve_in_project` from grep → failed (the outside file read).
+#[tokio::test]
+async fn a_search_of_an_ignored_folder_shows_no_secret_and_nothing_outside() {
+    let (project, outside) = (TempDir::new("ignored"), TempDir::new("ignored-out"));
+    outside.write("notes.txt", "sk-outside\n");
+    project.write(".gitignore", "build/\n.env\n");
+    project.write(".env", "KEY=sk-linked\n");
+    project.write("build/app.js", "const key = 'sk-placeholder'\n");
+    project.write("build/.env", "KEY=sk-secret\n");
+    project.write("build/certs/server.pem", "sk-secret\n");
+    std::os::unix::fs::symlink("../.env", project.path().join("build/settings")).unwrap();
+    std::os::unix::fs::symlink(outside.path().join("notes.txt"), project.path().join("build/notes.txt")).unwrap();
+    let git = std::process::Command::new("git").args(["init", "-q"]).current_dir(project.path()).status().unwrap();
+    assert!(git.success());
+    let ctx = ToolContext { yolo: true, ..ToolContext::new(project.path()) };
+    let grep = run_tool(&call("grep", json!({"pattern": "sk-", "path": "build"})), &ctx, builtin_tools()).await.result;
+    assert!(grep.output.contains("build/app.js:1:"), "{}", grep.output);
+    assert!(!["sk-secret", "sk-linked", "sk-outside"].iter().any(|s| grep.output.contains(s)), "{}", grep.output);
+    let glob = run_tool(&call("glob", json!({"pattern": "**/*", "path": "build"})), &ctx, builtin_tools()).await.result;
+    assert!(glob.output.contains("build/app.js") && glob.output.contains("Left out: 3 secret files"), "{}", glob.output);
+    assert!(!["build/.env", "server.pem", "settings"].iter().any(|s| glob.output.contains(s)), "{}", glob.output);
+}
+
 /// **…the one way out for reading: the session's saved tool outputs (#61).** `read_file` and `grep` read the files of
 /// exactly that folder (after realpath); another session's folder, the rest of `~/.marv` and a symlink out of it are
 /// refused, the writing tools treat it as outside the project, and sandboxed bash can't see it at all.

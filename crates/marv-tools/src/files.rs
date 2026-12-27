@@ -11,6 +11,7 @@
 //!   walker, with its own filters off: [`IGNORED_DIRS`] decides, not a stray `.gitignore`) that skips special files.
 //! - Port note: `runGit` lives in marv-session's git module in the port, which marv-tools can't depend on, so the
 //!   listing has its own [`run_git`] with the same rules (`NO_PROGRAMS`, no inherited `GIT_*`, stdin closed).
+//! - marv-rs: glob and grep look into an ignored folder that `path` names ([`files_to_search`]), and say so.
 //! - `read_file`, `edit_file`, `write_file` and `grep` refuse special files (FIFOs, devices): reading one would block
 //!   forever, and Esc can't cancel it. A missing path is called missing, not special.
 //! - Binary: a NUL byte in the first 8 KB (crude but standard).
@@ -213,9 +214,14 @@ pub async fn list_project_files(root: &Path, git_env: &[(String, String)], timeo
 
 /// The project's files outside a git repo: everything but [`IGNORED_DIRS`] and special files.
 fn walk(root: &Path) -> Vec<String> {
+    files_in(root, |name| !IGNORED_DIRS.iter().any(|d| name == *d))
+}
+
+/// The regular files under `root`, relative to it; `enter` says by name which entries below it count.
+fn files_in(root: &Path, enter: impl Fn(&std::ffi::OsStr) -> bool + Send + Sync + 'static) -> Vec<String> {
     let walker = ignore::WalkBuilder::new(root)
         .standard_filters(false)
-        .filter_entry(|entry| entry.depth() == 0 || !IGNORED_DIRS.iter().any(|d| entry.file_name() == *d))
+        .filter_entry(move |entry| entry.depth() == 0 || enter(entry.file_name()))
         .build();
     walker
         .filter_map(Result::ok)
@@ -243,6 +249,54 @@ pub async fn files_under(root: &Path, dir: &str, git_env: &[(String, String)]) -
     }
     let inside = list_project_files(&folder, &[], LIST_TIMEOUT).await?;
     Ok(inside.into_iter().map(|file| format!("{prefix}{file}")).collect())
+}
+
+/// What glob and grep look at under a folder ([`files_to_search`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Listing {
+    pub files: Vec<String>,
+    /// For the result: the folder is one the listing normally leaves out, and what was still left out.
+    pub note: Option<String>,
+}
+
+/// [`files_under`] for glob and grep. A folder the listing leaves out (`node_modules/react`, `target/debug`) is walked
+/// when it's asked for by name: "No matches." about a dependency's source, never looked at, read as proof that a name
+/// doesn't exist. Not for `codemod`, whose rewrites there no checkpoint could undo.
+///
+/// Everything in the folder is listed, [`IGNORED_DIRS`] too (packages ship their code in `dist`), except `.git` and
+/// secrets (`.env*`, `*.pem`, `id_*`, also behind a link): ignored files are where those are kept, so they're counted
+/// in the note instead. The walk runs no git, so a worktree subagent's pinned git paths don't matter to it.
+pub async fn files_to_search(root: &Path, dir: &str, git_env: &[(String, String)]) -> Result<Listing, ToolError> {
+    let files = files_under(root, dir, git_env).await?;
+    let folder = root.join(dir);
+    if !files.is_empty() || dir == "." || !is_directory(&folder) {
+        return Ok(Listing { files, note: None });
+    }
+    let walked = tokio::task::spawn_blocking(move || walk_everything(&folder)).await.unwrap_or_default();
+    let (secret, mut shown): (Vec<_>, Vec<_>) = walked.into_iter().partition(|(_, secret)| *secret);
+    shown.sort();
+    let left_out = match secret.len() {
+        0 => String::new(),
+        n => format!(" Left out: {n} secret file{} (.env*, *.pem, id_*).", if n == 1 { "" } else { "s" }),
+    };
+    let note = (!shown.is_empty() || !secret.is_empty()).then(|| {
+        format!("({dir} is normally left out, as ignored or build output; it was searched because you named it.{left_out})")
+    });
+    Ok(Listing { files: shown.into_iter().map(|(file, _)| format!("{dir}/{file}")).collect(), note })
+}
+
+/// Every regular file under `folder` (relative to it) outside a `.git`, and whether it's a secret by its own name or
+/// by the name of what it links to.
+fn walk_everything(folder: &Path) -> Vec<(String, bool)> {
+    let secret = |path: &Path| path.file_name().is_some_and(|n| marv_sandbox::protected::is_secret_name(&n.to_string_lossy()));
+    files_in(folder, |name| name != ".git")
+        .into_iter()
+        .map(|file| {
+            let path = folder.join(&file);
+            let is_secret = secret(&path) || std::fs::canonicalize(&path).map_or(true, |real| secret(&real));
+            (file, is_secret)
+        })
+        .collect()
 }
 
 /// Whether a path is a regular file (following a symlink).
@@ -393,6 +447,33 @@ mod tests {
         assert_eq!(under("docs").await.len(), 3);
         assert!(under("docs").await.contains(&"docs/ui/view.tsx".to_string()));
         assert_eq!(under("vendor/lib").await, ["vendor/lib/.gitignore", "vendor/lib/a.c"]);
+    }
+
+    /// git lists nothing for an ignored folder and says it went fine, so glob and grep said "none" without looking.
+    #[tokio::test]
+    async fn an_ignored_folder_named_by_path_is_walked_without_its_secrets() {
+        let root = project("list-ignored");
+        git(root.path(), &["init", "-q"]);
+        root.write(".gitignore", "node_modules/\n.env\n");
+        root.write(".env", "KEY=1\n");
+        root.write("node_modules/react/index.js", "x\n");
+        root.write("node_modules/react/dist/react.js", "x\n");
+        root.write("node_modules/react/.env.local", "KEY=1\n");
+        root.write("node_modules/react/.git/config", "x\n");
+        std::os::unix::fs::symlink("../../.env", root.path().join("node_modules/react/settings")).unwrap();
+        let react = files_to_search(root.path(), "node_modules/react", &[]).await.unwrap();
+        assert_eq!(react.files, ["node_modules/react/dist/react.js", "node_modules/react/index.js"]);
+        assert!(react.note.unwrap().contains("Left out: 2 secret files"));
+        // A link to the folder, as pnpm lays them out, and a worktree subagent's pinned git paths.
+        std::os::unix::fs::symlink("react", root.path().join("node_modules/linked")).unwrap();
+        assert_eq!(files_to_search(root.path(), "node_modules/linked", &[]).await.unwrap().files.len(), 2);
+        let pin = [("GIT_DIR".to_string(), root.path().join(".git").display().to_string())];
+        assert_eq!(files_to_search(root.path(), "node_modules/react", &pin).await.unwrap().files.len(), 2);
+        // Anything else as before: the whole project, a listed folder, and codemod's list.
+        let all = files_to_search(root.path(), ".", &[]).await.unwrap();
+        assert!(all.note.is_none() && !all.files.iter().any(|f| f.contains("node_modules") || f == ".env"), "{all:?}");
+        assert_eq!(files_to_search(root.path(), "src/ui", &[]).await.unwrap().note, None);
+        assert!(files_under(root.path(), "node_modules/react", &[]).await.unwrap().is_empty());
     }
 
     #[test]

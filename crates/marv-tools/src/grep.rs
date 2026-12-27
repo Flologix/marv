@@ -8,9 +8,11 @@
 //!   marv-rs (#61): a long line whose match lies past those 300 shows the 300 around the match instead (`…` and
 //!   where it starts), so a one-line JSON or a long report saved whole can be searched for what's deep in it.
 //! - A glob without a slash matches the file name anywhere (`*.ts`); with one, the project path.
+//!   When it leaves no file to search, the result says that instead of "No matches.".
+//! - marv-rs: an ignored folder named by `path` is searched, and the result says so (`files::files_to_search`).
 //! - Never follows a symlink out of the project (each listed file goes through `resolve_in_project`); a FIFO in a
 //!   folder is skipped, one named explicitly is refused; a missing path says it doesn't exist. Esc stops the scan.
-//! - The search is ripgrep's engine (`grep-regex` + `grep-searcher`) over the `files_under` list (git ls-files, or
+//! - The search is ripgrep's engine (`grep-regex` + `grep-searcher`) over the `files_to_search` list (git ls-files, or
 //!   the `ignore` walker outside git), in place of Marv's line loop; the caps are Marv's. A file is read whole (at
 //!   most 1 MB), checked for a NUL in its first 8 KB like `read_file`, then searched line by line.
 //! - marv-rs: the regex dialect is Rust's (`regex`), not JavaScript's: the same syntax for everything a search
@@ -28,8 +30,8 @@ use grep_regex::RegexMatcherBuilder;
 use grep_searcher::{Searcher, SearcherBuilder, sinks};
 
 use crate::files::{
-    files_under, git_env_for, is_directory, is_regular_file, is_tool_output, looks_binary, project_path, require_regular_file,
-    resolve_in_project, resolve_readable, root_of, shown_under, with_saved_source,
+    files_to_search, git_env_for, is_directory, is_regular_file, is_tool_output, looks_binary, project_path,
+    require_regular_file, resolve_in_project, resolve_readable, root_of, shown_under, with_saved_source,
 };
 use crate::glob::glob_matcher;
 use crate::repair::repair_path_field;
@@ -136,9 +138,12 @@ impl Tool for Grep {
             Some((glob, false)) => glob.is_match(&file[file.rfind('/').map_or(0, |i| i + 1)..]),
         };
 
+        let mut note = String::new();
         let files: Vec<String> = if is_directory(&target) {
-            files_under(&root, &base, &git_env_for(ctx, &root))
-                .await?
+            let listing = files_to_search(&root, &base, &git_env_for(ctx, &root)).await?;
+            note = listing.note.map(|note| format!("\n\n{note}")).unwrap_or_default();
+            listing
+                .files
                 .into_iter()
                 .filter(|file| wanted(file))
                 .map(|file| shown_under(ctx, &root, file))
@@ -149,6 +154,12 @@ impl Tool for Grep {
             require_regular_file(&target, &base)?;
             if wanted(&base) { vec![shown_under(ctx, &root, base)] } else { Vec::new() }
         };
+        if let (Some(glob), true) = (&input.glob, files.is_empty()) {
+            return Ok(ToolOutput::ok(
+                format!("No files matched the glob \"{glob}\", so nothing was searched.{note}"),
+                "0 files",
+            ));
+        }
 
         // A saved output is searched whatever its size: it's there to be searched, and Marv wrote it (bash keeps 2M
         // characters at most).
@@ -180,7 +191,7 @@ impl Tool for Grep {
             )
         };
         if found.count == 0 {
-            return Ok(ToolOutput::ok(format!("No matches.{skipped}"), "0 matches"));
+            return Ok(ToolOutput::ok(format!("No matches.{skipped}{note}"), "0 matches"));
         }
         let more = if found.count > MAX_MATCHES {
             format!("\n\n({} more matches not shown; narrow the search.)", found.count - MAX_MATCHES)
@@ -188,7 +199,7 @@ impl Tool for Grep {
             String::new()
         };
         let out = ToolOutput::ok(
-            format!("{}{more}{skipped}", found.lines.join("\n")),
+            format!("{}{more}{skipped}{note}", found.lines.join("\n")),
             format!("{} in {}", plural(found.count, "match"), plural(found.files, "file")),
         );
         // Lines of a saved MCP output are still the server's text (#61).
@@ -307,6 +318,27 @@ mod tests {
         assert_eq!(out.output, "src/ui/view.tsx:1:// TODO: render the greeting");
         let pathed = run(&root, json!({"pattern": "greet", "glob": "src/*.ts"})).await.result;
         assert_eq!(pathed.summary, "2 matches in 2 files"); // not src/ui/view.tsx
+    }
+
+    #[tokio::test]
+    async fn an_ignored_folder_named_by_path_is_searched_with_a_note() {
+        let root = project("grep-ignored");
+        git(root.path(), &["init", "-q"]);
+        root.write(".gitignore", "node_modules/\n");
+        root.write("node_modules/react/a.js", "export const useThing = 1\n");
+        let search = async |args: Value| run(&root, args).await.result.output;
+        let out = search(json!({"pattern": "useThing", "path": "node_modules/react"})).await;
+        assert!(out.starts_with("node_modules/react/a.js:1:export const useThing = 1\n\n(node_modules/react is"), "{out}");
+        let none = search(json!({"pattern": "useOther", "path": "node_modules"})).await;
+        assert!(none.starts_with("No matches.\n\n(node_modules is normally left out"), "{none}");
+        assert_eq!(search(json!({"pattern": "useThing"})).await, "No matches.");
+    }
+
+    #[tokio::test]
+    async fn a_glob_that_leaves_no_file_says_nothing_was_searched() {
+        let root = project("grep-glob-none");
+        let out = run(&root, json!({"pattern": "greet", "glob": "*.rs"})).await.result;
+        assert_eq!(out.output, "No files matched the glob \"*.rs\", so nothing was searched.");
     }
 
     #[tokio::test]
