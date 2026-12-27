@@ -167,9 +167,10 @@ impl TextCalls {
         calls
     }
 
-    /// A call is being written (a drop now can't be continued).
+    /// A call is being written (a drop now can't be continued: what came next would be half a call, read as text). From
+    /// its first marker on, though the marker isn't whole; a lone `<` is more likely a comparison.
     pub fn writing(&self) -> bool {
-        self.writing
+        self.writing || matches!(self.state, State::Call { .. }) || (self.state == State::Looking && self.held.len() > 1)
     }
 
     /// Adds a piece of the reply's text; what isn't a call goes to `out`.
@@ -229,6 +230,7 @@ impl TextCalls {
 
     /// The stream broke off or failed: what was held back goes to `out`, so it isn't lost.
     pub fn release(&mut self, out: &mut Vec<ProviderEvent>) {
+        self.writing = self.writing();
         let mut passed = String::new();
         self.pass(self.held.len(), &mut passed);
         if self.state != State::Looking {

@@ -393,3 +393,25 @@ fn a_name_with_spaces_around_it_is_the_tools() {
         assert_eq!(every_way(&offer(), reply).1, owned(&[("ls", "{}")]));
     }
 }
+
+/// #64: a reply that broke off inside a marker, or before the call's name, can't be continued: what comes next would
+/// be half a call, read as the answer.
+#[test]
+fn a_drop_inside_the_markup_before_the_name_counts_as_a_call() {
+    for (text, inside) in [
+        ("On it.\n<tool_c", true),
+        ("On it.\n<tool_call>\n{\"na", true),
+        ("<｜tool▁calls▁begin｜><｜tool▁call", true),
+        ("<|start|>assistant<|channel|>comm", true),
+        ("{\"na", true),
+        ("if a <", false),
+        ("Text.", false),
+        ("```\n<tool_call>\n{\"na", false),
+        ("<tool_call>rm</tool", false),
+    ] {
+        let (mut calls, mut out) = (TextCalls::new(offer(), ""), Vec::new());
+        calls.push(text, &mut out);
+        calls.release(&mut out);
+        assert_eq!(calls.writing(), inside, "{text}");
+    }
+}
