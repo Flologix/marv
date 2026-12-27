@@ -769,7 +769,8 @@ pub const STILL_RUNNING_NOTE: &str = "A program that has finished its work but k
 const MAX_RUNNING_CHARS: usize = 100;
 
 /// Takes the secrets out of the still running programs' command lines (a shell expands `$MARV_SECRET_X` into them),
-/// before [`format_output_with`] cuts them: half a secret isn't recognised any more.
+/// before [`format_output_with`] makes each one line and cuts it: half a secret, or one with its spaces changed, isn't
+/// recognised any more.
 fn redact_running(result: &mut CommandResult, ctx: &ToolContext) {
     for line in &mut result.running {
         ctx.secrets.redact_in(line);
@@ -793,9 +794,13 @@ pub fn format_output_with(result: &CommandResult, cut: impl FnOnce(&str) -> Stri
         if result.running.is_empty() {
             ending
         } else {
-            let shown = |line: &String| match line.char_indices().nth(MAX_RUNNING_CHARS) {
-                Some((cut, _)) => format!("- {}…", &line[..cut]),
-                None => format!("- {line}"),
+            let shown = |line: &String| {
+                // One line, whatever the arguments hold: a `python -c` script's would read as the tool's own output.
+                let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+                match line.char_indices().nth(MAX_RUNNING_CHARS) {
+                    Some((cut, _)) => format!("- {}…", &line[..cut]),
+                    None => format!("- {line}"),
+                }
             };
             let list = result.running.iter().map(shown).collect::<Vec<_>>().join("\n");
             format!("Marv: still running when the time ran out (now stopped):\n{list}\n{STILL_RUNNING_NOTE}\n\n{ending}")
@@ -2157,6 +2162,8 @@ mod tests {
         assert!(run("echo ok", root.path()).await.running.is_empty());
         let long = CommandResult { timed_out: true, running: vec!["x".repeat(200)], ..Default::default() };
         assert!(format_output(&long).contains(&format!("\n- {}…\n", "x".repeat(100))));
+        let script = CommandResult { timed_out: true, running: vec!["python3 -c a\n  b".into()], ..Default::default() };
+        assert!(format_output(&script).contains("\n- python3 -c a b\n"));
     }
 
     #[tokio::test]
@@ -2205,6 +2212,10 @@ mod tests {
             "git config user.name; git config user.name x",
             "git config user.name && git remote add origin x",
             "git -C sub config user.name x",
+            "git -C $(git rev-parse --show-toplevel) config user.name x",
+            "git -C \"$(git rev-parse --show-toplevel)\" config user.name x",
+            r"git -C my\ repo config user.name x",
+            "git \\\n  config user.name x",
             "git -c user.name='A B' --git-dir .git --no-pager config user.name x",
             "git -c user.name=\"A B\" remote add origin x",
             "git commit -m x && git clone y",
@@ -2212,10 +2223,6 @@ mod tests {
             "git submodule add x",
             "git worktree add ../w",
             "npx husky install",
-            "git -C $(git rev-parse --show-toplevel) config user.name x",
-            "git -C \"$(git rev-parse --show-toplevel)\" config user.name x",
-            r"git -C my\ repo config user.name x",
-            "git \\\n  config user.name x",
             "pre-commit install",
             "git init sub",
             "cp hook .git/hooks/pre-commit",
