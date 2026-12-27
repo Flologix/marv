@@ -14,6 +14,8 @@
 //!   and are only complete at the end. Each fragment is also passed on as `ToolCallDelta` (display
 //!   only: a long `write_file` being written); the first time a call's name is known it's worth
 //!   telling the screen even before any arguments. A call without an id gets `call_<index>`.
+//!   marv-rs: some servers use one index for several calls, or none ([`ReplyAssembler::slot`]), send `null` for the
+//!   fields a chunk doesn't use ([`null_default`]), or send the arguments as an object ([`arguments_text`]).
 //! - Errors can arrive **mid-stream**, after the 200 status was already sent.
 //! - **A stream that ends without `[DONE]` or a `finish_reason` is partial** (a proxy closed it
 //!   cleanly halfway: the text is partial and a tool call's arguments are cut off): retried, like
@@ -32,6 +34,14 @@
 //!   other models' requests stay byte-identical to today's.
 //! - **#57 reasoning round-trip**: collect `reasoning_details` from the stream, emit them as
 //!   [`ProviderEvent::Reasoning`], and send them back on the assistant message in later requests.
+//! - **`reasoning_content` round-trip**: DeepSeek and Kimi refuse the next step of a tool loop when an assistant turn's
+//!   `reasoning_content` is missing, and other servers' models lose their reasoning between steps. A reply that reasoned
+//!   in that field (and sent no `reasoning_details`) keeps it as a [`REASONING_CONTENT`] block with the server's mark
+//!   ([`server_mark`]); it goes back only to that server, since strict gateways refuse fields they don't know. With
+//!   [`OpenAiCompatOptions::needs_reasoning`] a turn without one gets [`REASONING_NOT_KEPT`]. `reasoning_details` leaves
+//!   out other providers' blocks (Anthropic's, the Responses API's), as those adapters do.
+//! - **`<think>` in the text** is reasoning ([`crate::think`]), and **a tool call written as text** is a call
+//!   ([`crate::text_calls`]); the `Done` reason is then `tool_calls`, the recorded one stays the server's.
 //! - **#59 `tool_choice: "none"`** for the wrap-up reply at the step limit (tools still sent).
 //! - **#64 continue after a dropped stream**: a drop after text arrived, with no tool call
 //!   mid-stream ([`crate::retry::drop_recovery`]), sends the next attempt with the partial text as
@@ -67,6 +77,7 @@ use crate::retry::{
     retriable_failure, retriable_http_status, sleep_abortable,
 };
 use crate::sse::parse_sse;
+use crate::text_calls::{Offer, ReplyText};
 use crate::{EventStream, Provider, StreamOptions};
 
 /// Marv #64: sent after the partial reply kept from a dropped stream. The same text as
@@ -157,7 +168,7 @@ static DEEPINFRA_REFUSAL: LazyLock<regex::Regex> = LazyLock::new(|| {
 pub fn window_refusal(detail: &str) -> Option<(u64, u64)> {
     // Marv #63 review: DeepInfra (through OpenRouter), and vLLM / older OpenAI ("(N in the messages, M in the
     // completion)"), say the same with their own words. A window of 0 says nothing.
-    for re in [&*DEEPINFRA_REFUSAL, &*MESSAGES_REFUSAL] {
+    for re in [&*DEEPINFRA_REFUSAL, &*MESSAGES_REFUSAL, &*VLLM_REFUSAL] {
         if let Some(caps) = re.captures(detail) {
             let number = |i: usize| caps.get(i)?.as_str().parse::<u64>().ok();
             return Some((number(1)?, number(2)?)).filter(|(window, input)| *window > 0 && *input > 0);
@@ -173,6 +184,22 @@ pub fn window_refusal(detail: &str) -> Option<(u64, u64)> {
 /// messages, O in the completion)."
 static MESSAGES_REFUSAL: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"(?is)maximum context length is (\d+) tokens.*?\((\d+) in the messages,").unwrap());
+
+/// Newer vLLM's: "'max_tokens' or 'max_completion_tokens' is too large: 32000. This model's maximum context length is N
+/// tokens and your request has I input tokens (…)."
+static VLLM_REFUSAL: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?is)maximum context length is (\d+) tokens and your request has (\d+) input tokens").unwrap()
+});
+
+/// The window alone, for a refusal of `max_tokens` that doesn't give the prompt's size ([`window_refusal`] is tried
+/// first): vLLM's "max_tokens=32000 cannot be greater than max_model_len=max_total_tokens=N".
+fn refused_window(detail: &str) -> Option<u64> {
+    static WINDOW: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?is)(?:maximum context length (?:is|of)|cannot be greater than max_model_len\b)[^\d.]{0,40}(\d+)")
+            .unwrap()
+    });
+    WINDOW.captures(detail)?.get(1)?.as_str().parse().ok().filter(|n| *n > 0)
+}
 
 /// #116: what the adapter has learned about the room in the window, shared by every stream of this provider (the
 /// session and its subagents use the same one), so one refusal lowers the cap for the rest of the session.
@@ -206,6 +233,20 @@ impl Room {
     }
 }
 
+/// The type of the reasoning block that holds a reply's `reasoning_content`.
+pub const REASONING_CONTENT: &str = "reasoning_content";
+
+/// Sent as `reasoning_content` where a turn has none and the provider requires it. Not empty: Kimi is reported to read
+/// an empty string as missing.
+pub const REASONING_NOT_KEPT: &str = "(The reasoning for this step wasn't kept.)";
+
+/// Tells one server's `reasoning_content` from another's in a saved history: the start of the base URL's SHA-256, since
+/// the URL itself may name a private host.
+pub fn server_mark(base_url: &str) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, base_url.as_bytes());
+    digest.as_ref()[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct OpenAiCompatOptions {
     /// Shown in the status bar.
@@ -234,6 +275,9 @@ pub struct OpenAiCompatOptions {
     /// #116: the model's context window (the model list's `context_length`), so `max_tokens` is clamped to the room
     /// the prompt leaves. `None`: learned from the first refusal that says it.
     pub context_length: Option<u64>,
+    /// The provider refuses an assistant turn without `reasoning_content` (DeepSeek, Kimi): one that has none gets
+    /// [`REASONING_NOT_KEPT`].
+    pub needs_reasoning: bool,
 }
 
 /// Marv #56: models that cache only (or more reliably) with explicit breakpoints. One small table.
@@ -322,6 +366,9 @@ pub enum WireMessage {
         /// #57: the opaque reasoning payload, re-sent byte for byte.
         #[serde(skip_serializing_if = "Option::is_none")]
         reasoning_details: Option<Value>,
+        /// The reasoning this same server sent in this field, or a placeholder where the provider requires one.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reasoning_content: Option<String>,
     },
     Tool {
         tool_call_id: String,
@@ -375,6 +422,36 @@ pub struct ChatRequest<'a> {
     pub extra: &'a serde_json::Map<String, Value>,
 }
 
+/// The blocks of a turn's reasoning that are OpenRouter's `reasoning_details` (`reasoning.text`, `reasoning.encrypted`…),
+/// unchanged. Another provider's, from before a `/model` switch, are left out.
+fn reasoning_details(reasoning: Option<&marv_core::Reasoning>) -> Option<Value> {
+    let foreign = |block: &Value| block.get("type").and_then(Value::as_str).is_some_and(|t| !t.starts_with("reasoning."));
+    let blocks: Vec<Value> = reasoning?.0.as_array()?.iter().filter(|block| !foreign(block)).cloned().collect();
+    (!blocks.is_empty()).then_some(Value::Array(blocks))
+}
+
+/// The `reasoning_content` the server marked `server` sent with this turn.
+fn reasoning_content(reasoning: Option<&marv_core::Reasoning>, server: &str) -> Option<String> {
+    let block = reasoning?.0.as_array()?.iter().find(|block| {
+        block.get("type").and_then(Value::as_str) == Some(REASONING_CONTENT)
+            && block.get("server").and_then(Value::as_str) == Some(server)
+    })?;
+    block.get("text").and_then(Value::as_str).map(str::to_string)
+}
+
+/// Fills in `reasoning_content` on the assistant messages made from `history` (`messages` ends with them, in order).
+fn echo_reasoning(messages: &mut [WireMessage], history: &[ChatTurn], options: &OpenAiCompatOptions) {
+    let server = server_mark(&options.base_url);
+    let first = messages.len() - history.len();
+    for (message, turn) in messages[first..].iter_mut().zip(history) {
+        if let (WireMessage::Assistant { reasoning_content: field, .. }, ChatTurn::Assistant { reasoning, .. }) = (message, turn)
+        {
+            *field = reasoning_content(reasoning.as_ref(), &server)
+                .or_else(|| options.needs_reasoning.then(|| REASONING_NOT_KEPT.to_string()));
+        }
+    }
+}
+
 /// Marv's conversation in OpenAI's message format. Deterministic, so repeated requests share a
 /// cacheable prefix. With `breakpoints` (#56) the system prompt and the last message carry
 /// `cache_control`; every other message keeps exactly the bytes it has without them.
@@ -395,7 +472,8 @@ pub fn to_messages(history: &[ChatTurn], system: Option<&str>, breakpoints: bool
                     })
                     .collect()
             }),
-            reasoning_details: reasoning.as_ref().map(|r| r.0.clone()),
+            reasoning_details: reasoning_details(reasoning.as_ref()),
+            reasoning_content: None,
         },
         ChatTurn::Tool { call_id, text: t, .. } => WireMessage::Tool { tool_call_id: call_id.clone(), content: text(t) },
     }));
@@ -441,11 +519,13 @@ pub fn request_body<'a>(
     tools: &'a [ToolSpec],
     tool_choice: ToolChoice,
 ) -> ChatRequest<'a> {
+    let mut messages = to_messages(history, system, needs_cache_breakpoints(&options.model));
+    echo_reasoning(&mut messages, history, options);
     ChatRequest {
         model: &options.model,
         stream: true,
         stream_options: StreamFlags { include_usage: true },
-        messages: to_messages(history, system, needs_cache_breakpoints(&options.model)),
+        messages,
         tools: tools.iter().map(|t| WireTool { kind: "function", function: t }).collect(),
         tool_choice: (tool_choice == ToolChoice::None).then_some("none"),
         max_tokens: options.max_tokens,
@@ -455,9 +535,28 @@ pub fn request_body<'a>(
 
 // ---- Response (stream) types: only the fields Marv reads. ----
 
+/// `null` read as the default. `#[serde(default)]` covers only a missing field, and some servers serialize every one
+/// (SGLang's `tool_calls: null`): refusing it broke the whole stream, blamed on the connection.
+pub(crate) fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Tool-call arguments as text: OpenAI's string, or (some servers) the object itself, whose bytes are kept as they came.
+fn arguments_text<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    let Some(raw) = Option::<Box<serde_json::value::RawValue>>::deserialize(deserializer)? else { return Ok(None) };
+    match raw.get().starts_with('"') {
+        true => serde_json::from_str(raw.get()).map(Some).map_err(serde::de::Error::custom),
+        false => Ok(Some(raw.get().to_string())),
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub struct Chunk {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub choices: Vec<Choice>,
     #[serde(default)]
     pub usage: Option<ChunkUsage>,
@@ -484,7 +583,7 @@ pub struct Delta {
     /// #57: OpenRouter's structured reasoning blocks (some encrypted or redacted).
     #[serde(default)]
     pub reasoning_details: Option<Vec<Value>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub tool_calls: Vec<ToolCallFragment>,
 }
 
@@ -502,15 +601,15 @@ pub struct ToolCallFragment {
 pub struct FunctionFragment {
     #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "arguments_text")]
     pub arguments: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ChunkUsage {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub prompt_tokens: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub completion_tokens: u64,
     #[serde(default)]
     pub prompt_tokens_details: Option<PromptTokensDetails>,
@@ -545,13 +644,24 @@ pub struct Incomplete;
 #[derive(Debug)]
 pub struct ReplyAssembler {
     label: String,
-    /// Tool calls arrive in fragments keyed by index; they're only complete at the end.
+    /// Tool calls arrive in fragments keyed by index; they're only complete at the end. The key is the call's slot
+    /// ([`Self::slot`]), which is the server's index unless that was used for more than one call.
     pending: BTreeMap<usize, ToolCall>,
+    /// The slot the server's index stands for now.
+    slots: BTreeMap<usize, usize>,
+    /// The slot of the last fragment.
+    last_slot: Option<usize>,
+    /// Takes reasoning and calls written as text out of it.
+    text: ReplyText,
     reason: Option<String>,
     /// Whether the server said the reply was complete (`[DONE]` or a `finish_reason`).
     complete: bool,
     /// #57: reasoning blocks in arrival order.
     reasoning: Vec<Value>,
+    /// What arrived as `reasoning_content`, kept for the turn when no block did.
+    reasoning_content: String,
+    /// The mark of the server the reply comes from ([`server_mark`]).
+    server: String,
     /// The usage chunk, sent with the finish reason in [`Self::finish`] (#90): the usage chunk
     /// often arrives before the finish_reason chunk, and the record wants both together.
     usage: Option<Usage>,
@@ -578,9 +688,14 @@ impl ReplyAssembler {
         Self {
             label: label.into(),
             pending: BTreeMap::new(),
+            slots: BTreeMap::new(),
+            last_slot: None,
+            text: ReplyText::default(),
             reason: None,
             complete: false,
             reasoning: Vec::new(),
+            reasoning_content: String::new(),
+            server: String::new(),
             usage: None,
             raw: debug_raw.then(Vec::new),
             text_received: false,
@@ -589,9 +704,58 @@ impl ReplyAssembler {
         }
     }
 
+    /// The reply comes from the server at `base_url`: its `reasoning_content` is marked as that server's.
+    pub fn from_server(mut self, base_url: &str) -> Self {
+        self.server = server_mark(base_url);
+        self
+    }
+
+    /// How this reply's text is read: with the tools it may call ([`ReplyText::new`]). Without it, no text is a call.
+    pub fn with_text(mut self, text: ReplyText) -> Self {
+        self.text = text;
+        self
+    }
+
     /// #64: a tool call is mid-stream (a drop now can't be continued).
     pub fn tool_call_in_progress(&self) -> bool {
-        !self.pending.is_empty()
+        !self.pending.is_empty() || self.text.writing_call()
+    }
+
+    /// The stream broke off or failed: text held back until more came is passed on, so it isn't lost.
+    pub fn release(&mut self, out: &mut Vec<ProviderEvent>) {
+        self.text.release(out);
+    }
+
+    /// The slot in `pending` a fragment belongs to. A fragment with a name and an id other than its index's call has is
+    /// another call: Gemini's OpenAI-compatible endpoint sends parallel calls all under index 0, and they used to be
+    /// merged into one with arguments `{…}{…}`. The name is required because some servers make up an id per fragment.
+    /// Without an index: the call with its id, else (nameless) the call being written, else a new one.
+    fn slot(&mut self, fragment: &ToolCallFragment) -> usize {
+        let id = fragment.id.as_deref().filter(|id| !id.is_empty());
+        let named = fragment.function.as_ref().and_then(|f| f.name.as_deref()).is_some_and(|n| !n.is_empty());
+        let known = match fragment.index {
+            Some(index) => self.slots.get(&index).copied().filter(|slot| {
+                let have = self.pending.get(slot).map_or("", |call| call.id.as_str());
+                !(named && !have.is_empty() && id.is_some_and(|id| id != have))
+            }),
+            None => id
+                .and_then(|id| self.pending.iter().find(|(_, call)| call.id == id).map(|(slot, _)| *slot))
+                .or(self.last_slot.filter(|_| !named)),
+        };
+        let slot = known.unwrap_or_else(|| {
+            let wanted = fragment.index.unwrap_or(self.pending.len());
+            if !self.pending.contains_key(&wanted) {
+                return wanted;
+            }
+            // After every other call, so they stay in the order they came.
+            let after = self.pending.last_key_value().and_then(|(last, _)| last.checked_add(1));
+            after.unwrap_or_else(|| (0..).find(|slot| !self.pending.contains_key(slot)).unwrap_or(wanted))
+        });
+        if let Some(index) = fragment.index {
+            self.slots.insert(index, slot);
+        }
+        self.last_slot = Some(slot);
+        slot
     }
 
     /// Handles one SSE event's data, pushing what it yields onto `out`.
@@ -611,6 +775,7 @@ impl ReplyAssembler {
         if let Some(error) = &chunk.error {
             // #159: a plan's limit, mid-stream: a hard stop with its own message.
             if let Some(message) = plan_limit_of(&self.label, error.code.as_ref(), error.message.as_deref()) {
+                self.release(out);
                 out.push(ProviderEvent::Error(message));
                 return Flow::Stop;
             }
@@ -623,6 +788,7 @@ impl ReplyAssembler {
                 self.upstream = Some(message);
                 return Flow::Broken;
             }
+            self.release(out);
             out.push(ProviderEvent::Error(message));
             return Flow::Stop;
         }
@@ -642,7 +808,13 @@ impl ReplyAssembler {
             self.complete = true;
         }
         let Some(delta) = choice.delta else { return Flow::Continue };
+        if let Some(text) = &delta.reasoning_content {
+            self.reasoning_content.push_str(text);
+        }
         let thinking = delta.reasoning.or(delta.reasoning_content).filter(|t| !t.is_empty());
+        if thinking.is_some() || delta.reasoning_details.as_ref().is_some_and(|blocks| !blocks.is_empty()) {
+            self.text.reasoned();
+        }
         if thinking.is_none() {
             // #96: a model that reasons only in blocks would otherwise get past the degenerate guard.
             for block in delta.reasoning_details.iter().flatten() {
@@ -663,10 +835,10 @@ impl ReplyAssembler {
         }
         if let Some(text) = delta.content.filter(|t| !t.is_empty()) {
             self.text_received = true;
-            out.push(ProviderEvent::TextDelta(text));
+            self.text.push(&text, out);
         }
         for fragment in delta.tool_calls {
-            let index = fragment.index.unwrap_or(self.pending.len());
+            let index = self.slot(&fragment);
             let call = self.pending.entry(index).or_insert_with(|| ToolCall {
                 id: String::new(),
                 name: String::new(),
@@ -693,15 +865,23 @@ impl ReplyAssembler {
     /// The body ended. Complete: the assembled calls (in index order), the reasoning (#57),
     /// the usage with how the reply ended (#90), and `Done`. Not complete (no `[DONE]` nor
     /// `finish_reason`): [`Incomplete`], retry.
-    pub fn finish(self, out: &mut Vec<ProviderEvent>) -> Result<(), Incomplete> {
+    pub fn finish(mut self, out: &mut Vec<ProviderEvent>) -> Result<(), Incomplete> {
         if !self.complete {
+            self.release(out);
             return Err(Incomplete);
         }
+        let written = self.text.finish(self.reason.as_deref(), !self.pending.is_empty(), out);
+        let done = if written.is_empty() { self.reason.clone() } else { Some("tool_calls".to_string()) };
         for (index, mut call) in self.pending {
             if call.id.is_empty() {
                 call.id = format!("call_{index}");
             }
             out.push(ProviderEvent::ToolCall(call));
+        }
+        out.extend(written.into_iter().map(ProviderEvent::ToolCall));
+        if self.reasoning.is_empty() && !self.reasoning_content.is_empty() {
+            let block = serde_json::json!({"type": REASONING_CONTENT, "server": self.server, "text": self.reasoning_content});
+            self.reasoning.push(block);
         }
         if !self.reasoning.is_empty() {
             out.push(ProviderEvent::Reasoning(marv_core::Reasoning(Value::Array(self.reasoning))));
@@ -712,10 +892,10 @@ impl ReplyAssembler {
         if let Some(usage) = self.usage {
             out.push(ProviderEvent::Usage(
                 usage,
-                ReplyEnd { finish_reason: self.reason.clone(), raw_response: self.raw.as_ref().map(|raw| raw.join("\n")) },
+                ReplyEnd { finish_reason: self.reason, raw_response: self.raw.as_ref().map(|raw| raw.join("\n")) },
             ));
         }
-        out.push(ProviderEvent::Done { reason: self.reason });
+        out.push(ProviderEvent::Done { reason: done });
         Ok(())
     }
 }
@@ -723,7 +903,7 @@ impl ReplyAssembler {
 /// The OpenAI-compatible adapter.
 pub struct OpenAiCompatProvider {
     pub options: OpenAiCompatOptions,
-    /// Shared connection pool; built with rustls and the timeouts in the module notes.
+    /// The process-wide connection pool ([`crate::http`]), with the timeouts in the module notes.
     pub client: reqwest::Client,
     /// #96: the provider said it doesn't take `max_tokens`: later streams leave it out.
     max_tokens_refused: Arc<AtomicBool>,
@@ -733,12 +913,7 @@ pub struct OpenAiCompatProvider {
 
 impl OpenAiCompatProvider {
     pub fn new(options: OpenAiCompatOptions) -> Self {
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(30))
-            // Per read, not for the whole reply: keep-alives arrive while the model works.
-            .read_timeout(Duration::from_secs(300))
-            .build()
-            .unwrap_or_default();
+        let client = crate::http::shared();
         let room = Room { window: options.context_length, tokens_per_byte: None };
         Self { options, client, max_tokens_refused: Arc::default(), room: Arc::new(Mutex::new(room)) }
     }
@@ -754,9 +929,10 @@ impl Provider for OpenAiCompatProvider {
         &self.options.name
     }
 
-    /// Not known from the stream: the session reads it from the model list (`lookup()`).
+    /// The session reads it from the model list (`lookup()`). Where no list said it, what a refusal said. Only there: one
+    /// of OpenRouter's upstreams may have a smaller window than the model, which is no reason to compact every session to it.
     fn context_length(&self) -> Option<u64> {
-        None
+        self.room().window.filter(|_| self.options.context_length.is_none())
     }
 
     fn stream(&self, history: &[ChatTurn], options: StreamOptions) -> EventStream {
@@ -793,6 +969,12 @@ struct Outgoing {
 }
 
 impl Outgoing {
+    /// What a call written as text is checked against ([`crate::text_calls`]).
+    fn offer(&self) -> Arc<Offer> {
+        let tools = if self.tool_choice == ToolChoice::Auto { self.tools.clone() } else { Vec::new() };
+        Arc::new(Offer::new(tools, self.system.as_deref(), &self.history))
+    }
+
     /// The body of the next attempt (#64: with the kept partial reply and the note, if any). #116: `max_tokens` is
     /// clamped to the room `room` says the prompt leaves (the body is built again only when that changes it). Also
     /// returns the `max_tokens` sent.
@@ -902,6 +1084,7 @@ async fn run(
     let label = o.label.clone();
     let label = label.as_str();
     let url = format!("{}/chat/completions", o.base_url);
+    let offer = outgoing.offer();
     // #64: the partial reply kept from dropped attempts; the next request continues it.
     let mut kept = String::new();
     // Why the next attempt is a retry (#88: a stall is recorded as one).
@@ -950,7 +1133,10 @@ async fn run(
         if response.status().is_success() {
             // Stream the SSE body. If the connection drops mid-stream, retry (#64: or continue).
             let mut prompt_tokens = None;
-            let read = read_reply(response, label, o.idle_timeout, &cancel, debug_raw, &emit, &mut prompt_tokens).await;
+            let assembler = ReplyAssembler::with_debug(label, debug_raw)
+                .from_server(&o.base_url)
+                .with_text(ReplyText::new(offer.clone(), &kept));
+            let read = read_reply(response, assembler, o.idle_timeout, &cancel, &emit, &mut prompt_tokens).await;
             // #116: the measured prompt size, so the next request's cap fits beside it.
             if let Some(tokens) = prompt_tokens {
                 shared.update(|room| room.record(tokens, bytes));
@@ -990,6 +1176,7 @@ async fn run(
             return;
         }
         if retriable_http_status(status) && attempt < MAX_ATTEMPTS {
+            cause = RetryCause::of_status(status);
             if sleep_abortable(wait, &cancel).await {
                 return;
             }
@@ -1000,12 +1187,15 @@ async fn run(
             if NAMES_MAX_TOKENS.is_match(&detail) && UNSUPPORTED.is_match(&detail) {
                 shared.refused.store(true, Ordering::Relaxed);
             }
-            // #116: the refusal said the window and the prompt's size: remember both (for every later request too)
+            // #116: the refusal said the window and (mostly) the prompt's size: remember both (for every later request too)
             // and resend once with what's left, rather than without a cap.
-            if let Some((window, input)) = window_refusal(&detail).filter(|_| !refit) {
+            let said = window_refusal(&detail).map(|(window, input)| (window, Some(input)));
+            if let Some((window, input)) = said.or_else(|| Some((refused_window(&detail)?, None))).filter(|_| !refit) {
                 shared.update(|room| {
                     room.window = Some(window);
-                    room.record(input, bytes);
+                    if let Some(input) = input {
+                        room.record(input, bytes);
+                    }
                 });
                 refit = true;
                 // Never the cap that was just refused again (a cap of None leaves it out at once).
@@ -1061,14 +1251,12 @@ impl DropCause {
 /// Parses the SSE body, sending events as they come. `idle` (#88): the longest silence allowed between chunks.
 async fn read_reply(
     response: reqwest::Response,
-    label: &str,
+    mut assembler: ReplyAssembler,
     idle: Option<Duration>,
     cancel: &CancellationToken,
-    debug_raw: bool,
     emit: &Emit,
     prompt_tokens: &mut Option<u64>,
 ) -> Read {
-    let mut assembler = ReplyAssembler::with_debug(label, debug_raw);
     let mut guard = DegenerateGuard::default();
     let mut text = String::new();
     let mut out = Vec::new();
@@ -1079,6 +1267,8 @@ async fn read_reply(
             None => break,
             // #88: silent for too long. Retried like a drop: the partial reply is kept or continued (#64).
             Some(Err(BodyError::Stalled(idle))) => {
+                assembler.release(&mut out);
+                emit.forward(&mut out, &mut text);
                 return Read::Dropped {
                     text,
                     tool_call_in_progress: assembler.tool_call_in_progress(),
@@ -1098,9 +1288,14 @@ async fn read_reply(
         emit.forward(&mut out, &mut text);
         match flow {
             Flow::Continue => {}
-            Flow::Done => break,
+            Flow::Done => {
+                crate::http::read_to_end(data);
+                break;
+            }
             Flow::Stop => return Read::Finished,
             Flow::Broken => {
+                assembler.release(&mut out);
+                emit.forward(&mut out, &mut text);
                 let cause = assembler.upstream.take().map_or(DropCause::Dropped, DropCause::Upstream);
                 return Read::Dropped { text, tool_call_in_progress: assembler.tool_call_in_progress(), cause };
             }
@@ -1241,9 +1436,12 @@ impl Emit {
     /// The `Retry` event before a new attempt (`retry`/`MAX_ATTEMPTS - 1`), saying why.
     pub(crate) fn retry(&self, label: &str, retry: u32, continued: bool, cause: RetryCause) {
         let max = MAX_ATTEMPTS - 1;
+        // A throttle or an outage isn't the user's network: they'd look for the fault in the wrong place.
         let what = match cause {
-            RetryCause::Stalled => "the stream stalled",
-            _ => "connection lost",
+            RetryCause::Stalled => "the stream stalled".to_string(),
+            RetryCause::Throttled => "rate limited (429)".to_string(),
+            RetryCause::Unavailable { status } => format!("the provider is unavailable ({status})"),
+            RetryCause::Dropped | RetryCause::Degenerate { .. } => "connection lost".to_string(),
         };
         self.send(ProviderEvent::Retry {
             attempt: retry,
@@ -1699,6 +1897,109 @@ mod tests {
                 json!({"type": "reasoning.text", "index": 0, "text": "bc", "signature": "s2", "id": ""}),
             ]
         );
+    }
+
+    fn calls_of(events: &[ProviderEvent]) -> Vec<(String, String, String)> {
+        let call = |e: &ProviderEvent| match e {
+            ProviderEvent::ToolCall(c) => Some((c.id.clone(), c.name.clone(), c.arguments.clone())),
+            _ => None,
+        };
+        events.iter().filter_map(call).collect()
+    }
+
+    fn call_of(id: &str, name: &str, arguments: &str) -> (String, String, String) {
+        (id.into(), name.into(), arguments.into())
+    }
+
+    /// Servers that serialize every field send `null` for the ones a chunk doesn't use (SGLang's `tool_calls: null`):
+    /// that's an absent field, not a broken stream.
+    #[test]
+    fn a_null_field_reads_as_an_absent_one() {
+        for chunk in [
+            r#"{"choices":[{"delta":{"content":"hi","tool_calls":null}}]}"#,
+            r#"{"choices":[{"delta":{"content":"hi","tool_calls":[{"index":0,"id":null,"function":null}]}}]}"#,
+            r#"{"choices":[{"delta":{"content":"hi"}}],"usage":{"prompt_tokens":null,"completion_tokens":null,"prompt_tokens_details":{"cached_tokens":null}}}"#,
+            r#"{"choices":[{"delta":{"content":"hi","reasoning":null,"reasoning_content":null,"reasoning_details":null},"finish_reason":null}],"usage":null,"error":null}"#,
+        ] {
+            let (events, result) = run(&[chunk, r#"{"choices":null}"#, "[DONE]"]);
+            assert_eq!(result, Ok(()), "{chunk}");
+            assert!(events.contains(&ProviderEvent::TextDelta("hi".into())), "{chunk}: {events:?}");
+        }
+    }
+
+    /// Arguments sent as an object are taken with the server's own bytes (key order and spacing included).
+    #[test]
+    fn arguments_may_come_as_an_object_and_keep_their_text() {
+        let (events, result) = run(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"grep","arguments":{"z": 1, "a":"\u00e9"}}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"b","function":{"name":"glob","arguments":null}}]}}]}"#,
+            "[DONE]",
+        ]);
+        assert_eq!(result, Ok(()));
+        assert_eq!(calls_of(&events), [call_of("a", "grep", r#"{"z": 1, "a":"\u00e9"}"#), call_of("b", "glob", "")]);
+    }
+
+    /// Gemini's OpenAI-compatible endpoint sends parallel calls all under index 0, each whole with its own id.
+    #[test]
+    fn two_calls_under_one_index_are_two_calls() {
+        let (events, _) = run(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"glob","arguments":"{\"p\":1}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"b","function":{"name":"grep","arguments":"{\"q\""}}]}}]}"#,
+            // A later piece under that index belongs to the newest call.
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":":2}"}}]}}]}"#,
+            // The slot after 0 was taken by b: a call the server numbers 1 still gets its own.
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c","function":{"name":"ls","arguments":"{}"}}]}}]}"#,
+            "[DONE]",
+        ]);
+        let expected = [call_of("a", "glob", r#"{"p":1}"#), call_of("b", "grep", r#"{"q":2}"#), call_of("c", "ls", "{}")];
+        assert_eq!(calls_of(&events), expected);
+        // The screen's drafts are told apart the same way.
+        let drafts: Vec<_> = events
+            .iter()
+            .filter_map(|e| if let ProviderEvent::ToolCallDelta { index, .. } = e { Some(*index) } else { None })
+            .collect();
+        assert_eq!(drafts, [0, 1, 1, 2]);
+    }
+
+    /// A server that makes up an id for every fragment is still sending one call: only a named fragment starts another.
+    #[test]
+    fn a_fresh_id_on_every_fragment_is_one_call() {
+        let (events, _) = run(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"glob","arguments":"{\"p\""}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"b","function":{"name":"","arguments":":1}"}}]}}]}"#,
+            "[DONE]",
+        ]);
+        let calls = calls_of(&events);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!((calls[0].1.as_str(), calls[0].2.as_str()), ("glob", r#"{"p":1}"#));
+    }
+
+    /// Fragments without an index go to the call with their id, else (nameless) to the call being written.
+    #[test]
+    fn fragments_without_an_index_continue_their_call() {
+        let (events, _) = run(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"id":"a","function":{"name":"glob","arguments":"{"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"\"p\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"id":"b","function":{"name":"grep","arguments":"{}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"id":"a","function":{"arguments":"1}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"function":{"name":"ls","arguments":"{}"}}]}}]}"#,
+            "[DONE]",
+        ]);
+        let expected = [call_of("a", "glob", r#"{"p":1}"#), call_of("b", "grep", "{}"), call_of("call_2", "ls", "{}")];
+        assert_eq!(calls_of(&events), expected);
+    }
+
+    /// The index comes from the server: the largest one there is doesn't overflow.
+    #[test]
+    fn an_absurd_index_is_only_a_key() {
+        let huge = usize::MAX;
+        let named = |id: &str| {
+            format!(
+                r#"{{"choices":[{{"delta":{{"tool_calls":[{{"index":{huge},"id":"{id}","function":{{"name":"ls","arguments":"{{}}"}}}}]}}}}]}}"#
+            )
+        };
+        let (events, _) = run(&[&named("a"), &named("b"), "[DONE]"]);
+        assert_eq!(calls_of(&events).len(), 2);
     }
 
     #[test]

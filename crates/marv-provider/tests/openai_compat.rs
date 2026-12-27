@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use marv_core::{ChatTurn, ProviderEvent, RetryCause, ToolCall, ToolSpec, Usage};
 use marv_provider::degenerate::DEGENERATE_NOTE;
-use marv_provider::openai_compat::{DROPPED_STREAM_NOTE, JITTER, OpenAiCompatOptions, OpenAiCompatProvider, jittered};
+use marv_provider::openai_compat::{
+    DROPPED_STREAM_NOTE, JITTER, OpenAiCompatOptions, OpenAiCompatProvider, jittered, server_mark,
+};
 use marv_provider::retry::RetryTiming;
 use marv_provider::{EventStream, Provider, StreamOptions};
 use serde_json::{Value, json};
@@ -127,6 +129,10 @@ async fn streams_reasoning_as_thinking_deltas_from_either_field_name() {
             ProviderEvent::ThinkingDelta("Hmm, ".into()),
             ProviderEvent::ThinkingDelta("ok.".into()),
             text("Hi!"),
+            // marv-rs: what came as `reasoning_content` is kept, to go back to this server.
+            ProviderEvent::Reasoning(marv_core::Reasoning(json!([
+                {"type": "reasoning_content", "server": server_mark(&v1(&server)), "text": "ok."}
+            ]))),
             ProviderEvent::Done { reason: None }
         ]
     );
@@ -686,6 +692,36 @@ async fn a_window_too_full_for_the_floor_costs_at_most_one_refusal_then_none() {
     assert_eq!(sent, [Some(json!(32_000)), None, None, None]);
 }
 
+/// vLLM's refusals of a cap its window has no room for: one with the prompt's size, one with only the window. Either is
+/// remembered, so the next step isn't refused first, and the session learns the window (nothing else said it).
+#[tokio::test]
+async fn a_small_servers_window_is_learned_from_its_refusal() {
+    for refusal in [
+        "'max_tokens' or 'max_completion_tokens' is too large: 32000. This model's maximum context length is 32768 tokens and your request has 5000 input tokens (32000 > 32768 - 5000).",
+        "max_tokens=32000 cannot be greater than max_model_len=max_total_tokens=32768. Please request fewer output tokens.",
+    ] {
+        let server = FakeServer::start(move |r| {
+            if r.json()["max_tokens"].as_u64().is_some_and(|n| n > 27_768) {
+                return Reply::json(400, json!({"error": {"message": refusal}}));
+            }
+            Reply::sse(&[delta("ok"), stop(), done()])
+        })
+        .await;
+        let p = capped(&v1(&server), Some(32_000));
+        assert_eq!(p.context_length(), None);
+        // About 5000 tokens at the 4 bytes a token assumed until something was measured.
+        let history = vec![ChatTurn::user("x".repeat(20_000))];
+        for _ in 0..2 {
+            let events = collect(p.stream(&history, StreamOptions::default())).await;
+            assert!(events.contains(&text("ok")), "{events:?}");
+        }
+        let caps: Vec<_> = server.requests().iter().map(|r| r.json()["max_tokens"].as_u64()).collect();
+        assert_eq!(caps.len(), 3, "refused once, not on every step: {caps:?}");
+        assert!(caps[1..].iter().all(|c| c.is_some_and(|n| (20_000..=27_768).contains(&n))), "{caps:?}");
+        assert_eq!(p.context_length(), Some(32_768), "{refusal}");
+    }
+}
+
 #[tokio::test]
 async fn a_refit_with_no_room_left_beside_the_headroom_goes_without_a_cap() {
     // The window is 50000 and the prompt 48000: 2000 left, but not with the 5% headroom, so no cap rather than a
@@ -764,9 +800,9 @@ async fn resends_the_request_after_an_http_503_succeeding_on_retry() {
         ProviderEvent::Retry {
             attempt: 1,
             max: 2,
-            message: "TestRouter: connection lost, retrying (1/2)…".into(),
+            message: "TestRouter: the provider is unavailable (503), retrying (1/2)…".into(),
             continued: false,
-            cause: Default::default(),
+            cause: RetryCause::Unavailable { status: 503 },
         }
     );
 }
@@ -779,6 +815,29 @@ async fn exhausts_retries_on_repeated_http_503_and_reports_the_error() {
     assert_eq!(retries(&events).len(), 2);
     assert!(!events.iter().any(|e| matches!(e, ProviderEvent::Done { .. })));
     assert!(error_of(&events).contains("is having trouble (503)"));
+}
+
+/// A throttle isn't a network failure: the notice says so, and a drop after it is a drop again.
+#[tokio::test]
+async fn a_429_is_said_to_be_a_rate_limit_not_a_lost_connection() {
+    let server = FakeServer::start(counting(|n| match n {
+        1 => Reply::text(429, "Rate limited"),
+        2 => Reply::sse(&[delta("o")]).ending(End::Drop),
+        _ => Reply::sse(&[delta("k"), stop(), done()]),
+    }))
+    .await;
+    let events = collect(provider(&v1(&server), None).stream(&hi(), StreamOptions::default())).await;
+    let said: Vec<(String, RetryCause)> = events
+        .iter()
+        .filter_map(|e| if let ProviderEvent::Retry { message, cause, .. } = e { Some((message.clone(), *cause)) } else { None })
+        .collect();
+    assert_eq!(
+        said,
+        [
+            ("TestRouter: rate limited (429), retrying (1/2)…".to_string(), RetryCause::Throttled),
+            ("TestRouter: connection lost, retrying (2/2)…".to_string(), RetryCause::Dropped),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -1053,4 +1112,262 @@ async fn an_attached_image_is_an_image_url_part_with_a_data_url() {
         OpenAiCompatOptions { base_url: v1(&server), model: "anthropic/claude-x".into(), timing: FAST, ..Default::default() };
     collect(OpenAiCompatProvider::new(options).stream(&history, StreamOptions::default())).await;
     assert_eq!(server.last().json()["messages"][0]["content"][1]["cache_control"], json!({"type": "ephemeral"}));
+}
+
+// marv-rs: the reasoning of a server that sends `reasoning_content` goes back to it.
+
+fn reading(server: &Value) -> Vec<Value> {
+    let call = json!([{"index": 0, "id": "c1", "function": {"name": "read_file", "arguments": "{\"path\":\"a\"}"}}]);
+    vec![
+        server.clone(),
+        json!({"choices": [{"delta": {"tool_calls": call}}]}),
+        json!({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+        done(),
+    ]
+}
+
+/// One step of a tool loop: streams `history`, then appends the reply and the call's result to it.
+async fn step(provider: &OpenAiCompatProvider, history: &mut Vec<ChatTurn>) {
+    let mut turn = (String::new(), Vec::new(), None);
+    for event in collect(provider.stream(history, StreamOptions::default())).await {
+        match event {
+            ProviderEvent::TextDelta(t) => turn.0.push_str(&t),
+            ProviderEvent::ToolCall(call) => turn.1.push(call),
+            ProviderEvent::Reasoning(r) => turn.2 = Some(r),
+            _ => {}
+        }
+    }
+    let results: Vec<_> = turn
+        .1
+        .iter()
+        .map(|c: &ToolCall| ChatTurn::Tool { call_id: c.id.clone(), name: c.name.clone(), text: "result".into() })
+        .collect();
+    history.push(ChatTurn::Assistant { text: turn.0, tool_calls: turn.1, reasoning: turn.2 });
+    history.extend(results);
+}
+
+/// DeepSeek and Kimi refuse the second step of a tool loop when the first one's `reasoning_content` is missing.
+#[tokio::test]
+async fn reasoning_content_goes_back_to_the_server_that_sent_it_and_to_no_other() {
+    let reasoned = |text: &str| json!({"choices": [{"delta": {"reasoning_content": text}}]});
+    let server = FakeServer::start(move |_| {
+        let mut events = vec![reasoned("Let me ")];
+        events.extend(reading(&reasoned("look.")));
+        Reply::sse(&events)
+    })
+    .await;
+    let sender = provider(&v1(&server), None);
+    let mut history = hi();
+    step(&sender, &mut history).await;
+    step(&sender, &mut history).await;
+    let body = server.last().json();
+    assert_eq!(body["messages"][1]["reasoning_content"], "Let me look.");
+    assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "c1");
+    assert_eq!(body["messages"][1].get("reasoning_details"), None);
+    // The same history goes to it with the same bytes again (prompt cache).
+    step(&sender, &mut history).await;
+    let (second, third) = (server.requests()[1].text(), server.requests()[2].text());
+    let prefix = second.split(r#","tool_call_id""#).next().unwrap();
+    assert!(third.starts_with(prefix), "{second}\n{third}");
+
+    // Another server that never sent the field gets the turn without it.
+    let other = FakeServer::start(|_| Reply::sse(&[delta("ok"), stop(), done()])).await;
+    collect(provider(&v1(&other), None).stream(&history, StreamOptions::default())).await;
+    assert!(!other.last().text().contains("reasoning"), "{}", other.last().text());
+}
+
+/// OpenRouter and newer vLLM name the field `reasoning`: that text is never sent back under another name.
+#[tokio::test]
+async fn reasoning_under_another_name_is_not_sent_back() {
+    for chunk in
+        [json!({"choices": [{"delta": {"reasoning": "hm"}}]}), json!({"choices": [{"delta": {"reasoning_content": ""}}]})]
+    {
+        let server = FakeServer::start(move |_| Reply::sse(&reading(&chunk))).await;
+        let provider = provider(&v1(&server), None);
+        let mut history = hi();
+        step(&provider, &mut history).await;
+        step(&provider, &mut history).await;
+        assert!(!server.last().text().contains("reasoning"), "{}", server.last().text());
+    }
+    // With `reasoning_details` in the reply, those go back and nothing else.
+    let both = json!({"choices": [{"delta": {"reasoning_content": "hm", "reasoning_details": [{"type": "reasoning.text", "text": "hm"}]}}]});
+    let server = FakeServer::start(move |_| Reply::sse(&reading(&both))).await;
+    let provider = provider(&v1(&server), None);
+    let mut history = hi();
+    step(&provider, &mut history).await;
+    step(&provider, &mut history).await;
+    let turn = &server.last().json()["messages"][1];
+    assert_eq!(turn["reasoning_details"], json!([{"type": "reasoning.text", "text": "hm"}]));
+    assert_eq!(turn.get("reasoning_content"), None);
+}
+
+/// After a `/model` switch the history holds another provider's reasoning blocks: they aren't `reasoning_details`.
+#[tokio::test]
+async fn another_providers_reasoning_blocks_are_not_sent_as_reasoning_details() {
+    let server = FakeServer::start(|_| Reply::sse(&[done()])).await;
+    let turn = |blocks: Value| ChatTurn::Assistant {
+        text: "ok".into(),
+        tool_calls: vec![],
+        reasoning: Some(marv_core::Reasoning(blocks)),
+    };
+    let ours = json!([{"type": "reasoning.encrypted", "data": "xyz", "index": 0}]);
+    let history = vec![
+        ChatTurn::user("hi"),
+        turn(json!([{"type": "thinking", "thinking": "a", "signature": "s"}, {"type": "text"}, {"type": "tool_use"}])),
+        ChatTurn::user("more"),
+        turn(json!([{"type": "reasoning", "summary": [], "encrypted_content": "enc"}])),
+        ChatTurn::user("more"),
+        turn(ours.clone()),
+    ];
+    collect(provider(&v1(&server), None).stream(&history, StreamOptions::default())).await;
+    let messages = server.last().json()["messages"].clone();
+    assert_eq!(messages[1], json!({"role": "assistant", "content": "ok"}));
+    assert_eq!(messages[3], json!({"role": "assistant", "content": "ok"}));
+    assert_eq!(messages[5]["reasoning_details"], ours);
+}
+
+// marv-rs: `<think>` in the text (`marv_provider::think`).
+
+fn text_of(events: &[ProviderEvent]) -> String {
+    events.iter().filter_map(|e| if let ProviderEvent::TextDelta(t) = e { Some(t.as_str()) } else { None }).collect()
+}
+
+#[tokio::test]
+async fn a_think_block_in_the_text_is_reasoning() {
+    let server =
+        FakeServer::start(|_| Reply::sse(&[delta("<thi"), delta("nk>Let me check"), delta("</think>\n\nDone."), stop(), done()]))
+            .await;
+    let events = collect(provider(&v1(&server), None).stream(&hi(), StreamOptions::default())).await;
+    assert_eq!(
+        events,
+        vec![
+            ProviderEvent::ThinkingDelta("Let me check".into()),
+            text("Done."),
+            ProviderEvent::Done { reason: Some("stop".into()) }
+        ],
+        "and none of it is kept to be sent back"
+    );
+    // Where the server sends reasoning in its own field, the text is only text.
+    let server = FakeServer::start(|_| {
+        Reply::sse(&[json!({"choices": [{"delta": {"reasoning": "hm"}}]}), delta("<think> opens the block"), stop(), done()])
+    })
+    .await;
+    let events = collect(provider(&v1(&server), None).stream(&hi(), StreamOptions::default())).await;
+    assert_eq!(text_of(&events), "<think> opens the block");
+}
+
+/// What's held back in case it opens a block isn't lost when the stream breaks off: the next attempt continues it.
+#[tokio::test]
+async fn text_held_back_is_kept_when_the_stream_drops() {
+    let server = FakeServer::start(counting(|n| match n {
+        1 => Reply { end: End::Drop, ..Reply::sse(&[delta("<th")]) },
+        2 => Reply::sse(&[delta("<th")]),
+        _ => Reply::sse(&[delta(">"), stop(), done()]),
+    }))
+    .await;
+    let events = collect(provider(&v1(&server), None).stream(&hi(), StreamOptions::default())).await;
+    assert_eq!(text_of(&events), "<th<th>");
+    assert_eq!(server.last().json()["messages"][1]["content"], "<th<th");
+    assert_eq!(retries(&events), [true, true]);
+}
+
+// marv-rs: a tool call the model wrote as text (`marv_provider::text_calls`; the formats are in its unit tests).
+
+const WRITTEN: &str = "<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a.ts\"}}\n</tool_call>";
+
+fn may_call() -> StreamOptions {
+    let parameters = json!({"type": "object", "properties": {"path": {"type": "string"}}});
+    StreamOptions {
+        tools: vec![ToolSpec { name: "read_file".into(), description: "Read a file".into(), parameters }],
+        ..Default::default()
+    }
+}
+
+fn calls_in(events: &[ProviderEvent]) -> Vec<ToolCall> {
+    events.iter().filter_map(|e| if let ProviderEvent::ToolCall(c) = e { Some(c.clone()) } else { None }).collect()
+}
+
+fn finished(reason: &str) -> Value {
+    json!({"choices": [{"delta": {}, "finish_reason": reason}]})
+}
+
+#[tokio::test]
+async fn a_tool_call_written_as_text_is_a_call() {
+    let usage = json!({"choices": [], "usage": {"prompt_tokens": 9, "completion_tokens": 2}});
+    let server = FakeServer::start(move |_| {
+        let mut events = vec![delta("<think>Look first.</think>\n\nLet me look.\n")];
+        events.extend(WRITTEN.chars().map(|c| delta(&c.to_string())));
+        events.extend([stop(), usage.clone(), done()]);
+        Reply::sse(&events)
+    })
+    .await;
+    let events = collect(provider(&v1(&server), None).stream(&hi(), may_call())).await;
+    assert_eq!(text_of(&events), "Let me look.\n");
+    let call = ToolCall { id: "call_0".into(), name: "read_file".into(), arguments: r#"{"path": "a.ts"}"#.into() };
+    assert_eq!(calls_in(&events), [call]);
+    assert_eq!(events.last(), Some(&ProviderEvent::Done { reason: Some("tool_calls".into()) }));
+    // The record keeps what the server said.
+    let ended = events.iter().find_map(|e| if let ProviderEvent::Usage(_, end) = e { end.finish_reason.clone() } else { None });
+    assert_eq!(ended.as_deref(), Some("stop"));
+}
+
+/// Where it can't be a call, the reply comes through as it was written.
+#[tokio::test]
+async fn markup_beside_a_real_call_or_where_calls_arent_wanted_is_text() {
+    let native = json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "read_file", "arguments": "{}"}}]}}]});
+    let wrap_up = StreamOptions { tool_choice: marv_core::ToolChoice::None, ..may_call() };
+    let copied = vec![ChatTurn::user(format!("What does this do?\n{WRITTEN}"))];
+    for (case, events, options, history, calls) in [
+        ("a call of the server's own", vec![delta(WRITTEN), native, finished("tool_calls")], may_call(), hi(), vec!["c1"]),
+        ("cut off", vec![delta(WRITTEN), finished("length")], may_call(), hi(), vec![]),
+        ("cut off inside", vec![delta(&WRITTEN[..40]), finished("length")], may_call(), hi(), vec![]),
+        ("the wrap-up reply", vec![delta(WRITTEN), stop()], wrap_up, hi(), vec![]),
+        ("no tools", vec![delta(WRITTEN), stop()], StreamOptions::default(), hi(), vec![]),
+        ("the person's own words", vec![delta(WRITTEN), stop()], may_call(), copied, vec![]),
+    ] {
+        let sent = events.clone();
+        let server = FakeServer::start(move |_| Reply::sse(&[sent.clone(), vec![done()]].concat())).await;
+        let got = collect(provider(&v1(&server), None).stream(&history, options)).await;
+        let ids: Vec<String> = calls_in(&got).into_iter().map(|c| c.id).collect();
+        assert_eq!(ids, calls, "{case}");
+        let written = events[0]["choices"][0]["delta"]["content"].as_str().unwrap();
+        assert_eq!(text_of(&got), written, "{case}");
+        let reason = events.last().unwrap()["choices"][0]["finish_reason"].as_str().map(String::from);
+        assert_eq!(got.last(), Some(&ProviderEvent::Done { reason }), "{case}");
+    }
+}
+
+/// #64: a drop inside a written call starts over, like one inside a native call; one before it goes on from the text,
+/// and remembers a fence that text left open.
+#[tokio::test]
+async fn a_drop_around_a_written_call_restarts_or_continues() {
+    let server = FakeServer::start(counting(|n| match n {
+        1 => Reply { end: End::Drop, ..Reply::sse(&[delta("Look.\n"), delta(&WRITTEN[..40])]) },
+        _ => Reply::sse(&[delta(WRITTEN), stop(), done()]),
+    }))
+    .await;
+    let events = collect(provider(&v1(&server), None).stream(&hi(), may_call())).await;
+    assert_eq!(retries(&events), [false]);
+    assert_eq!(server.last().json()["messages"], json!([{"role": "user", "content": "hi"}]));
+    assert_eq!(calls_in(&events).len(), 1);
+
+    let server = FakeServer::start(counting(|n| match n {
+        1 => Reply { end: End::Drop, ..Reply::sse(&[delta("A call looks like this:\n```xml\n")]) },
+        _ => Reply::sse(&[delta(WRITTEN), stop(), done()]),
+    }))
+    .await;
+    let events = collect(provider(&v1(&server), None).stream(&hi(), may_call())).await;
+    assert_eq!(retries(&events), [true]);
+    assert_eq!(calls_in(&events), []);
+    assert_eq!(text_of(&events), format!("A call looks like this:\n```xml\n{WRITTEN}"));
+}
+
+/// An error in the stream doesn't lose what was held back, and doesn't run it.
+#[tokio::test]
+async fn an_error_after_a_written_call_leaves_it_as_text() {
+    let server =
+        FakeServer::start(|_| Reply::sse(&[delta(WRITTEN), json!({"error": {"message": "bad request", "code": 400}})])).await;
+    let events = collect(provider(&v1(&server), None).stream(&hi(), may_call())).await;
+    assert_eq!((text_of(&events).as_str(), calls_in(&events)), (WRITTEN, vec![]));
+    assert!(matches!(events.last(), Some(ProviderEvent::Error(_))));
 }

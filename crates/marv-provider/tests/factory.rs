@@ -125,6 +125,29 @@ fn ollama_has_its_context_window() {
     assert_eq!(provider.context_length(), Some(65536));
 }
 
+/// `/think` (on by default) reaches a local model that can think: the session knows nothing about an Ollama model, so the
+/// adapter asks `/api/show`. A model without the capability refuses `think`, so it, and one nothing is known of, get false.
+#[tokio::test]
+async fn ollama_thinks_when_the_model_can() {
+    for (show, thinking, think, cap) in [
+        (json!({"capabilities": ["tools", "thinking"], "model_info": {"q.context_length": 262144}}), true, true, 16384),
+        (json!({"capabilities": ["tools", "thinking"]}), false, false, 8192),
+        (json!({"capabilities": ["tools"]}), true, false, 8192),
+        (json!({}), true, false, 8192),
+    ] {
+        let said = show.clone();
+        let server = FakeServer::start(move |r| match r.path.as_str() {
+            "/api/show" => Reply::json(200, said.clone()),
+            _ => Reply::ndjson(&[json!({"message": {"content": "hi"}, "done": true, "done_reason": "stop"})]),
+        })
+        .await;
+        let config = ProviderConfig { provider: ProviderKind::Ollama, ..openrouter(&server.url(), thinking) };
+        create_provider(&config, None, None).stream(&hi(), StreamOptions::default()).collect::<Vec<_>>().await;
+        let body = server.last().json();
+        assert_eq!((&body["think"], &body["options"]["num_predict"]), (&json!(think), &json!(cap)), "{show}");
+    }
+}
+
 #[tokio::test]
 async fn config_factory_uses_the_maker_and_model_list_it_was_given() {
     let config = ProviderConfig { model: "a/b".into(), ..openrouter("http://unused", true) };
@@ -300,6 +323,40 @@ async fn kimi_deepseek_and_qwen_send_their_key_and_name_marv() {
     }
 }
 
+/// DeepSeek and Kimi refuse an assistant turn without `reasoning_content` in a tool loop, so a turn that has none (from
+/// another model, a resumed session, compaction's acknowledgement) goes with a placeholder. Nobody else gets the field.
+#[tokio::test]
+async fn only_deepseek_and_kimi_get_a_placeholder_for_missing_reasoning() {
+    use marv_provider::openai_compat::REASONING_NOT_KEPT;
+    let call = marv_core::ToolCall { id: "c1".into(), name: "ls".into(), arguments: "{}".into() };
+    let details = marv_core::Reasoning(json!([{"type": "thinking", "thinking": "Claude's", "signature": "s"}]));
+    let history = vec![
+        ChatTurn::user("hi"),
+        ChatTurn::Assistant { text: "".into(), tool_calls: vec![call], reasoning: Some(details) },
+        ChatTurn::Tool { call_id: "c1".into(), name: "ls".into(), text: "a".into() },
+        ChatTurn::Assistant { text: "done".into(), tool_calls: vec![], reasoning: None },
+        ChatTurn::user("again"),
+    ];
+    for (kind, needed) in [
+        (ProviderKind::DeepSeek, true),
+        (ProviderKind::Kimi, true),
+        (ProviderKind::Qwen, false),
+        (ProviderKind::Zai, false),
+        (ProviderKind::OpenRouter, false),
+    ] {
+        let server = FakeServer::start(|_| Reply::sse(&[json!("[DONE]")])).await;
+        let config = ProviderConfig { provider: kind, ..openrouter(&format!("{}/v1", server.url()), false) };
+        create_provider(&config, None, None).stream(&history, StreamOptions::default()).collect::<Vec<_>>().await;
+        let body = server.last().json();
+        for i in [1, 3] {
+            let sent = body["messages"][i].get("reasoning_content").and_then(Value::as_str);
+            assert_eq!(sent, needed.then_some(REASONING_NOT_KEPT), "{kind:?} message {i}");
+        }
+        assert!(!server.last().text().contains("Claude's"), "{kind:?}");
+    }
+    assert!(!REASONING_NOT_KEPT.trim().is_empty(), "Kimi reads an empty string as missing");
+}
+
 // #275: a custom provider from the config. Requests go to its URL with its key, headers and extra body.
 
 fn endpoint(base_url: String, wire: marv_provider::endpoint::Wire) -> ProviderConfig {
@@ -383,6 +440,69 @@ async fn a_custom_endpoints_models_come_from_the_config_or_its_list() {
     assert_eq!(server.requests().len(), 1);
 }
 
+/// A custom endpoint's window is read from its own list, so the session compacts before it fills. Every server names it
+/// its own way; a list that fails, or doesn't have the model, leaves it unknown.
+#[tokio::test]
+async fn a_custom_endpoints_window_comes_from_its_list() {
+    use marv_provider::endpoint::Wire;
+    let factory = |config| ConfigFactory {
+        config,
+        make: Arc::new(|c: &ProviderConfig, info| create_provider(c, info, None)),
+        load: Arc::new(|_, _| Box::pin(async { Err("never asked".to_string()) })),
+    };
+    for (entry, window) in [
+        (json!({"max_model_len": 32768}), Some(32768)),
+        (json!({"context_length": 128000, "max_model_len": 32768}), Some(32768)),
+        (json!({"meta": {"n_ctx": 8192, "n_ctx_train": 262144}}), Some(8192)),
+        (json!({"meta": {"n_ctx_train": 262144}}), None),
+        (json!({"max_context_length": 262144, "loaded_context_length": 16384}), Some(16384)),
+        (json!({"context_length": "n/a"}), None),
+        (json!({"context_length": 0}), None),
+    ] {
+        let mut listed = entry.clone();
+        listed["id"] = json!("acme-large");
+        let server =
+            FakeServer::start(move |_| Reply::json(200, json!({"data": [{"id": "other", "context_length": 5}, listed.clone()]})))
+                .await;
+        // A `models` list in the config names what /model shows; the window is still the server's to say.
+        let mut config = endpoint(format!("{}/v1", server.url()), Wire::OpenAiChat);
+        Arc::make_mut(config.endpoint.as_mut().unwrap()).models = vec!["acme-large".into()];
+        let found = factory(config).lookup().expect("asked").await;
+        assert_eq!(found.and_then(|m| m.context), window, "{entry}");
+        let request = server.last();
+        assert_eq!((request.path.as_str(), request.header("authorization")), ("/v1/models", Some("Bearer acme-key")));
+    }
+
+    let server = FakeServer::start(|_| Reply::text(404, "no list here")).await;
+    let config = endpoint(format!("{}/v1", server.url()), Wire::OpenAiChat);
+    assert_eq!(factory(config.clone()).lookup().unwrap().await, None);
+    // The config's own `contextLength` wins, and nothing is asked. A key that can't be read asks nothing either.
+    let asked = server.requests().len();
+    let mut set = config.clone();
+    Arc::make_mut(set.endpoint.as_mut().unwrap()).context_length = Some(65536);
+    assert_eq!(factory(set).lookup().unwrap().await.unwrap().context, Some(65536));
+    let mut broken = config;
+    Arc::make_mut(broken.endpoint.as_mut().unwrap()).problem = Some("no key".into());
+    assert!(factory(broken).lookup().is_none());
+    assert_eq!(server.requests().len(), asked);
+}
+
+/// A gateway that speaks the Messages API lists Claude models; what Anthropic charges isn't what the gateway does.
+#[tokio::test]
+async fn a_custom_anthropic_endpoints_window_comes_without_anthropics_prices() {
+    let server =
+        FakeServer::start(|_| Reply::json(200, json!({"data": [{"id": "claude-opus-5-6", "max_input_tokens": 200000}]}))).await;
+    let mut config = endpoint(format!("{}/v1", server.url()), marv_provider::endpoint::Wire::Anthropic);
+    config.model = "claude-opus-5-6".into();
+    let factory = ConfigFactory {
+        config,
+        make: Arc::new(|c: &ProviderConfig, info| create_provider(c, info, None)),
+        load: Arc::new(|_, _| Box::pin(async { Err("never asked".to_string()) })),
+    };
+    let info = factory.lookup().unwrap().await.unwrap();
+    assert_eq!((info.context, info.max_output, info.price_in), (Some(200_000), Some(128_000), None));
+}
+
 #[tokio::test]
 async fn a_custom_key_that_cant_be_read_sends_nothing() {
     let server = FakeServer::start(|_| Reply::json(200, json!({}))).await;
@@ -454,4 +574,59 @@ async fn a_local_server_that_never_gets_ready_sends_nothing() {
     let events: Vec<_> = provider.stream(&hi(), StreamOptions::default()).collect().await;
     assert_eq!(events, [ProviderEvent::Error(why)]);
     assert!(server.requests().is_empty());
+}
+
+/// The model list and every provider share one connection pool: on OpenRouter the list and the chat are on one host, and
+/// opening a connection costs a few round trips. The server keeps connections open and counts them; the body's end comes
+/// a moment after `[DONE]`, as over a network.
+#[tokio::test]
+async fn the_list_and_every_provider_reuse_one_connection() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let opened = Arc::new(Mutex::new(0));
+    let count = opened.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            *count.lock().unwrap() += 1;
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while let Ok(n @ 1..) = socket.read(&mut chunk).await {
+                    seen.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&seen).into_owned();
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+                    let length = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length: ")?.parse().ok());
+                    if body.len() < length.unwrap_or(0) {
+                        continue;
+                    }
+                    seen.clear();
+                    if head.starts_with("GET") {
+                        let list = r#"{"data":[{"id":"acme/m","supported_parameters":["tools"],"context_length":1000}]}"#;
+                        let reply = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{list}", list.len());
+                        socket.write_all(reply.as_bytes()).await.unwrap();
+                        continue;
+                    }
+                    let events =
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
+                    socket.write_all(format!("{head}{:x}\r\n{events}\r\n", events.len()).as_bytes()).await.unwrap();
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    socket.write_all(b"0\r\n\r\n").await.unwrap();
+                }
+            });
+        }
+    });
+    let config = openrouter(&base, false);
+    let list = marv_provider::models::list_models(ProviderKind::OpenRouter, &base, None).await.unwrap();
+    for model in ["acme/m", "acme/m", "acme/other"] {
+        let provider = create_provider(&ProviderConfig { model: model.into(), ..config.clone() }, list.first(), None);
+        for _ in 0..2 {
+            let events: Vec<_> = provider.stream(&hi(), StreamOptions::default()).collect().await;
+            assert!(events.contains(&ProviderEvent::TextDelta("hi".into())), "{events:?}");
+            // The body's end is read in the background, as while a step's tools run.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+    assert_eq!(*opened.lock().unwrap(), 1);
 }

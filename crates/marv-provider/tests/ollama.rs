@@ -63,12 +63,12 @@ fn end_reporting(tokens: Option<u64>) -> Value {
     e
 }
 
-/// `/api/show` gets `{}` (it may fail; it changes nothing); `/api/chat` gets `chat(n)` for its n-th request.
+/// `/api/show` says the model can think, and no more; `/api/chat` gets `chat(n)` for its n-th request.
 fn chat(reply: impl Fn(usize) -> Reply + Send + Sync + 'static) -> impl Fn(&Request) -> Reply + Send + Sync + 'static {
     let n = AtomicUsize::new(0);
     move |req| {
         if req.path != "/api/chat" {
-            return Reply::json(200, json!({}));
+            return Reply::json(200, json!({"capabilities": ["tools", "thinking"]}));
         }
         reply(n.fetch_add(1, Ordering::SeqCst) + 1)
     }
@@ -329,9 +329,9 @@ async fn resends_the_request_after_an_http_503_succeeding_on_retry() {
         ProviderEvent::Retry {
             attempt: 1,
             max: 2,
-            message: "Ollama: connection lost, retrying (1/2)…".into(),
+            message: "Ollama: the provider is unavailable (503), retrying (1/2)…".into(),
             continued: false,
-            cause: Default::default(),
+            cause: RetryCause::Unavailable { status: 503 },
         }
     );
 }
@@ -541,4 +541,71 @@ async fn an_attached_image_goes_in_images_as_bare_base64() {
     assert_eq!(last_chat(&server)["messages"], json!([{"role": "user", "content": "what's this?", "images": ["iVBORw0KGgo="]}]));
     say_hi(&p).await;
     assert_eq!(last_chat(&server)["messages"], json!([{"role": "user", "content": "hi"}]));
+}
+
+/// marv-rs: a model whose template Ollama has no thinking parser for leaves `<think>` in the content.
+#[tokio::test]
+async fn a_think_block_in_the_content_is_reasoning_and_comes_before_the_usage() {
+    let server = FakeServer::start(chat(|_| {
+        Reply::ndjson(&[
+            msg(json!({"content": "<think>Hm"})),
+            msg(json!({"content": "m.</think>"})),
+            msg(json!({"content": "\n\n<"})),
+            end(),
+        ])
+    }))
+    .await;
+    let events = say_hi(&provider(&server.url(), false)).await;
+    assert_eq!(
+        events[..3],
+        [
+            ProviderEvent::ThinkingDelta("Hm".into()),
+            ProviderEvent::ThinkingDelta("m.".into()),
+            ProviderEvent::TextDelta("<".into())
+        ]
+    );
+    assert!(matches!(events[3], ProviderEvent::Usage(..)), "{events:?}");
+}
+
+/// Text held back in case it opens a block is part of what a dropped stream keeps.
+#[tokio::test]
+async fn text_held_back_is_kept_when_the_stream_drops() {
+    let server = FakeServer::start(chat(|n| match n {
+        1 => Reply { end: End::Drop, ..Reply::ndjson(&[msg(json!({"content": "<th"}))]) },
+        2 => Reply::ndjson(&[msg(json!({"content": "<th"}))]),
+        _ => Reply::ndjson(&[msg(json!({"content": ">"})), end()]),
+    }))
+    .await;
+    let events = say_hi(&provider(&server.url(), false)).await;
+    assert_eq!(last_chat(&server)["messages"][1]["content"], "<th<th", "{events:?}");
+    assert_eq!(retries(&events), [true, true]);
+}
+
+/// marv-rs: a call the model wrote as text (the formats are in `text_calls`' unit tests).
+#[tokio::test]
+async fn a_tool_call_written_in_the_content_is_a_call_unless_calls_arent_wanted() {
+    let written = "<function=ls>\n<parameter=path>\nsrc\n</parameter>\n</function>\n</tool_call>";
+    let server = FakeServer::start(chat(move |_| {
+        let mut lines: Vec<Value> = written.chars().map(|c| msg(json!({"content": c.to_string()}))).collect();
+        lines.push(end());
+        Reply::ndjson(&lines)
+    }))
+    .await;
+    let options = StreamOptions {
+        tools: vec![ToolSpec { name: "ls".into(), description: "d".into(), parameters: json!({"type": "object"}) }],
+        ..Default::default()
+    };
+    let p = provider(&server.url(), false);
+    let events = collect(p.stream(&hi(), options.clone())).await;
+    let call = ToolCall { id: "call_0".into(), name: "ls".into(), arguments: r#"{"path":"src"}"#.into() };
+    assert!(events.contains(&ProviderEvent::ToolCall(call)), "{events:?}");
+    assert!(!events.iter().any(|e| matches!(e, ProviderEvent::TextDelta(_))), "{events:?}");
+    assert_eq!(events.last(), Some(&ProviderEvent::Done { reason: Some("tool_calls".into()) }));
+
+    let wrap_up = StreamOptions { tool_choice: marv_core::ToolChoice::None, ..options };
+    let events = collect(p.stream(&hi(), wrap_up)).await;
+    let text: String =
+        events.iter().filter_map(|e| if let ProviderEvent::TextDelta(t) = e { Some(t.as_str()) } else { None }).collect();
+    assert_eq!(text, written);
+    assert!(!events.iter().any(|e| matches!(e, ProviderEvent::ToolCall(_))));
 }

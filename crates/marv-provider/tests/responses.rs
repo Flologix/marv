@@ -178,7 +178,8 @@ async fn usage_unavailable_is_retried() {
     let provider = ResponsesProvider::new(options(&server.url(), Arc::new(ApiKey("k".into()))));
     let events = events(&provider).await;
     assert_eq!(server.count("/responses"), 3);
-    assert!(events.iter().any(|e| matches!(e, ProviderEvent::Retry { .. })));
+    let unavailable = marv_core::RetryCause::Unavailable { status: 503 };
+    assert!(events.iter().any(|e| matches!(e, ProviderEvent::Retry { cause, .. } if *cause == unavailable)), "{events:?}");
     assert!(matches!(events.last(), Some(ProviderEvent::Error(m)) if m.contains("Usage couldn't be checked")), "{events:?}");
 }
 

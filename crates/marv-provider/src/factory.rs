@@ -41,6 +41,11 @@ pub trait ProviderFactory: Send + Sync {
     fn lookup(&self) -> Option<BoxFuture<'static, Option<ModelInfo>>> {
         None
     }
+    /// marv-rs: what [`Self::lookup`]'s answer may be kept under for the next session, which then starts with it instead
+    /// of waiting (and still looks up). `None`: not kept.
+    fn cache_key(&self) -> Option<String> {
+        None
+    }
 }
 
 /// What the SDK takes: a built-in provider by name, or any [`Provider`] of your own. A provider of
@@ -135,6 +140,12 @@ impl ProviderFactory for ConfigFactory {
         }
     }
 
+    /// OpenRouter's only: its list is ~0.8 MB. The other built-in lookups are Marv's own tables, and a custom endpoint is
+    /// asked each time: its server may be restarted with another window.
+    fn cache_key(&self) -> Option<String> {
+        (self.config.provider == ProviderKind::OpenRouter).then(|| format!("{} {}", self.config.base_url, self.config.model))
+    }
+
     /// OpenRouter's list has every model's context window, prices and reasoning; Ollama's knows
     /// none of that. A list that fails to load says nothing about the model (`None`). Z.ai's, Kimi's,
     /// DeepSeek's and Qwen's models come from Marv's own tables ([`crate::models::table_for`]), so no request is made.
@@ -145,6 +156,13 @@ impl ProviderFactory for ConfigFactory {
             let found =
                 ModelInfo { id: self.config.model.clone(), context: Some(context), tools: Some(true), ..Default::default() };
             return Some(Box::pin(async move { Some(found) }));
+        }
+        // The user's own endpoint: its list, asked with its key and headers. Without a window the session can't compact
+        // early, and a small server refuses the default `max_tokens`. One whose key couldn't be read is never asked.
+        if self.config.provider == ProviderKind::Custom {
+            let endpoint = self.config.endpoint.clone().filter(|e| e.problem.is_none())?;
+            let model = self.config.model.clone();
+            return Some(Box::pin(async move { crate::endpoint::look_up(&crate::http::shared(), &endpoint, &model).await }));
         }
         // #276: Marv's price table (the session's cost estimate); the live list needs the key and adds no prices.
         if self.config.provider == ProviderKind::Anthropic {
