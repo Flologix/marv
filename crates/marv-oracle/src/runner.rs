@@ -395,7 +395,7 @@ pub const MARV_RS_TOOLS: &[&str] = &[
 /// oracle drops them from both sides before comparing, so the rest of the prompt is still checked byte for byte. The
 /// raw requests (the prefix rule) keep them.
 pub const MARV_RS_SECTIONS: &[&str] =
-    &["# Your situation", "# Working in the code", "# Fixing bugs", "# Replies", "# Ending a turn"];
+    &["# Your situation", "# Working in the code", "# Fixing bugs", "# Working with the user", "# Replies", "# Ending a turn"];
 
 /// Blocks marv-rs adds without a heading of their own, by their first line: each is dropped from the blank line
 /// before it to the next blank line. #268's access facts (`marv_session::prompt::ACCESS_HEADING`: keep them in step),

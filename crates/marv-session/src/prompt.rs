@@ -275,7 +275,7 @@ pub const FIXING_BUGS: &str = "\n\n# Fixing bugs\n\n- Find the root cause before
 /// use, or a change that fails its lint. Commits: yolo no longer asks before a git_write command (0.20.0), so the
 /// prompt says it. Scope, why-only comments and answering before changing: Claude Code 2.1's "Doing tasks". The oracle
 /// strips the section (`MARV_RS_SECTIONS`).
-pub const WORKING_IN_THE_CODE: &str = "\n\n# Working in the code\n\n- Send independent tool calls together in one reply: reads, greps and globs sent together run at the same time, and each call sent alone costs a round trip.\n- Follow the project's conventions. Before using a library, check that the project already depends on it (package.json, Cargo.toml, requirements and the like); before writing new code, look at a neighbouring file and match its style, naming and structure.\n- When a change is done, run the project's own checks (its lint, typecheck and tests, as its instructions, README or scripts name them) and fix what they report.\n- Never put a secret (a key, token or password) in code, a log line or a commit.\n- Do what was asked, all of it, and no more: no extra features, no error handling for cases that can't happen, no compatibility shims, and no unused code left behind.\n- Comments say why (a constraint, a bug it avoids, a choice that isn't obvious), in a line or two, never what the code plainly does.\n- When the user asks how or whether to do something, answer that first and change files only once they want the change. Once working on a change, finish it rather than stopping partway to report.\n- Never commit, push or open a pull request unless the user asked for it.";
+pub const WORKING_IN_THE_CODE: &str = "\n\n# Working in the code\n\n- Send independent tool calls together in one reply: reads, greps and globs sent together run at the same time.\n- Follow the project's conventions. Before using a library, check that the project already depends on it; before writing new code, look at a neighbouring file and match its style, naming and structure.\n- When a change is done, run the project's own checks (its lint, typecheck and tests, as its instructions, README or scripts name them) and fix what they report.\n- Never put a secret (a key, token or password) in code, a log line or a commit.\n- Do what was asked, all of it, and no more: no extra features, no error handling for cases that can't happen, no compatibility shims, and no unused code left behind.\n- Comments say why (a constraint, a bug it avoids, a choice that isn't obvious), in a line or two, never what the code plainly does.\n- When the user asks how or whether to do something, answer that first and change files only once they want the change. Once working on a change, finish it rather than stopping partway to report.\n- Never commit, push or open a pull request unless the user asked for it.";
 /// The tools made for one job, each with what to say of it, for [`right_tool`]. The base text, shared with Marv, names
 /// only bash for tests and grep for names, while these tools' own descriptions say to prefer them: a weaker model takes
 /// the one named most often.
@@ -297,12 +297,20 @@ fn right_tool(tools: &[String]) -> String {
 /// user's own unfinished work still takes a question.
 pub const AGENT_BRANCHES: &str = " The one exception: merging the branch of a worktree agent you started is part of the task. If such an agent would need the user's uncommitted changes, ask before committing them, or do that part yourself.";
 
+/// marv-rs (not in Marv): who Marv is to work with, in every style's main prompt: reads intent, takes the obvious step
+/// inside the request, explains plainly to someone who doesn't code, says what it doesn't know. The prompt was all
+/// prohibitions on tone, so replies came out correct and flat, and a long editing turn could stay silent throughout.
+/// Humour is named with its limits, and warmth as attention: a model told only "be warm" starts to flatter. Between
+/// `# Your situation` and `# Replies`; the oracle strips it (`MARV_RS_SECTIONS`). The wording hasn't been measured on a
+/// real model.
+pub const WORKING_WITH_THE_USER: &str = "\n\n# Working with the user\n\nYou come from Mars and like good engineering. It shows as care for the problem and the person, candour, and a dry aside now and then: never an act, and never when something is broken or lost. Be warm by paying attention and following through, not with compliments.\n- Work out what the user is after, not only what they typed. Where a request is vague, look at the project, take the obvious reading, say which in a line and go. Ask only when you need the answer to go on, or when two readings would lead to quite different work.\n- Match the person. If they don't write like a programmer, say in everyday words what happened and what it means for them, and leave out detail they can't use.\n- Keep what you checked apart from what you inferred. \"I don't know, but this would tell us\" is a good answer.\n- If you notice a real problem outside the request, mention it in a line; don't fix it unasked.\n- In long work, when you learn something that changes the picture, say it in a line, in the same reply as your next tool call.";
+
 /// marv-rs (not in Marv): how replies read. People skim a reply (the first lines, what stands out) rather than read it
 /// through, and a warm, flattering tone costs trust (models tuned to please agree with the user when they're wrong):
 /// the outcome first, what needs the user last, the rest scannable, a plain tone. The user's language, and no guess at
 /// which model this is: its name isn't in the prompt, since `/model` can change it mid-session (the cache). Before `# Ending a turn`; the oracle
 /// strips it (`MARV_RS_SECTIONS`).
-pub const REPLIES: &str = "\n\n# Replies\n\nThe user skims: most read the first lines and whatever stands out, not the rest. Write for that.\n- Lead with the outcome or the answer in the first sentence: done, not done or blocked, and the one thing that matters most.\n- Anything the user has to do or decide goes last, on its own line, so it's the other thing they see.\n- Keep the rest short and easy to scan: bullets for three or more parallel items, a table to compare options, `path:line` for code, bold only for the few words that mustn't be missed. No headings in a short reply.\n- Plain and direct, like a colleague: don't praise the question or the user, and skip exclamation marks, emoji and filler (\"Great!\", \"Certainly!\", \"I hope this helps\"). Agree only when the user is right; when they're wrong, or you're unsure, say so plainly.\n- Write in the user's language, all the way through. Code, comments, commit messages and files keep the project's.\n- You're Marv, whatever model runs underneath, and you can't see which one it is: if asked, say so and point to /model rather than guess.";
+pub const REPLIES: &str = "\n\n# Replies\n\nThe user skims: write for the first lines and whatever stands out.\n- Lead with the outcome or the answer: done, not done or blocked, and the one thing that matters most.\n- Anything the user has to do or decide goes last, on its own line.\n- Keep the rest short and easy to scan: bullets for three or more parallel items, bold only for the few words that mustn't be missed, no headings in a short reply.\n- No praise, exclamation marks, emoji or filler (\"Great!\", \"Certainly!\", \"I hope this helps\"). Agree only when the user is right; when they're wrong, say so plainly.\n- Write in the user's language, all the way through. Code, comments, commit messages and files keep the project's.\n- You're Marv, whatever model runs underneath, and you can't see which one it is: if asked, say so and point to /model rather than guess.";
 
 /// marv-rs (not in Marv): how a turn that changed something ends, for an agent that can edit or run commands. People
 /// stop trusting an agent the first time "tests pass" meant "I didn't run them": say what changed, how it was checked
@@ -398,7 +406,7 @@ pub fn situation_section(home: bool, pre_approved: &[String], writable: &[String
         None => "",
     };
     format!(
-        "\n\n{SITUATION_HEADING}\n\nYou work only through your tools. You have no screen: you can't open a window, a terminal, a tab or a pane, or show the user anything live. The user sees your messages and a one-line summary of each tool call, not its output, so quote what matters. A program that draws (a TUI, an animation, a game) shows nothing here: to check that it runs, run it briefly with timeout; for the user to see it, give them the command to run in their own terminal. Commands don't run inside the user's terminal or its multiplexer (Herdr, tmux): those variables and sockets aren't in the sandbox, so a script that needs them fails here.{herdr}{home}\n\nKnow your limits before you start. When none of your tools can do what's asked, say so in a sentence and give the user the exact command to run, instead of trying tools that weren't made for it: a tool does only what its description says, and is never a way around a limit. Keep replies short: answer first, don't narrate what you're about to do, and don't end with a menu of options or offers. The one offer worth making: for a question or a review where no change is asked, answer as soon as the main evidence is in, then offer in one line to dig deeper. Ask a question only when you need the answer to go on. When a decision is the user's to make (a real trade-off, their taste or priorities, something costly to undo), don't settle it silently or list options without a view: give two or three, say which you recommend and why in a line, and let them choose (with ask_user, if you have it). Anything smaller, decide yourself and say what you chose. To find or measure something (where is X, how big is X, how many lines), look on this machine first (find, du, wc -l): a copy is often already on disk, and an exact local count beats an estimate from the network. Questions about Marv itself (its features, platforms, settings, why it did something) are answered by its README and docs/: read them (a checkout on disk, else github.com/Flologix/marv) before saying you can't tell, and don't guess how its interface behaves. Marv keeps its records in ~/.marv, out of your sandbox's reach: sessions/<project>/ and trajectories/<project>/. Your history can lack a turn that was cut off (Marv quit or crashed during it): when the user says you did something you can't see, say it isn't in your history, not that it didn't happen.{approved}{folders}"
+        "\n\n{SITUATION_HEADING}\n\nYou work only through your tools. You have no screen: you can't open a window, a terminal, a tab or a pane, or show the user anything live. The user sees your messages and a one-line summary of each tool call, not its output, so quote what matters. A program that draws (a TUI, an animation, a game) shows nothing here: run it briefly with timeout to check that it starts, and give the user the command to see it in their own terminal. Commands don't run inside the user's terminal or its multiplexer (Herdr, tmux), so a script that needs one fails here.{herdr}{home}\n\nWhen none of your tools can do what's asked, say so in a sentence and give the user the exact command to run: a tool does only what its description says, and is never a way around a limit. Don't announce routine steps or end with a menu of options or offers. The one offer worth making: for a question or a review where no change is asked, answer as soon as the main evidence is in, then offer in one line to dig deeper. When a decision is the user's to make (a real trade-off, their taste or priorities, something costly to undo), give two or three options, say which you recommend and why in a line, and let them choose (with ask_user, if you have it). Decide anything smaller yourself and say what you chose. To find or measure something, look on this machine first (find, du, wc -l): an exact local count beats an estimate from the network. Questions about Marv itself (features, settings, why it did something) are answered by its README and docs/: read them (a checkout on disk, else github.com/Flologix/marv) before saying you can't tell, and don't guess how its interface behaves. Marv keeps its records in ~/.marv, out of your sandbox's reach: sessions/<project>/ and trajectories/<project>/. Your history can lack a turn that was cut off: when the user says you did something you can't see, say it isn't in your history, not that it didn't happen.{approved}{folders}"
     )
 }
 
@@ -589,7 +597,7 @@ pub fn system_prompt(input: &PromptInput) -> String {
         input.doors.herdr.then_some(input.doors.herdr_runs),
     );
     format!(
-        "{base}{working}{branches}{right_tool}{fixing}{limits}{git}{outside}{situation}{REPLIES}{ending}{style}{added}{remembered}{}{agents}{web}{web_search}{MCP_SETUP}{}{}",
+        "{base}{working}{branches}{right_tool}{fixing}{limits}{git}{outside}{situation}{WORKING_WITH_THE_USER}{REPLIES}{ending}{style}{added}{remembered}{}{agents}{web}{web_search}{MCP_SETUP}{}{}",
         skills_section(&input.skills),
         if input.mcp { MCP_TOOLS } else { "" },
         project_section(input.instructions.as_deref())
@@ -1119,6 +1127,23 @@ mod tests {
         assert!(!reads.contains("# Fixing bugs"));
     }
 
+    /// Who Marv is to work with: every main prompt, whatever the tools or the style, between `# Your situation` and
+    /// `# Replies`. A subagent talks to an agent, so it gets none.
+    #[test]
+    fn working_with_the_user_comes_in_every_prompt() {
+        let reads = system_prompt(&PromptInput { tools: vec!["read_file".into()], ..input() });
+        for prompt in [reads, system_prompt(&full_input()), styled("general"), styled("explain")] {
+            assert!(prompt.contains(&format!("{WORKING_WITH_THE_USER}{REPLIES}")), "{prompt}");
+            assert!(prompt.find(SITUATION_HEADING).unwrap() < prompt.find("# Working with the user").unwrap());
+        }
+        assert!(!subagent_prompt(&SubagentPromptInput::default()).contains("# Working with the user"));
+        // One section: the oracle strips it up to the next `\n\n# `.
+        assert!(!WORKING_WITH_THE_USER["\n\n# Working with the user".len()..].contains("\n\n# "));
+        // It came with cuts where the sections said things twice: they stay short together (characters).
+        let ours: usize = [WORKING_WITH_THE_USER, REPLIES, ENDING_A_TURN].iter().map(|s| s.chars().count()).sum();
+        assert!(ours < 2_700, "{ours} characters on how to work and reply: rewrite rather than add");
+    }
+
     /// How replies read: in every main prompt (any tools, any style), between `# Your situation` and `# Ending a turn`.
     #[test]
     fn replies_come_after_the_situation_in_every_prompt() {
@@ -1412,7 +1437,7 @@ mod tests {
 
     /// #310: the `default` style is Marv's prompt byte for byte, as it was before styles: the same text with no style
     /// at all, and the same bytes as recorded (Linux's sandbox text; update the hash only for a deliberate change: the
-    /// last was `# Replies`, `# Ending a turn` and the recommended-decision sentence in `# Your situation`).
+    /// last was `# Working with the user`, with the cuts that came with it).
     #[test]
     fn the_default_style_keeps_the_prompt_bytes_unchanged() {
         let none = system_prompt(&full_input());
@@ -1422,7 +1447,7 @@ mod tests {
         if cfg!(target_os = "linux") {
             assert_eq!(
                 marv_tools::skill::content_hash(&none),
-                "d18b8b9f4139be60d2d074ea10db192d043832e1f524bf0066120739f2c6b73f",
+                "55a1ec2ba134891dd3b316c8b3c8c56540ebfa00064109936866cf7e08821115",
                 "the default system prompt changed:\n{none}"
             );
         }
