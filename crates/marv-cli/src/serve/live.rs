@@ -22,7 +22,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use marv_tools::{ApprovalRequest, Approver, AskAnswer, AskRequest, Asker, Decision};
 use serde_json::{Value, json};
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{Notify, broadcast, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -77,6 +77,8 @@ pub struct Live {
     patience: Patience,
     /// When a client was last there ([`Live::client_seen`]).
     seen: Mutex<Instant>,
+    /// Notified when something a client shows may have changed (`SessionOptions::on_change`).
+    pub changed: Notify,
     /// Cancelled when the session is closed: open streams end.
     pub closed: CancellationToken,
 }
@@ -137,6 +139,7 @@ impl Live {
             next_id: AtomicU64::new(1),
             patience,
             seen: Mutex::new(Instant::now()),
+            changed: Notify::new(),
             closed: CancellationToken::new(),
         })
     }

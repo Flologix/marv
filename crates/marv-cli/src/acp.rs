@@ -73,6 +73,7 @@ pub trait SessionMaker: Send + Sync {
         cwd: PathBuf,
         mcp_servers: Vec<(String, Value)>,
         approver: Arc<dyn Approver>,
+        on_notice: marv_session::session::Warn,
     ) -> Result<MarvSession, String>;
 }
 
@@ -288,7 +289,14 @@ impl Server {
             asks: AtomicU64::new(0),
         });
         let approver = Arc::new(AcpApprover(link.clone()));
-        let session = self.maker.make(cwd, servers, approver).await.map_err(|e| rpc_error(code::INTERNAL_ERROR, e))?;
+        // Between turns (a background subagent finished): a message of its own, as the TUI shows it.
+        let told = link.clone();
+        let on_notice = Arc::new(move |text: String| {
+            if let (Some(server), Some(id)) = (told.server.upgrade(), told.session_id.get()) {
+                server.update(id, message_chunk(&format!("\n\n{text}\n\n")));
+            }
+        });
+        let session = self.maker.make(cwd, servers, approver, on_notice).await.map_err(|e| rpc_error(code::INTERNAL_ERROR, e))?;
         let id = session.id();
         let _ = link.session_id.set(id.clone());
         lock(&self.sessions).insert(id.clone(), Arc::new(AcpSession { session, link }));
@@ -772,6 +780,7 @@ impl SessionMaker for ConfigMaker {
         cwd: PathBuf,
         mcp_servers: Vec<(String, Value)>,
         approver: Arc<dyn Approver>,
+        on_notice: marv_session::session::Warn,
     ) -> Result<MarvSession, String> {
         use crate::session_setup::{Attended, builder, load, to_stderr};
         let loaded = load(&[])?;
@@ -787,6 +796,7 @@ impl SessionMaker for ConfigMaker {
         let mut builder = setup.builder.approve(approver);
         builder.options.mcp_servers = mcp_servers;
         builder.options.on_warning = Some(warn);
+        builder.options.on_notice = Some(on_notice);
         // `ask` stays unset: ACP has no way to show a question, so ask_user tells the model to ask in its reply.
         let session = builder.build().await.map_err(|e| e.to_string())?;
         session.run_start_hooks();

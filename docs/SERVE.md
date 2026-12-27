@@ -39,7 +39,7 @@ live), 400 (bad request).
 | Method and path | Body | What it does |
 |---|---|---|
 | `GET /version` | | `{"marv": "0.17.0"}` |
-| `GET /sessions` | | The live sessions: `{"sessions": [{id, cwd, busy, provider, model, mode}]}` |
+| `GET /sessions` | | The live sessions: `{"sessions": [{id, cwd, busy, provider, model, mode, subagents}]}` |
 | `POST /sessions` | `{"cwd"?: "/abs/path", "resume"?: "latest" \| "<id>", "mode"?: "default" \| "plan"}` | Starts a session (201, its info). `cwd` defaults to the folder `marv serve` started in; `resume` continues a saved one. 409 if that session is live already. |
 | `GET /sessions/saved?cwd=/abs/path` | | Saved sessions for a project, newest first: `{id, title, updated_at, messages, model}` |
 | `GET /sessions/{id}` | | One live session's info |
@@ -50,6 +50,7 @@ live), 400 (bad request).
 | `GET /sessions/{id}/pending` | | `{"approvals": [...], "questions": [...]}`: the requests waiting for an answer, as their events |
 | `POST /sessions/{id}/approvals/{aid}` | `{"decision": "yes" \| "always" \| "no", "reason"?: "…"}` | Answers an approval. `always` remembers the scope for the session (on a yes-or-no request it counts as one yes). `no` with a `reason` lets the turn go on with the reason as the call's result (when the request has `can_give_reason`); a plain `no` stops the turn. |
 | `POST /sessions/{id}/questions/{qid}` | `{"answers": [["SQLite"], ...]}` or `{"dismiss": true}` | Answers the model's questions: one list per question, of option labels or your own words. Dismissing stops the turn. |
+| `POST /sessions/{id}/subagents/{aid}/stop` | | Stops a running subagent. 404 when none with that id runs. |
 | `GET /sessions/{id}/conversation` | | The conversation as the model sees it |
 
 ## Events
@@ -80,6 +81,8 @@ ends with stream-json's `result` line (`reply`, `reason`, `steps`, `usage`, `ref
 | `approval_resolved` | `id`, `decision` (`yes`, `always`, `no`, `interrupted`, `timed_out`) | It was answered (by any client) or withdrawn |
 | `question` | `id`, `questions [{question, header, options [{label, description}], multi_select}]`, `plan`? | The model asks (`ask_user`) |
 | `question_resolved` | `id`, `dismissed`, `timed_out`? | It was answered or withdrawn |
+| `subagents` | `subagents [{id, label, running, background, line}]` | A subagent started, moved on (`line` is its progress) or ended: the whole list, also under the session's info. `label` and `line` hold the model's words. |
+| `notice` | `text` | Also between turns: a background subagent finished, and its report goes with the next message |
 | `warning` | `text` | A startup problem or an MCP notice |
 | `reset` | | First on a stream that can't give you everything you missed (see above) |
 | `closed` | | The session was closed; the stream ends |

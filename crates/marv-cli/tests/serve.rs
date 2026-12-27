@@ -274,4 +274,32 @@ fn an_interrupt_leaves_a_background_subagents_question_waiting() {
     assert_eq!(pending["approvals"], json!([asked]), "still there to answer");
     let (status, _) = served.post(&id, &format!("approvals/{}", asked["id"].as_str().unwrap()), json!({"decision": "no"}));
     assert_eq!(status, 200);
+
+    // It ends between turns, with no message sent: the clients are told, and see it no longer runs.
+    let notice = wait_for(&events, "notice");
+    assert!(
+        notice["text"].as_str().unwrap().contains("agent-1") && notice["text"].as_str().unwrap().contains("finished"),
+        "{notice}"
+    );
+    let (_, info) = served.call("GET", &format!("/sessions/{id}"), None);
+    assert_eq!((&info["busy"], &info["subagents"][0]["running"]), (&json!(false), &json!(false)), "{info}");
+}
+
+/// A client sees the background subagents as they work, and can stop one (`/agents stop`).
+#[test]
+fn a_client_sees_and_stops_a_background_subagent() {
+    let dirs = Dirs::new("stop");
+    let (_fake, served, id, events, _) = with_a_background_subagent_asking(&dirs);
+    let (_, info) = served.call("GET", &format!("/sessions/{id}"), None);
+    let shown = &info["subagents"][0];
+    assert_eq!(
+        (&shown["id"], &shown["running"], &shown["background"]),
+        (&json!("agent-1"), &json!(true), &json!(true)),
+        "{info}"
+    );
+    assert_eq!(shown["label"], "general-purpose · read the page");
+    assert_eq!(served.post(&id, "subagents/agent-9/stop", json!({})).0, 404);
+    assert_eq!(served.post(&id, "subagents/agent-1/stop", json!({})).0, 200);
+    while wait_for(&events, "subagents")["subagents"][0]["running"] == json!(true) {}
+    assert_eq!(served.post(&id, "subagents/agent-1/stop", json!({})).0, 404, "it's over");
 }

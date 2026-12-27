@@ -347,6 +347,10 @@ async fn session_route(
                 Err(r) => *r,
             }
         }
+        (&Method::POST, ["subagents", id, "stop"]) => match served.session.stop_subagent(id) {
+            true => full(StatusCode::OK, json!({"stopped": id})),
+            false => error(StatusCode::NOT_FOUND, "No running subagent has that id."),
+        },
         (&Method::POST, ["questions", id]) => {
             #[derive(Deserialize)]
             struct Answer {
@@ -384,7 +388,32 @@ fn info(served: &Served) -> Value {
         "provider": provider,
         "model": model,
         "mode": served.session.mode().as_str(),
+        "subagents": subagents(served),
     })
+}
+
+fn subagents(served: &Served) -> Value {
+    let list = served.session.subagents();
+    list.iter()
+        .map(|a| json!({"id": a.id, "label": a.label, "running": a.running, "background": a.background, "line": a.line}))
+        .collect()
+}
+
+/// Publishes the subagents whenever they change, turn or no turn, until the session closes. A task of its own, since
+/// `on_change` comes from inside the session; what changes while it reads is one more round.
+async fn watch_subagents(served: Arc<Served>) {
+    let mut shown = json!([]);
+    loop {
+        tokio::select! {
+            () = served.live.changed.notified() => {}
+            () = served.live.closed.cancelled() => return,
+        }
+        let now = subagents(&served);
+        if now != shown {
+            served.live.publish(json!({"type": "subagents", "subagents": now}));
+            shown = now;
+        }
+    }
 }
 
 /// `POST /sessions`' body.
@@ -455,6 +484,7 @@ async fn create(server: &Arc<Server>, body: CreateBody) -> Response<Body> {
     }
     session.run_start_hooks();
     let served = Arc::new(Served { session, live, cwd });
+    tokio::spawn(watch_subagents(served.clone()));
     server.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(id, served.clone());
     full(StatusCode::CREATED, info(&served))
 }
@@ -482,6 +512,9 @@ async fn build_session(
     let o = &mut builder.options;
     o.ask = Some(Arc::new(live::ServeAsker(live.clone())));
     o.mode = mode;
+    let (notice_to, changed) = (live.clone(), live.clone());
+    o.on_notice = Some(Arc::new(move |text: String| notice_to.publish(json!({"type": "notice", "text": text}))));
+    o.on_change = Some(Arc::new(move || changed.changed.notify_one()));
     let warn_to = live.clone();
     o.on_warning = Some(Arc::new(move |text: String| warn_to.publish(json!({"type": "warning", "text": text}))));
     builder.build().await.map_err(|e| format!("Couldn't create the session: {e}"))
