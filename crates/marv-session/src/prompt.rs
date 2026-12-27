@@ -276,6 +276,22 @@ pub const FIXING_BUGS: &str = "\n\n# Fixing bugs\n\n- Find the root cause before
 /// prompt says it. Scope, why-only comments and answering before changing: Claude Code 2.1's "Doing tasks". The oracle
 /// strips the section (`MARV_RS_SECTIONS`).
 pub const WORKING_IN_THE_CODE: &str = "\n\n# Working in the code\n\n- Send independent tool calls together in one reply: reads, greps and globs sent together run at the same time, and each call sent alone costs a round trip.\n- Follow the project's conventions. Before using a library, check that the project already depends on it (package.json, Cargo.toml, requirements and the like); before writing new code, look at a neighbouring file and match its style, naming and structure.\n- When a change is done, run the project's own checks (its lint, typecheck and tests, as its instructions, README or scripts name them) and fix what they report.\n- Never put a secret (a key, token or password) in code, a log line or a commit.\n- Do what was asked, all of it, and no more: no extra features, no error handling for cases that can't happen, no compatibility shims, and no unused code left behind.\n- Comments say why (a constraint, a bug it avoids, a choice that isn't obvious), in a line or two, never what the code plainly does.\n- When the user asks how or whether to do something, answer that first and change files only once they want the change. Once working on a change, finish it rather than stopping partway to report.\n- Never commit, push or open a pull request unless the user asked for it.";
+/// The tools made for one job, each with what to say of it, for [`right_tool`]. The base text, shared with Marv, names
+/// only bash for tests and grep for names, while these tools' own descriptions say to prefer them: a weaker model takes
+/// the one named most often.
+const RIGHT_TOOLS: [(&str, &str); 3] = [
+    ("test", "test to run the project's tests (not bash)"),
+    ("code", "code to find where a name is defined or used, or to rename it (grep is for plain text)"),
+    ("codemod", "codemod for the same change in many places"),
+];
+
+/// The last bullet of `# Working in the code`: the [`RIGHT_TOOLS`] on offer, in that order. The tools are fixed for the
+/// session, so the bytes are too. Empty with none of them.
+fn right_tool(tools: &[String]) -> String {
+    let offered: Vec<&str> = RIGHT_TOOLS.iter().filter(|(t, _)| tools.iter().any(|x| x == t)).map(|(_, say)| *say).collect();
+    if offered.is_empty() { String::new() } else { format!("\n- Use the tool made for the job: {}.", offered.join("; ")) }
+}
+
 /// Ends [`WORKING_IN_THE_CODE`] where there are agents: `# Agents` tells the model to use worktree agents unasked and to
 /// "review and merge their branches", which the bare rule forbids. In yolo nothing else asks before the commit, so the
 /// user's own unfinished work still takes a question.
@@ -558,6 +574,7 @@ pub fn system_prompt(input: &PromptInput) -> String {
     let edits = coding && input.tools.iter().any(|t| t == "edit_file");
     let (working, fixing) = if edits { (WORKING_IN_THE_CODE, FIXING_BUGS) } else { ("", "") };
     let branches = if edits && !input.agents.is_empty() { AGENT_BRANCHES } else { "" };
+    let right_tool = if edits { right_tool(&input.tools) } else { String::new() };
     let ending =
         if input.tools.iter().any(|t| matches!(t.as_str(), "edit_file" | "write_file" | "bash")) { ENDING_A_TURN } else { "" };
     let style = style.map(style_section).unwrap_or_default();
@@ -571,7 +588,7 @@ pub fn system_prompt(input: &PromptInput) -> String {
         input.doors.herdr.then_some(input.doors.herdr_runs),
     );
     format!(
-        "{base}{working}{branches}{fixing}{limits}{git}{outside}{situation}{REPLIES}{ending}{style}{added}{remembered}{}{agents}{web}{web_search}{MCP_SETUP}{}{}",
+        "{base}{working}{branches}{right_tool}{fixing}{limits}{git}{outside}{situation}{REPLIES}{ending}{style}{added}{remembered}{}{agents}{web}{web_search}{MCP_SETUP}{}{}",
         skills_section(&input.skills),
         if input.mcp { MCP_TOOLS } else { "" },
         project_section(input.instructions.as_deref())
@@ -1329,6 +1346,24 @@ mod tests {
         // Without agents there's nothing to except.
         let alone = system_prompt(&PromptInput { agents: Vec::new(), ..full_input() });
         assert!(alone.contains(&format!("{rule}\n\n# Fixing bugs")), "{alone}");
+    }
+
+    #[test]
+    fn the_right_tool_is_named_only_where_its_offered() {
+        let with = |extra: &[&str]| {
+            let mut i = full_input();
+            i.tools.extend(extra.iter().map(|t| t.to_string()));
+            system_prompt(&i)
+        };
+        assert!(!with(&[]).contains("the tool made for the job"));
+        // In a fixed order whatever the offer's, and inside the section the oracle strips.
+        assert!(with(&["codemod", "code", "test"]).contains(&format!(
+            "\n- Use the tool made for the job: {}; {}; {}.{FIXING_BUGS}",
+            RIGHT_TOOLS[0].1, RIGHT_TOOLS[1].1, RIGHT_TOOLS[2].1
+        )));
+        for (name, say) in RIGHT_TOOLS {
+            assert!(with(&[name]).contains(&format!("\n- Use the tool made for the job: {say}.{FIXING_BUGS}")), "{name}");
+        }
     }
 
     #[test]
