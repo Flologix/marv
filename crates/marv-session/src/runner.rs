@@ -192,6 +192,13 @@ impl SessionToolRunner {
         self.retool.as_ref().and_then(|r| r.tools()).unwrap_or_else(|| self.tools.clone())
     }
 
+    /// `call` under the name of the tool that runs for it, for what goes by a tool's name around `run_tool`: a garbled
+    /// name (`functions.bash`) runs bash, so bash's hooks apply. `run_tool` gets the call as sent, and says so.
+    fn as_run(&self, call: &ToolCall) -> ToolCall {
+        let name = marv_tools::tool_called(&call.name, &self.tools()).map(|t| t.name().to_string());
+        ToolCall { name: name.unwrap_or_else(|| call.name.clone()), ..call.clone() }
+    }
+
     /// The user's preToolUse hooks on `call` (#304): `Err` with the model's result when one blocked it, else what they
     /// said about asking. The arguments go to the hooks parsed, never written back into the call (prompt cache).
     async fn pre_tool_use(
@@ -298,7 +305,8 @@ impl ToolRunner for SessionToolRunner {
     async fn run(&self, call: ToolCall, cancel: CancellationToken) -> Result<ToolRun, MarvError> {
         let mut ctx = self.ctx.clone();
         // Whatever an earlier context said (a subagent's is copied from its `agent` call's): only this call's hooks.
-        ctx.hook_permission = match self.pre_tool_use(&call, &cancel).await {
+        let named = self.as_run(&call);
+        ctx.hook_permission = match self.pre_tool_use(&named, &cancel).await {
             Ok(permission) => permission,
             Err(blocked) => return Ok(*blocked),
         };
@@ -312,6 +320,7 @@ impl ToolRunner for SessionToolRunner {
             ctx.plan_mode = None;
         }
         let mut outcome = marv_tools::run_tool(&call, &ctx, &self.tools()).await;
+        let call = named;
         // #321: only the python tool's figures, #320's browser screenshots and an image file read_file read, only where
         // they go as images; any other tool's never become one.
         let figures = std::mem::take(&mut outcome.result.figures);
