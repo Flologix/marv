@@ -76,13 +76,16 @@ pub const MAX_BREAKPOINTS: usize = 4;
 /// cache read, cache write (5-minute)).
 pub type ClaudeModel = (&'static str, u64, u64, f64, f64, f64, f64);
 
-/// Anthropic's published prices for the models Marv knows (platform.claude.com pricing, 2026-10). Used for the cost
+/// Anthropic's published prices for the models Marv knows (platform.claude.com pricing, 2026-12). Used for the cost
 /// estimate (the response carries no charge) and, without a key, as the model list. Cache writes are 1.25x the input
 /// price (5-minute entries, the only kind Marv asks for). Haiku 5.5 costs more past 100K prompt tokens ($0.50 / $2.50):
 /// the table has the lower price, so a long Haiku session's estimate is low. The first entry is the default.
 pub const CLAUDE_MODELS: &[ClaudeModel] = &[
+    ("claude-opus-5-6", 1_000_000, 128_000, 4.0, 20.0, 0.20, 5.0),
+    ("claude-sonnet-5-6", 1_000_000, 128_000, 2.0, 10.0, 0.10, 2.5),
+    ("claude-fable-5-2", 1_000_000, 128_000, 8.0, 40.0, 0.20, 10.0),
     ("claude-opus-5-5", 1_000_000, 128_000, 4.0, 20.0, 0.20, 5.0),
-    ("claude-sonnet-5-5", 1_000_000, 128_000, 2.0, 10.0, 0.20, 2.5),
+    ("claude-sonnet-5-5", 1_000_000, 128_000, 2.0, 10.0, 0.10, 2.5),
     ("claude-haiku-5-5", 1_000_000, 128_000, 0.10, 0.50, 0.01, 0.125),
     ("claude-fable-5-1", 1_000_000, 128_000, 10.0, 50.0, 0.25, 12.5),
     ("claude-fable-5", 1_000_000, 128_000, 10.0, 50.0, 1.0, 12.5),
@@ -122,9 +125,27 @@ fn is_4_6(model: &str) -> bool {
     model.starts_with("claude-opus-4-6") || model.starts_with("claude-sonnet-4-6")
 }
 
-/// Models that always reason: `thinking: {type: "disabled"}` is refused, effort is the only control.
+/// Models that always reason: `thinking: {type: "disabled"}` is refused, effort is the only control. Every Opus and
+/// Sonnet since 5.5, told by its number, so a release Marv doesn't know yet counts too.
 fn always_thinks(model: &str) -> bool {
-    ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-", "claude-mythos-"].iter().any(|p| model.starts_with(p))
+    let since_5_5 = |family: &str| {
+        let Some(rest) = model.strip_prefix(family) else { return false };
+        let mut parts = rest.split('-').map(|p| p.parse::<u32>().unwrap_or(0));
+        // A date in the minor version's place (`claude-opus-5-20260301`) is no minor version.
+        let (major, minor) = (parts.next().unwrap_or(0), parts.next().filter(|m| *m < 1000).unwrap_or(0));
+        (major, minor) >= (5, 5)
+    };
+    since_5_5("claude-opus-")
+        || since_5_5("claude-sonnet-")
+        || ["claude-fable-", "claude-mythos-"].iter().any(|p| model.starts_with(p))
+}
+
+/// Whether `id` is `model`, or that model with its date (`claude-haiku-4-5-20251001`). Not a later one whose name starts
+/// the same: `claude-opus-5-6` isn't `claude-opus-5` (it was priced as it).
+fn is_model(id: &str, model: &str) -> bool {
+    id.strip_prefix(model).is_some_and(|rest| {
+        rest.is_empty() || rest.strip_prefix('-').is_some_and(|date| date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 
 /// The effort levels a model takes, lowest first.
@@ -133,18 +154,21 @@ fn efforts_of(model: &str) -> Vec<ReasoningEffort> {
     if is_4_6(model) { vec![Low, Medium, High, Max] } else { vec![Low, Medium, High, Xhigh, Max] }
 }
 
-/// What Marv knows about a Claude model from [`CLAUDE_MODELS`] (a dated id matches its model). `None`: not in the
-/// table (a newer model: the request still goes, without a price).
+/// What Marv knows about a Claude model from [`CLAUDE_MODELS`] (a dated id matches its model). A later release of a
+/// model in the table (`claude-opus-5-9`) has that model's window and output limit, so the session still compacts in
+/// time, but no price: an older model's would be wrong. `None`: nothing in the table is like it (the request still goes).
 pub fn model_info(id: &str) -> Option<ModelInfo> {
-    let &(_, context, max_output, price_in, price_out, read, write) =
-        CLAUDE_MODELS.iter().filter(|m| id == m.0 || id.starts_with(&format!("{}-", m.0))).max_by_key(|m| m.0.len())?;
+    let exact = CLAUDE_MODELS.iter().find(|m| is_model(id, m.0));
+    let like = || CLAUDE_MODELS.iter().filter(|m| id.starts_with(&format!("{}-", m.0))).max_by_key(|m| m.0.len());
+    let &(_, context, max_output, price_in, price_out, read, write) = exact.or_else(like)?;
+    let price = |usd: f64| exact.map(|_| usd);
     Some(ModelInfo {
         id: id.to_string(),
         tools: Some(true),
-        price_in: Some(price_in),
-        price_out: Some(price_out),
-        price_cache_read: Some(read),
-        price_cache_write: Some(write),
+        price_in: price(price_in),
+        price_out: price(price_out),
+        price_cache_read: price(read),
+        price_cache_write: price(write),
         context: Some(context),
         reasoning: Some(if always_thinks(id) { ReasoningSupport::Mandatory } else { ReasoningSupport::Optional }),
         efforts: Some(efforts_of(id)),
@@ -1173,7 +1197,7 @@ pub async fn list_models(
             let mut info = model_info(&m.id).unwrap_or_else(|| ModelInfo {
                 id: m.id.clone(),
                 tools: Some(true),
-                reasoning: Some(ReasoningSupport::Optional),
+                reasoning: Some(if always_thinks(&m.id) { ReasoningSupport::Mandatory } else { ReasoningSupport::Optional }),
                 vision: Some(true),
                 ..Default::default()
             });
@@ -1527,7 +1551,26 @@ mod tests {
         let haiku = model_info("claude-haiku-4-5-20251001").unwrap();
         assert_eq!((haiku.context, haiku.max_output, haiku.price_cache_write), (Some(200_000), Some(64_000), Some(1.25)));
         assert_eq!(model_info("claude-opus-5").unwrap().price_in, Some(5.0), "not claude-opus-5-5's");
-        assert!(model_info("gpt-x").is_none());
+        for (id, price) in [
+            ("claude-opus-5-6", (4.0, 20.0, 0.20)),
+            ("claude-sonnet-5-6", (2.0, 10.0, 0.10)),
+            ("claude-fable-5-2", (8.0, 40.0, 0.20)),
+            ("claude-sonnet-5-5", (2.0, 10.0, 0.10)),
+        ] {
+            let m = model_info(id).unwrap();
+            assert_eq!((m.price_in, m.price_out, m.price_cache_read), (Some(price.0), Some(price.1), Some(price.2)), "{id}");
+        }
+        for id in ["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-99", "claude-sonnet-6", "claude-fable-5-2"] {
+            assert!(always_thinks(id), "{id} refuses `disabled`");
+        }
+        for id in ["claude-opus-5", "claude-opus-5-20260301", "claude-haiku-5-5", "claude-sonnet-4-6"] {
+            assert!(!always_thinks(id), "{id}");
+        }
+        // A release Marv doesn't know yet: no price rather than an older model's, but a window to compact by.
+        let later = model_info("claude-opus-5-99").unwrap();
+        assert_eq!((later.price_in, later.price_out, later.price_cache_read, later.price_cache_write), (None, None, None, None));
+        assert_eq!((later.context, later.max_output), (Some(1_000_000), Some(128_000)));
+        assert!(model_info("claude-future-9").is_none() && model_info("gpt-x").is_none());
         assert_eq!(known_models()[0].id, DEFAULT_MODEL);
     }
 }
