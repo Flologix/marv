@@ -18,7 +18,8 @@
 //! - every call names an offered tool and is whole, with arguments that parse;
 //! - no call is a copy of something the model was given (the person's messages, tool results, the system prompt, a tool's
 //!   description) or wrote into a call itself, whatever happened to its line breaks, indentation and escapes. This is
-//!   what stops a file, shown without a fence at the end of a reply, from running;
+//!   what stops a file, shown without a fence at the end of a reply, from running. It goes for each plain-text argument
+//!   too: a file copied into one may be made to close it and open another argument, or a call, of its own;
 //! - **the first markup decides.** Once some outside a fence isn't a call, the rest of the reply is text, so a rejected
 //!   call can't expose one inside its arguments.
 //!
@@ -88,14 +89,16 @@ impl Offer {
         self.tools.iter().find(|tool| tool.name == name)
     }
 
-    /// Whether every line of one of `calls` is in one of the texts the model was given, as [`bare_text`]. By line,
-    /// so a file shown with line numbers still matches; and without those numbers, so one whose lines were joined does too.
-    fn gave<'t>(&self, calls: impl Iterator<Item = &'t str>) -> bool {
+    /// Whether every line of one of `parts` is in one of the texts the model was given, as [`bare_text`]. By line, so a
+    /// file shown with line numbers still matches; and without those numbers, so one whose lines were joined does too.
+    fn gave<'t>(&self, parts: impl Iterator<Item = &'t str>) -> bool {
         static NUMBER: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?m)^[ \t]*\d+[→\t:|]").unwrap());
-        let calls: Vec<Vec<String>> = calls.map(|call| call.lines().map(bare_text).collect()).collect();
+        // What closes a call isn't looked for: a copied file that opened one leaves that to the reply.
+        static END: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"(?:["}\]\s]|</[^<>\s]+>)+$"#).unwrap());
+        let parts: Vec<Vec<String>> = parts.map(|part| END.replace(part, "").lines().map(bare_text).collect()).collect();
         let has = |text: &str| {
             let text = bare_text(text);
-            calls.iter().any(|lines| lines.iter().all(|line| text.contains(line)))
+            parts.iter().any(|lines| lines.iter().all(|line| text.contains(line)))
         };
         self.given.iter().any(|text| has(text) || has(&NUMBER.replace_all(text, "")))
     }
@@ -204,8 +207,8 @@ impl TextCalls {
             self.next_look = (2 * self.held.len()).max(FIRST_LOOK);
             let mut parser = Parser::new(&self.held, &self.offer, ended);
             match parser.reply(bare) {
-                Ok(()) if !self.offer.gave(parser.calls.iter().map(|(_, at)| &self.held[at.clone()])) => {
-                    calls = parser.calls.into_iter().map(|(call, _)| call).collect();
+                Ok(()) if !self.offer.gave(parser.parts.iter().map(|at| &self.held[at.clone()])) => {
+                    calls = parser.calls;
                     self.held.clear();
                     break;
                 }
@@ -387,14 +390,16 @@ struct Parser<'a> {
     /// `text` is all there will be.
     ended: bool,
     offer: &'a Offer,
-    calls: Vec<(ToolCall, Range<usize>)>,
+    calls: Vec<ToolCall>,
+    /// Where each call is, and each argument written as plain text, for [`Offer::gave`].
+    parts: Vec<Range<usize>>,
     /// The first tool named, as soon as it is.
     name: Option<String>,
 }
 
 impl<'a> Parser<'a> {
     fn new(text: &'a str, offer: &'a Offer, ended: bool) -> Self {
-        Self { text, at: 0, ended, offer, calls: Vec::new(), name: None }
+        Self { text, at: 0, ended, offer, calls: Vec::new(), parts: Vec::new(), name: None }
     }
 
     /// The whole text as calls, one after another.
@@ -493,7 +498,8 @@ impl<'a> Parser<'a> {
 
     fn call(&mut self, start: usize, name: &str, arguments: String) {
         let id = format!("call_{}", self.calls.len());
-        self.calls.push((ToolCall { id, name: name.to_string(), arguments }, start..self.at));
+        self.calls.push(ToolCall { id, name: name.to_string(), arguments });
+        self.parts.push(start..self.at);
     }
 
     fn bare(&mut self) -> Parsed<()> {
@@ -580,9 +586,11 @@ impl<'a> Parser<'a> {
         let tool = self.named(name)?;
         let mut fields = Fields::new(tool);
         while !self.maybe("</function>")? {
+            let from = self.at;
             self.token("<parameter=")?;
             let key = self.until(">")?;
             let value = self.value("</parameter>", &["<parameter=", "</function>"])?;
+            self.parts.push(from..self.at);
             // The template puts the value on lines of its own.
             let value = value.strip_prefix("\r\n").or(value.strip_prefix('\n')).unwrap_or(value);
             let value = value.strip_suffix("\r\n").or(value.strip_suffix('\n')).unwrap_or(value);
@@ -605,10 +613,12 @@ impl<'a> Parser<'a> {
         let tool = self.named(&rest[..end])?;
         let mut fields = Fields::new(tool);
         while !self.maybe("</tool_call>")? {
+            let from = self.at;
             self.token("<arg_key>")?;
             let key = self.until("</arg_key>")?;
             self.token("<arg_value>")?;
             let value = self.value("</arg_value>", &["<arg_key>", "</tool_call>"])?;
+            self.parts.push(from..self.at);
             fields.add(key, value, None)?;
         }
         self.call(start, &tool.name, fields.object());
@@ -668,10 +678,12 @@ impl<'a> Parser<'a> {
             let tool = self.named(name)?;
             let mut fields = Fields::new(tool);
             while !self.maybe("</｜DSML｜invoke>")? {
+                let from = self.at;
                 self.token("<｜DSML｜parameter name=\"")?;
                 let key = self.until("\" string=\"")?;
                 let string = self.until("\">")?;
                 let value = self.value("</｜DSML｜parameter>", &["<｜DSML｜parameter", "</｜DSML｜invoke>"])?;
+                self.parts.push(from..self.at);
                 fields.add(key, value, Some(string == "true"))?;
             }
             self.call(start, &tool.name, fields.object());
