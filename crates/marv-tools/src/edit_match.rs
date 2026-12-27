@@ -141,7 +141,8 @@ fn line_matches(file_lines: &[&str], old_lines: &[&str], same: LineEq) -> Vec<us
 /// second line at column 0 can be meant), a match isn't whole lines, or no single shift explains a match's lines.
 ///
 /// Refused where both readings make sense: every further line is at least as deep as the file's own line. `  if x:` with
-/// `    y()` after it, for a file's `    if x:`, is a body two deeper, or a line copied with the indentation it has.
+/// `    y()` after it, for a file's `    if x:`, is a body two deeper, or a line copied with the indentation it has. Or one
+/// is left of `old_string`'s own: `def g():` after a function's `  return 1` is at the file's column 0, not two deeper.
 fn reindented_exact(text: &str, old: &str, replacement: &str, eol: &str) -> Option<EditResult> {
     let old_body = old.strip_suffix(eol).unwrap_or(old);
     if !old.starts_with([' ', '\t']) || old_body.trim().is_empty() {
@@ -152,6 +153,7 @@ fn reindented_exact(text: &str, old: &str, replacement: &str, eol: &str) -> Opti
     }
     let old_lines: Vec<&str> = old_body.split(eol).collect();
     let further = replacement.split(eol).skip(1).filter(|l| !l.trim().is_empty()).map(|l| columns(leading(l), 4)).min();
+    let given = columns(leading(old), 4);
     let (mut count, mut unclear) = (0, None);
     let (mut out, mut at, mut partway) = (String::with_capacity(text.len()), 0, false);
     for (start, _) in text.match_indices(old) {
@@ -164,7 +166,7 @@ fn reindented_exact(text: &str, old: &str, replacement: &str, eol: &str) -> Opti
         partway |= !before.is_empty();
         count += 1;
         let own = columns(leading(&text[line_start..]), 4);
-        if !before.is_empty() && further.is_some_and(|f| f >= own) {
+        if !before.is_empty() && further.is_some_and(|f| f >= own || f < given) {
             unclear = unclear.or(Some(text[..start].matches('\n').count() + 1));
         }
         let block: Vec<&str> = text[line_start..end].split(eol).collect();
@@ -551,6 +553,19 @@ mod tests {
         assert_eq!(
             applied(edit(file, "  if x:", "  a()\n  if x:\n    y()")).0,
             "def f():\n    a()\n    if x:\n      y()\n        z()\n"
+        );
+    }
+
+    /// A line left of `old_string`'s own: the file's (a new top-level function after the last line of one), or a block
+    /// around it copied with as little of its indentation. Shifted, `def g()` landed inside `f` at column 2.
+    #[test]
+    fn a_partway_match_whose_new_lines_go_further_left_is_refused() {
+        let file = "def f():\n    return 1\n";
+        assert_eq!(edit(file, "  return 1", "  return 1\n\ndef g():\n    return 2"), EditResult::UnclearIndentation { line: 2 });
+        let braces = "fn a() {\n        foo();\n}\n";
+        assert_eq!(
+            edit(braces, "    foo();", "    foo();\n}\n\nfn b() {\n    bar();"),
+            EditResult::UnclearIndentation { line: 2 }
         );
     }
 
