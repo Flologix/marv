@@ -68,7 +68,9 @@
 //!   25-minute build awaited with the default 300 s waits. A step with a call that waits or looks at something that
 //!   changes by itself ([`waits`]) is left out of the cycle check, always runs, and is judged by its result: from the
 //!   [`POLL_HINT_AT`]th identical look the model is pointed to the wait tool, and only [`WAIT_REPEATS`] (20) identical
-//!   results in a row are escalated, like a loop of reads.
+//!   results in a row are escalated, like a loop of reads. A command that fails until something is done (`gh pr checks`
+//!   exits 8 while they're pending), tried again after a `sleep`, was refused on its 3rd try: with a wait between the
+//!   tries [`FailureLoopState`] allows [`WAIT_REPEATS`] too.
 //! - **Counts in the notes are real** (marv-rs): [`ToolLoopState::times`] counts one call's own repeats; the length of
 //!   the history (which the note used) also counted the other steps in it.
 //!
@@ -499,6 +501,8 @@ struct Failures {
     signature: String,
     shown: String,
     count: usize,
+    /// Those since something last waited.
+    quick: usize,
 }
 
 /// Failing bash commands since the last call that may have changed things (see the module notes).
@@ -523,6 +527,10 @@ impl FailureLoopState {
         if result.lines().map(str::trim).all(|l| l.is_empty() || l.starts_with("Marv:")) {
             return;
         }
+        // Time passed: what failed may be ready now (`gh pr checks` until they're done, `curl` of a server that starts).
+        if waits(name, arguments) {
+            self.failures.values_mut().for_each(|f| f.quick = 0);
+        }
         match failure_signature(result) {
             // A success that may have changed things (`npm install`) gives every command a fresh start; a probe
             // that only reads (`echo test`, `whoami`) changes nothing.
@@ -533,17 +541,22 @@ impl FailureLoopState {
                 self.failures.remove(&key);
             }
             Some((signature, shown)) => {
-                let count = self.failures.get(&key).filter(|f| f.signature == signature).map_or(0, |f| f.count);
-                self.failures.insert(key, Failures { signature, shown, count: count + 1 });
+                let before = self.failures.get(&key).filter(|f| f.signature == signature);
+                let (count, quick) = before.map_or((1, 1), |f| (f.count + 1, f.quick + 1));
+                self.failures.insert(key, Failures { signature, shown, count, quick });
             }
         }
     }
 
     /// For a call that would be another try of a command that already failed the same way [`FAILURE_REPEATS`]
-    /// times: how many times, and the line its failure showed.
+    /// times: how many times, and the line its failure showed. With a wait before each try it's a poll: a loop only
+    /// after [`WAIT_REPEATS`].
     pub fn repeated(&self, name: &str, arguments: &str) -> Option<(usize, String)> {
         let key = command_call_key(name, arguments)?;
-        self.failures.get(&key).filter(|f| f.count >= FAILURE_REPEATS).map(|f| (f.count, f.shown.clone()))
+        self.failures
+            .get(&key)
+            .filter(|f| f.quick >= FAILURE_REPEATS || f.count >= WAIT_REPEATS)
+            .map(|f| (f.count, f.shown.clone()))
     }
 }
 

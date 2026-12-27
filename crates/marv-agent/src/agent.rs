@@ -5638,6 +5638,31 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_check_that_fails_until_its_done_can_be_polled_with_a_sleep() {
+        // `gh pr checks` exits 8 while checks are pending: the third look was refused, the fifth ended the run.
+        const PENDING: &str = "build\tpending\t0\thttps://github.com/x/y/runs/1\n\n[exit code 8]";
+        let apart = |i: usize| bash_call(&format!("c{i}"), if i.is_multiple_of(2) { "sleep 60" } else { "gh pr checks 12" });
+        let joined = |i: usize| bash_call(&format!("c{i}"), "sleep 60 && gh pr checks 12");
+        for calls in [(0..24).map(apart).collect::<Vec<_>>(), (0..12).map(joined).collect()] {
+            let last = calls.len() - 1;
+            let checks = move |c: &ToolCall, n: usize| match n {
+                _ if !c.arguments.contains("gh") => "(no output)\n\n[exit code 0]".into(),
+                n if n == last => "build\tpass\n\n[exit code 0]".into(),
+                _ => PENDING.into(),
+            };
+            let (events, texts) = answered(calls, None, checks).await;
+            assert!(tool_loops(&events).is_empty());
+            assert_eq!(texts.last().map(String::as_str), Some("build\tpass\n\n[exit code 0]"));
+        }
+        // One that never passes ends, and without a wait in between it's refused as before.
+        let (events, _) = answered((0..60).map(joined).collect(), None, |_, _| PENDING.into()).await;
+        assert_eq!(end(&events), Some(StopReason::Loop));
+        let quick = |i: usize| bash_call(&format!("c{i}"), "gh pr checks 12");
+        let (events, _) = answered((0..60).map(quick).collect(), None, |_, _| PENDING.into()).await;
+        assert_eq!((tool_loops(&events), end(&events)), (vec![true, true, false], Some(StopReason::Loop)));
+    }
+
     // Issue #81: a clone that can't work without network, re-sent with another tail each time.
     fn bash_call(id: &str, command: &str) -> ToolCall {
         ToolCall { id: id.into(), name: "bash".into(), arguments: serde_json::json!({ "command": command }).to_string() }
