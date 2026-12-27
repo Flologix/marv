@@ -210,7 +210,7 @@ pub use crate::announce::{
 };
 pub use crate::claims::{UNCHECKED_CLAIM_NOTE, claims_a_passing_check};
 use crate::repetition::{
-    FailureLoopState, LoopVerdict, ReadPages, RepeatState, ToolCallKey, ToolLoopState, detect_text_repetition,
+    FailureLoopState, LoopVerdict, ReadPages, RepeatState, ToolCallKey, ToolLoopState, detect_text_repetition, failed_unchanged,
     failing_command_note, make_tool_key, only_reads, read_on_note, tool_loop_detected, with_offset,
 };
 pub use crate::send_now::{SendNow, at_step_boundary};
@@ -1412,15 +1412,16 @@ impl LoopState {
 
     /// Appends a call's result (in call order) and remembers it for tool-loop detection.
     fn answer(&mut self, call: &ToolCall, text: &str) {
-        self.answer_with(call, text, "");
+        self.answer_with(call, text, "", true);
     }
 
     /// [`Self::answer`], with `footer` (the time left) after the text in the history only: the loop guards compare
     /// the tool's own text, which a ticking clock would make look new every time.
-    fn answer_with(&mut self, call: &ToolCall, text: &str, footer: &str) {
+    /// `unchanged`: the call changed nothing for certain ([`failed_unchanged`]).
+    fn answer_with(&mut self, call: &ToolCall, text: &str, footer: &str, unchanged: bool) {
         self.push_result(call, &format!("{text}{footer}"));
         self.last_result.insert(Self::call_key(call), result_hash(text));
-        self.failures.record(&call.name, &call.arguments, text);
+        self.failures.record(&call.name, &call.arguments, text, unchanged);
         self.in_flight.answered += 1;
     }
 
@@ -2112,11 +2113,9 @@ impl LoopState {
                     self.invalid.insert(Self::call_key(&call), reason.clone());
                 }
                 let ran = run.result.summary.as_deref() != Some("not run") && !run.declined;
-                let repeat = if ran && run.invalid.is_none() {
-                    self.repeats.record(&call.name, &call.arguments, &run.result.output)
-                } else {
-                    None
-                };
+                let unchanged = failed_unchanged(&call.name, run.invalid.is_some(), run.result.is_error, &run.changed);
+                let repeat =
+                    if ran { self.repeats.record(&call.name, &call.arguments, &run.result.output, unchanged) } else { None };
                 // Progress for the tool-loop guard: a call that ran and succeeded (not a guard's "not run" note), and
                 // that didn't only return what it had returned before.
                 if run.invalid.is_none()
@@ -2141,7 +2140,7 @@ impl LoopState {
                 let footer = time_left_note(self.options.deadline);
                 // After the tool's own text, in the history only (like the footer): the guards compare that text.
                 let note = repeat.as_ref().map(|note| format!("\n\n{note}")).unwrap_or_default();
-                self.answer_with(&call, &run.result.output, &format!("{note}{footer}"));
+                self.answer_with(&call, &run.result.output, &format!("{note}{footer}"), unchanged);
                 if let Some(text) = repeat {
                     tools.repeated += 1;
                     self.emit(LoopEvent::Note { kind: NoteKind::ToolLoop, text });
@@ -2232,7 +2231,7 @@ impl LoopState {
             self.finish(StopReason::Loop);
         } else {
             // A step that only repeated earlier results. The calls ran (each result says it's the same again), and
-            // they only read, so it's escalated like a loop of reads.
+            // changed nothing, so it's escalated like a loop of reads.
             if tools.repeated > 0 && tools.repeated == tools.runs.len() {
                 let verdict = self.tool_loop.escalate_read_only();
                 self.emit(LoopEvent::ToolLoop { continued: verdict != LoopVerdict::Stop });
@@ -5219,6 +5218,86 @@ mod tests {
         assert!(tool_loops(&events).is_empty());
         assert!(texts[22].contains("Marv: this is the 12th time"), "{}", texts[22]);
         assert_eq!(end(&events), Some(StopReason::End));
+    }
+
+    /// `edit_file` fails until `a.rs` was read since the runner started (never, when `never`); anything else is fine.
+    fn editing(never: bool) -> (Arc<AtomicUsize>, FakeRunner) {
+        let (edits, read) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let count = edits.clone();
+        let run: RunFn = Arc::new(move |c, _| {
+            let mut run = ok("ok", c.id.clone());
+            match c.name.as_str() {
+                "read_file" => _ = read.fetch_add(1, Ordering::SeqCst),
+                "edit_file" => {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    if never || read.load(Ordering::SeqCst) == 0 {
+                        run.result = ToolResult { output: "Can't edit a.rs".into(), summary: None, is_error: true };
+                    } else {
+                        run.changed = vec!["a.rs".into()];
+                    }
+                }
+                "bash" => run.result.output = "fn a() {}\n\n[exit code 0]".into(),
+                _ => {}
+            }
+            Box::pin(async move { Ok(run) })
+        });
+        (edits, FakeRunner { run, parallel: |_| false })
+    }
+    fn edit_call(i: usize) -> ToolCall {
+        ToolCall {
+            id: format!("e{i}"),
+            name: "edit_file".into(),
+            arguments: r#"{"path":"a.rs","old_string":"x","new_string":"y"}"#.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_same_failing_edit_is_told_then_gets_a_final_turn_then_ends_the_run() {
+        for between in [false, true] {
+            // Alone, and with the same read before each try.
+            let step = |i: usize| {
+                let read = read_call(&format!("r{i}"), "a.rs", serde_json::json!({}));
+                if between { vec![use_tools(&[read]), use_tools(&[edit_call(i)])] } else { vec![use_tools(&[edit_call(i)])] }
+            };
+            let (edits, runner) = editing(true);
+            let history = history(vec![user("go")]);
+            let script = Arc::new(ScriptedProvider::new((0..20).flat_map(step).collect()));
+            let events = collect(options(script, &history, runner)).await;
+            assert_eq!(end(&events), Some(StopReason::Loop), "{between}");
+            assert_eq!(tool_loops(&events), [true, true, true, true, true, true, false]);
+            assert!(edits.load(Ordering::SeqCst) <= 9);
+            let told = notes(&events, NoteKind::ToolLoop);
+            assert_eq!(told[0], crate::repetition::same_failure_note(3));
+            assert!(told.iter().any(|n| n == REPEATS_FINAL_NOTE));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_edit_refused_until_the_file_was_read_goes_through_with_no_note() {
+        let (edits, runner) = editing(false);
+        let read = read_call("r", "a.rs", serde_json::json!({}));
+        let script = vec![
+            use_tools(&[edit_call(1)]),
+            use_tools(&[edit_call(2)]),
+            use_tools(&[read]),
+            use_tools(&[edit_call(3)]),
+            say("Done."),
+        ];
+        let events = collect(options(Arc::new(ScriptedProvider::new(script)), &history(vec![user("go")]), runner)).await;
+        assert!(tool_loops(&events).is_empty() && notes(&events, NoteKind::ToolLoop).is_empty());
+        assert_eq!(edits.load(Ordering::SeqCst), 3);
+        assert_eq!(end(&events), Some(StopReason::End));
+    }
+
+    #[tokio::test]
+    async fn the_same_read_only_command_is_told_and_then_stopped() {
+        let cat = |i: usize| use_tools(&[bash_call(&format!("c{i}"), "cat src/a.rs")]);
+        let history = history(vec![user("go")]);
+        let script = Arc::new(ScriptedProvider::new((0..20).map(cat).collect()));
+        let events = collect(options(script, &history, editing(false).1)).await;
+        assert_eq!(tool_loops(&events), [true, true, true, true, true, true, false]);
+        assert_eq!(end(&events), Some(StopReason::Loop));
+        assert!(tool_texts(&history)[3].contains("the 4th time"));
     }
 
     #[tokio::test]

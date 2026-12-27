@@ -46,6 +46,13 @@
 //!   [`same_result_note`]; a step whose calls are all repeats goes through [`ToolLoopState::escalate_read_only`]. It
 //!   judges results, so the call is always run: one that returns something new is never held up. Only the last
 //!   [`REPEAT_WINDOW`] calls count, so a file read again now and then over a long exploration isn't a loop.
+//! - **Failing edits and repeated read-only commands** (marv-rs): the tools in [`WRITE_TOOLS`] reset the cycle check
+//!   because a re-read after a change is legitimate, but the reset never asked whether anything changed. The same
+//!   `edit_file` whose `old_string` isn't there, or the same `cat`, could be sent for good, and a failing edit between
+//!   two failing test runs also reset #81's count. Now an edit that failed and changed nothing resets neither
+//!   [`FailureLoopState`] nor [`RepeatState`], and [`RepeatState`] counts it: the same call failing the same way
+//!   [`EDIT_FAILURE_REPEATS`] (3) times gets [`same_failure_note`]. It still runs (an edit refused as "not read yet"
+//!   works after a read). A read-only command counts like a read, unless it waits ([`waits`]).
 //! - **Counts in the notes are real** (marv-rs): [`ToolLoopState::times`] counts one call's own repeats; the length of
 //!   the history (which the note used) also counted the other steps in it.
 //!
@@ -62,7 +69,7 @@ pub const MIN_SENTENCE_CHARS: usize = 20;
 /// Steps of tool calls remembered.
 pub const TOOL_HISTORY: usize = 8;
 /// Tools whose use resets the tool-loop history.
-pub const WRITE_TOOLS: [&str; 3] = ["edit_file", "write_file", "bash"];
+pub const WRITE_TOOLS: [&str; 5] = ["edit_file", "write_file", "apply_patch", "notebook_edit", "bash"];
 
 /// Splits text into sentence-like units: on `. ! ?` followed by whitespace or the end, and on newlines.
 pub fn split_sentences(text: &str) -> Vec<String> {
@@ -416,9 +423,10 @@ pub struct FailureLoopState {
 impl FailureLoopState {
     /// Notes a call's result: a call that may change things (an edit, a subagent, `process`) forgets everything; a bash command's failure counts (the same signature as
     /// last time: one more; another: the first), its success forgets it.
-    pub fn record(&mut self, name: &str, arguments: &str, result: &str) {
+    /// `unchanged`: the call failed before it changed anything ([`failed_unchanged`]).
+    pub fn record(&mut self, name: &str, arguments: &str, result: &str, unchanged: bool) {
         if name != "bash" {
-            if !READ_ONLY_TOOLS.contains(&name) {
+            if !READ_ONLY_TOOLS.contains(&name) && !unchanged {
                 self.failures.clear();
             }
             return;
@@ -470,6 +478,30 @@ pub fn same_result_note(times: usize) -> String {
     )
 }
 
+/// An edit that failed the same way this many times, with nothing changed in between, is repeating itself.
+pub const EDIT_FAILURE_REPEATS: usize = 3;
+
+/// What the result of an edit that keeps failing the same way ends with.
+pub fn same_failure_note(times: usize) -> String {
+    format!(
+        "Marv: this exact call has now failed {times} times the same way, with nothing changed in between, so sending it again will fail too. Read the lines you mean to change again and correct the call, or change the file another way."
+    )
+}
+
+/// Whether a call that failed changed nothing for certain: it was refused before it ran (`invalid`), or an edit failed
+/// and names no file it changed (a patch can stop part-way). Of any other tool's failure that can't be told.
+pub fn failed_unchanged(name: &str, invalid: bool, is_error: bool, changed: &[String]) -> bool {
+    invalid || (is_error && changed.is_empty() && name != "bash" && WRITE_TOOLS.contains(&name))
+}
+
+/// Whether a call spends time waiting: what it returns may change with time alone.
+pub fn waits(name: &str, arguments: &str) -> bool {
+    name == "bash"
+        && command_of(arguments).is_some_and(|c| {
+            c.split(|ch: char| ch.is_whitespace() || ";&|()".contains(ch)).any(|word| word == "sleep" || word == "wait")
+        })
+}
+
 /// One call's results: what it returned last, and when (in calls) it returned that.
 #[derive(Debug, Clone, PartialEq)]
 struct Seen {
@@ -486,12 +518,24 @@ pub struct RepeatState {
 
 impl RepeatState {
     /// Notes a call that ran and its result (the tool's own text). The note for the model when it's repeating itself.
-    pub fn record(&mut self, name: &str, arguments: &str, output: &str) -> Option<String> {
+    /// `unchanged`: it failed before it changed anything ([`failed_unchanged`]).
+    pub fn record(&mut self, name: &str, arguments: &str, output: &str, unchanged: bool) -> Option<String> {
         self.calls += 1;
-        if !READ_ONLY_TOOLS.contains(&name) {
-            if may_have_changed(name, arguments, output) {
+        if unchanged {
+            // Other tools' refusals are left to the cycle check, which these reset.
+            if !WRITE_TOOLS.contains(&name) {
+                return None;
+            }
+            let times = self.count(name, arguments, output);
+            return (times >= EDIT_FAILURE_REPEATS).then(|| same_failure_note(times));
+        }
+        if !reads(name, arguments) {
+            if may_have_changed(name, output) {
                 self.seen.clear();
             }
+            return None;
+        }
+        if waits(name, arguments) {
             return None;
         }
         let times = self.count(name, arguments, output);
@@ -516,15 +560,17 @@ impl RepeatState {
     }
 }
 
-/// Whether a call that ran, none of [`READ_ONLY_TOOLS`], may have changed what a read returns. Not a command that only
-/// reads or that failed, nor the `test` tool: calling those a change would hide a loop with one of them in it, and if
+/// Whether a call only reads: one of [`READ_ONLY_TOOLS`], or a command that does.
+fn reads(name: &str, arguments: &str) -> bool {
+    READ_ONLY_TOOLS.contains(&name)
+        || (name == "bash" && command_of(arguments).is_some_and(|c| marv_core::command::is_read_only_command(&c)))
+}
+
+/// Whether a call that ran and doesn't only read may have changed what a read returns. Not a command that failed, nor the `test` tool: calling those a change would hide a loop with one of them in it, and if
 /// one did change something, the next read's result differs and its count starts over anyway.
-fn may_have_changed(name: &str, arguments: &str, output: &str) -> bool {
+fn may_have_changed(name: &str, output: &str) -> bool {
     match name {
-        "bash" => {
-            failure_signature(output).is_none()
-                && !command_of(arguments).is_some_and(|c| marv_core::command::is_read_only_command(&c))
-        }
+        "bash" => failure_signature(output).is_none(),
         "test" => false,
         _ => true,
     }
@@ -579,9 +625,7 @@ impl ReadPages {
             }
             return;
         }
-        let reads = READ_ONLY_TOOLS.contains(&name)
-            || (name == "bash" && command_of(arguments).is_some_and(|c| marv_core::command::is_read_only_command(&c)));
-        if !reads {
+        if !reads(name, arguments) {
             self.next.clear();
         }
     }
@@ -863,11 +907,11 @@ mod tests {
     #[test]
     fn the_same_failure_twice_makes_the_next_try_a_loop_whatever_its_tail() {
         let mut state = FailureLoopState::default();
-        state.record("bash", &bash("git clone https://github.com/Flologix/marv 2>&1 | tail -2"), OFFLINE);
+        state.record("bash", &bash("git clone https://github.com/Flologix/marv 2>&1 | tail -2"), OFFLINE, false);
         assert!(state.repeated("bash", &bash("git clone https://github.com/Flologix/marv")).is_none());
         // A probe in between neither counts nor resets.
-        state.record("bash", &bash("echo test"), "test\n\n[exit code 0]");
-        state.record("bash", &bash("git clone https://github.com/Flologix/marv && du -sh marv"), OFFLINE);
+        state.record("bash", &bash("echo test"), "test\n\n[exit code 0]", false);
+        state.record("bash", &bash("git clone https://github.com/Flologix/marv && du -sh marv"), OFFLINE, false);
         let (count, shown) = state.repeated("bash", &bash("git clone https://github.com/Flologix/marv || true")).unwrap();
         assert_eq!(count, 2);
         assert!(shown.contains("Could not resolve host"));
@@ -886,22 +930,22 @@ mod tests {
         let failing = "error[E0308]: mismatched types\n\n[exit code 101]";
         let twice = || {
             let mut state = FailureLoopState::default();
-            state.record("bash", &test, failing);
-            state.record("bash", &test, failing);
+            state.record("bash", &test, failing, false);
+            state.record("bash", &test, failing, false);
             assert!(state.repeated("bash", &test).is_some());
             state
         };
         // Re-running the tests after an edit is never a loop.
         let mut edited = twice();
-        edited.record("edit_file", r#"{"path": "src/a.rs"}"#, "Edited src/a.rs");
+        edited.record("edit_file", r#"{"path": "src/a.rs"}"#, "Edited src/a.rs", false);
         assert!(edited.repeated("bash", &test).is_none());
         let mut passed = twice();
-        passed.record("bash", &test, "test result: ok\n\n[exit code 0]");
+        passed.record("bash", &test, "test result: ok\n\n[exit code 0]", false);
         assert!(passed.repeated("bash", &test).is_none());
         let mut other = twice();
-        other.record("bash", &test, "error[E0425]: cannot find value\n\n[exit code 101]");
+        other.record("bash", &test, "error[E0425]: cannot find value\n\n[exit code 101]", false);
         assert!(other.repeated("bash", &test).is_none());
-        other.record("bash", &test, "error[E0425]: cannot find value\n\n[exit code 101]");
+        other.record("bash", &test, "error[E0425]: cannot find value\n\n[exit code 101]", false);
         assert!(other.repeated("bash", &test).is_some());
     }
 
@@ -912,7 +956,7 @@ mod tests {
         let mut state = FailureLoopState::default();
         let grep = bash("grep -i error app.log");
         for _ in 0..4 {
-            state.record("bash", &grep, "error: disk full at 10:42\nerror: retrying\n\n[exit code 0]");
+            state.record("bash", &grep, "error: disk full at 10:42\nerror: retrying\n\n[exit code 0]", false);
         }
         assert!(state.repeated("bash", &grep).is_none());
         assert!(failure_signature("fatal: something\n\n[exit code 0]").is_none());
@@ -925,8 +969,8 @@ mod tests {
         );
         let mut state = FailureLoopState::default();
         let clone = bash("git clone https://github.com/x/y || true");
-        state.record("bash", &clone, &hidden);
-        state.record("bash", &clone, &hidden);
+        state.record("bash", &clone, &hidden, false);
+        state.record("bash", &clone, &hidden, false);
         assert!(state.repeated("bash", &bash("git clone https://github.com/x/y")).is_some());
     }
 
@@ -936,31 +980,31 @@ mod tests {
         let failing = "error: 3 tests failed\n\n[exit code 1]";
         let twice = || {
             let mut state = FailureLoopState::default();
-            state.record("bash", &test, failing);
-            state.record("bash", &test, failing);
+            state.record("bash", &test, failing, false);
+            state.record("bash", &test, failing, false);
             state
         };
         let mut probed = twice();
-        probed.record("bash", &bash("echo test"), "test\n\n[exit code 0]");
-        probed.record("bash", &bash("whoami"), "me\n\n[exit code 0]");
+        probed.record("bash", &bash("echo test"), "test\n\n[exit code 0]", false);
+        probed.record("bash", &bash("whoami"), "me\n\n[exit code 0]", false);
         assert!(probed.repeated("bash", &test).is_some());
         let mut installed = twice();
-        installed.record("bash", &bash("npm install"), "added 3 packages\n\n[exit code 0]");
+        installed.record("bash", &bash("npm install"), "added 3 packages\n\n[exit code 0]", false);
         assert!(installed.repeated("bash", &test).is_none());
         // So does any tool that may change things, like a subagent that fixed the code or a server started for the
         // tests; a read doesn't.
         for tool in ["agent", "process", "mcp_call"] {
             let mut other = twice();
-            other.record(tool, r#"{"prompt": "fix the tests"}"#, "Done: fixed src/a.rs");
+            other.record(tool, r#"{"prompt": "fix the tests"}"#, "Done: fixed src/a.rs", false);
             assert!(other.repeated("bash", &test).is_none(), "{tool}");
         }
         let mut read = twice();
-        read.record("read_file", r#"{"path": "src/a.rs"}"#, "fn a() {}");
-        read.record("grep", r#"{"pattern": "a"}"#, "src/a.rs:1: fn a() {}");
+        read.record("read_file", r#"{"path": "src/a.rs"}"#, "fn a() {}", false);
+        read.record("grep", r#"{"pattern": "a"}"#, "src/a.rs:1: fn a() {}", false);
         assert!(read.repeated("bash", &test).is_some());
         // A failed install changed nothing that counts.
         let mut failed = twice();
-        failed.record("bash", &bash("npm install"), "npm ERR! network\n\n[exit code 1]");
+        failed.record("bash", &bash("npm install"), "npm ERR! network\n\n[exit code 1]", false);
         assert!(failed.repeated("bash", &test).is_some());
     }
 
@@ -969,26 +1013,68 @@ mod tests {
         let mut state = RepeatState::default();
         let (a, b) = (r#"{"path": "a"}"#, r#"{"path": "b"}"#);
         for _ in 0..3 {
-            assert_eq!(state.record("read_file", a, "A"), None);
-            assert_eq!(state.record("read_file", b, "B"), None);
+            assert_eq!(state.record("read_file", a, "A", false), None);
+            assert_eq!(state.record("read_file", b, "B", false), None);
             // Neither a command that only reads nor one that failed hides it.
-            assert_eq!(state.record("bash", &bash("ls"), "a b\n\n[exit code 0]"), None);
-            assert_eq!(state.record("bash", &bash("make"), "error: x\n\n[exit code 2]"), None);
+            assert_eq!(state.record("bash", &bash("ls"), "a b\n\n[exit code 0]", false), None);
+            assert_eq!(state.record("bash", &bash("make"), "error: x\n\n[exit code 2]", false), None);
         }
-        assert_eq!(state.record("read_file", a, "A"), Some(same_result_note(4)));
+        assert_eq!(state.record("read_file", a, "A", false), Some(same_result_note(4)));
         // Another result starts over; so does a change.
-        assert_eq!(state.record("read_file", a, "A2"), None);
-        assert_eq!(state.record("edit_file", a, "Edited a"), None);
-        assert_eq!(state.record("read_file", b, "B"), None);
+        assert_eq!(state.record("read_file", a, "A2", false), None);
+        assert_eq!(state.record("edit_file", a, "Edited a", false), None);
+        assert_eq!(state.record("read_file", b, "B", false), None);
+    }
+
+    #[test]
+    fn an_edit_failing_the_same_way_a_third_time_is_a_repeat_and_resets_nothing() {
+        let mut state = RepeatState::default();
+        let edit = r#"{"path": "a", "old_string": "x", "new_string": "y"}"#;
+        assert_eq!(state.record("edit_file", edit, "old_string was not found", true), None);
+        assert_eq!(state.record("edit_file", edit, "old_string was not found", true), None);
+        assert_eq!(state.record("edit_file", edit, "old_string was not found", true), Some(same_failure_note(3)));
+        // Another error is news, and a change (here a patch that stopped part-way) starts over.
+        assert_eq!(state.record("edit_file", edit, "a wasn't read yet", true), None);
+        assert_eq!(state.record("edit_file", edit, "a wasn't read yet", true), None);
+        assert!(!failed_unchanged("apply_patch", false, true, &["b".into()]));
+        assert_eq!(state.record("apply_patch", "{}", "The patch stopped part-way.", false), None);
+        assert_eq!(state.record("edit_file", edit, "a wasn't read yet", true), None);
+        // A failed subagent may have changed something; a refused call never ran.
+        assert!(!failed_unchanged("agent", false, true, &[]) && !failed_unchanged("bash", false, true, &[]));
+        assert!(failed_unchanged("agent", true, true, &[]) && failed_unchanged("write_file", false, true, &[]));
+    }
+
+    #[test]
+    fn a_failing_edit_between_failing_test_runs_doesnt_reset_their_count() {
+        let mut state = FailureLoopState::default();
+        let failing = "error[E0308]: mismatched types\n\n[exit code 101]";
+        for _ in 0..2 {
+            state.record("bash", &bash("cargo test"), failing, false);
+            state.record("edit_file", r#"{"path": "a"}"#, "old_string was not found", true);
+        }
+        assert!(state.repeated("bash", &bash("cargo test")).is_some());
+    }
+
+    #[test]
+    fn a_read_only_command_repeats_like_a_read_unless_it_waits() {
+        let mut state = RepeatState::default();
+        let mut times = |command: &str| {
+            state.clear();
+            (0..4).filter_map(|_| state.record("bash", &bash(command), "same\n\n[exit code 0]", false)).count()
+        };
+        assert_eq!(times("cat src/a.rs"), 1);
+        assert_eq!(times("sed -n '1,80p' src/a.rs"), 1);
+        assert_eq!(times("sleep 30; tail -3 build.log"), 0);
+        assert_eq!(times("cargo test"), 0);
     }
 
     #[test]
     fn a_file_read_again_now_and_then_over_a_long_exploration_is_not_a_repeat() {
         let mut state = RepeatState::default();
         for i in 0..200 {
-            assert_eq!(state.record("read_file", &format!(r#"{{"path": "f{i}"}}"#), "text"), None);
+            assert_eq!(state.record("read_file", &format!(r#"{{"path": "f{i}"}}"#), "text", false), None);
             if i % 25 == 0 {
-                assert_eq!(state.record("read_file", r#"{"path": "README.md"}"#, "readme"), None);
+                assert_eq!(state.record("read_file", r#"{"path": "README.md"}"#, "readme", false), None);
             }
         }
     }
