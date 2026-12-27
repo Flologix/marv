@@ -54,6 +54,8 @@ const NESTED: [&str; 6] = [TOOL_CALL, FUNCTION, "<parameter=", "<arg_key>", "<ar
 
 /// The longest tool name, argument name or harmony header looked for.
 const MAX_NAME: usize = 200;
+/// The most whitespace between two parts of a call, or after it.
+const MAX_BLANK: usize = 1024;
 /// Held text is looked at again when it has doubled, from this size on (so a long file costs one pass, not one a chunk).
 const FIRST_LOOK: usize = 32;
 
@@ -401,7 +403,7 @@ impl<'a> Parser<'a> {
             self.bare()?;
         }
         loop {
-            self.blank();
+            self.blank()?;
             if self.rest().is_empty() && (!self.calls.is_empty()) {
                 return if self.ended { Ok(()) } else { Err(Stop::Partial) };
             }
@@ -416,13 +418,16 @@ impl<'a> Parser<'a> {
         &self.text[self.at..]
     }
 
-    fn blank(&mut self) {
+    /// Skips whitespace. A flood of it is no call: it goes on as text, where the degenerate guard sees it.
+    fn blank(&mut self) -> Parsed<()> {
+        let start = self.at;
         self.at = self.text.len() - self.rest().trim_start().len();
+        if self.at - start > MAX_BLANK { Err(Stop::No) } else { Ok(()) }
     }
 
     /// Skips whitespace, then `token` if it's next.
     fn maybe(&mut self, token: &str) -> Parsed<bool> {
-        self.blank();
+        self.blank()?;
         if self.rest().starts_with(token) {
             self.at += token.len();
             return Ok(true);
@@ -472,7 +477,7 @@ impl<'a> Parser<'a> {
 
     /// The arguments, a JSON object kept as the model wrote it.
     fn arguments(&mut self) -> Parsed<String> {
-        self.blank();
+        self.blank()?;
         object(self.json()?)
     }
 
@@ -507,7 +512,7 @@ impl<'a> Parser<'a> {
     fn block(&mut self) -> Parsed<()> {
         let start = self.at;
         if self.maybe(TOOL_CALL)? {
-            self.blank();
+            self.blank()?;
             return match self.rest().chars().next() {
                 None => Err(Stop::Partial),
                 Some('{') => {

@@ -1389,3 +1389,23 @@ async fn a_drop_inside_a_written_calls_marker_starts_over() {
         }
     }
 }
+
+/// #96: a flood of blank lines after a written call, or inside its opening tag, is caught like any other. The call was
+/// held back until its end, so the guard never saw them and the model wrote newlines up to its length limit.
+#[tokio::test]
+async fn a_newline_flood_around_a_written_call_is_degenerate() {
+    for start in [WRITTEN, "<tool_call>"] {
+        let server = FakeServer::start(counting(move |n| match n {
+            1 => {
+                let mut events = vec![delta(start)];
+                events.extend((0..400).map(|_| delta(&"\n".repeat(100))));
+                Reply::sse(&[events, vec![stop(), done()]].concat())
+            }
+            _ => Reply::sse(&[delta(WRITTEN), stop(), done()]),
+        }))
+        .await;
+        let events = collect(provider(&v1(&server), None).stream(&hi(), may_call())).await;
+        assert_eq!(server.requests().len(), 2, "asked again");
+        assert_eq!(calls_in(&events).len(), 1);
+    }
+}
