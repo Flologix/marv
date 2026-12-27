@@ -34,7 +34,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -1001,6 +1001,9 @@ struct State {
     /// Snapshots, numbered; `written` is the last one on disk, per session file: a write that lost the race to a newer
     /// one of the same file is skipped.
     save_seq: u64,
+    /// The newest snapshot on its way to disk, per session file: a background write whose turn comes later leaves it to
+    /// that one.
+    queued: HashMap<String, Arc<AtomicU64>>,
     /// Keeps other Marvs out of this conversation's file.
     file_lock: crate::session_lock::SessionLock,
     /// A save failed: the person was told, once.
@@ -1637,6 +1640,7 @@ impl MarvSession {
             radio_turn: RadioTurnFacts::default(),
             turn_open: None,
             save_seq: 0,
+            queued: HashMap::new(),
             file_lock: Default::default(),
             save_failed: Arc::default(),
             written: Arc::default(),
@@ -4512,19 +4516,49 @@ impl MarvSession {
             return Ok(());
         };
         let transcript = self.transcript();
-        let (saved, seq, written) = {
-            let mut s = self.state();
-            let saved = self.snapshot(&mut s, transcript);
-            s.save_seq += 1;
-            let _ = s.file_lock.hold(&store.file(&self.inner.init.root, &saved.id));
-            (saved, s.save_seq, s.written.clone())
-        };
-        let mut written = written.lock().await;
-        if written.get(&saved.id).is_none_or(|last| seq > *last) {
-            store.save(&saved).await?;
-            written.insert(saved.id.clone(), seq);
-        }
+        let write = self.queue_write(&mut self.state(), store, transcript, true);
+        // On its own task: older writes leave the file to this one, so it must land even if the caller stops waiting.
+        tokio::spawn(write).await.map_err(std::io::Error::other)??;
         Ok(())
+    }
+
+    /// Takes the snapshot now; the future writes it. An older snapshot never lands after a newer one (saves overlap,
+    /// #202: mid-turn ones). `always`: it's written even with a newer one on its way, so its caller knows that what it
+    /// saw is on disk; otherwise it isn't, or a disk slower than the turn would write each of them in full.
+    fn queue_write(
+        &self,
+        s: &mut State,
+        store: Arc<SessionStore>,
+        transcript: Option<Vec<Message>>,
+        always: bool,
+    ) -> impl Future<Output = std::io::Result<()>> + Send + 'static {
+        let saved = self.snapshot(s, transcript);
+        s.save_seq += 1;
+        // From its second save on (there's no file before the first); a conversation left for a new id lets its lock go.
+        let _ = s.file_lock.hold(&store.file(&self.inner.init.root, &saved.id));
+        let (seq, written) = (s.save_seq, s.written.clone());
+        let newest = s.queued.entry(saved.id.clone()).or_default().clone();
+        newest.store(seq, Ordering::SeqCst);
+        async move {
+            let mut written = written.lock().await;
+            let newer = !always && newest.load(Ordering::SeqCst) > seq;
+            if !newer && written.get(&saved.id).is_none_or(|last| seq > *last) {
+                let id = saved.id.clone();
+                store.save_owned(saved).await?;
+                written.insert(id, seq);
+            }
+            Ok(())
+        }
+    }
+
+    /// Said once: a full disk fails every save, and the person believed the conversation was kept.
+    fn save_failure(&self, s: &State) -> impl Fn(std::io::Error) + Send + 'static {
+        let (warn, failed) = (self.inner.init.on_warning.clone(), s.save_failed.clone());
+        move |e| {
+            if let Some(warn) = warn.as_ref().filter(|_| !failed.swap(true, Ordering::Relaxed)) {
+                warn(format!("This conversation couldn't be saved ({e}): /resume may not have its latest turns."));
+            }
+        }
     }
 
     /// #202: the open turn's progress (a reply, a call started or ended): saved soon.
@@ -4585,8 +4619,10 @@ impl MarvSession {
                 }
             }
         };
-        // `s.saved` keeps no conversation (nothing reads it there): cloning it doesn't copy the history again.
+        // `s.saved` keeps no conversation and only the first message of the transcript (`first_message`; nothing reads
+        // the rest there): cloning it doesn't copy them again.
         s.saved.conversation = Vec::new();
+        s.saved.transcript = Vec::new();
         let mut saved = s.saved.clone();
         saved.cut_off = cut_off;
         // #212 review: the process that saved a cut-off turn, so a resume elsewhere can tell it's still alive.
@@ -4607,10 +4643,10 @@ impl MarvSession {
         saved.taint = Some(self.inner.taint.sources());
         saved.radio_requests = (!s.radio_requests.is_empty()).then(|| s.radio_requests.clone());
         saved.rewind = (!s.rewind_points.is_empty()).then(|| s.rewind_points.clone());
-        let conversation = std::mem::take(&mut saved.conversation);
+        let (conversation, transcript) = (std::mem::take(&mut saved.conversation), std::mem::take(&mut saved.transcript));
         s.saved = saved.clone();
-        saved.conversation = conversation;
-        saved
+        s.saved.transcript = transcript.iter().find(|m| m.role == Role::User).cloned().into_iter().collect();
+        SavedSession { conversation, transcript, ..saved }
     }
 
     /// The waiting save, now: before the conversation is swapped (clear, resume), or the timer would save the new one.
@@ -4627,28 +4663,11 @@ impl MarvSession {
         let (Some(store), Ok(handle)) = (self.inner.init.sessions.clone(), tokio::runtime::Handle::try_current()) else {
             return;
         };
-        let saved = self.snapshot(s, transcript);
-        s.save_seq += 1;
-        // From its second save on (there's no file before the first); a conversation left for a new id lets its lock go.
-        let _ = s.file_lock.hold(&store.file(&self.inner.init.root, &saved.id));
-        let (seq, written) = (s.save_seq, s.written.clone());
-        let (warn, failed) = (self.inner.init.on_warning.clone(), s.save_failed.clone());
+        let (write, failed) = (self.queue_write(s, store, transcript, false), self.save_failure(s));
         s.flushing.retain(|h| !h.is_finished());
         s.flushing.push(handle.spawn(async move {
-            // Saves overlap now (#202: mid-turn ones): an older snapshot never lands after a newer one.
-            let mut written = written.lock().await;
-            if written.get(&saved.id).is_none_or(|last| seq > *last) {
-                match store.save(&saved).await {
-                    Ok(()) => {
-                        written.insert(saved.id.clone(), seq);
-                    }
-                    // Said once: a full disk fails every save, and the person believed the conversation was kept.
-                    Err(e) => {
-                        if let Some(warn) = warn.filter(|_| !failed.swap(true, Ordering::Relaxed)) {
-                            warn(format!("This conversation couldn't be saved ({e}): /resume may not have its latest turns."));
-                        }
-                    }
-                }
+            if let Err(e) = write.await {
+                failed(e);
             }
         }));
     }
@@ -4704,7 +4723,10 @@ impl MarvSession {
         if let Some(t) = timer {
             t.abort();
         }
-        let _ = self.save().await;
+        if let Err(SessionError::Io(e)) = self.save().await {
+            let failed = self.save_failure(&self.state());
+            failed(e);
+        }
         if let Some(log) = log {
             log.flush().await;
         }
@@ -8085,6 +8107,55 @@ mod turn_tests {
         assert_eq!(b.id(), id);
         drop(theirs);
         assert!(b.resume(ResumeTarget::Latest).await.unwrap().is_some());
+    }
+
+    // Each waiting save was written in full, one after the other, on a disk slower than the turn.
+    #[tokio::test]
+    async fn saves_waiting_for_the_disk_write_only_the_newest_of_each_conversation() {
+        let dirs = Dirs::new();
+        let sessions = Arc::new(SessionStore::new(&dirs.dir));
+        let session = scripted(&dirs, &Scripted::new(vec![say("One.")]), |i| i.sessions = Some(sessions.clone()));
+        collect(go(&session, "one")).await;
+        session.flush().await;
+        let (first, before) = (session.id(), sessions.writes.load(Ordering::SeqCst));
+        assert_eq!(session.first_message(), "one");
+        let count = || sessions.writes.load(Ordering::SeqCst) - before;
+
+        let written = session.state().written.clone();
+        let disk = written.lock().await;
+        for i in 0..10 {
+            session.note(Role::Assistant, &format!("note {i}"));
+            session.save_at_once();
+        }
+        // Another conversation's save, meanwhile, isn't a newer one of this.
+        {
+            let mut s = session.state();
+            s.saved = new_session(&dirs.project, "test", "test-model", 1);
+        }
+        session.save_at_once();
+        let second = session.id();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(count(), 0);
+        let writes = std::mem::take(&mut session.state().flushing);
+        drop(disk);
+        for write in writes {
+            write.await.unwrap();
+        }
+        assert_eq!(count(), 2, "one per conversation");
+        let last = |saved: SavedSession| saved.transcript.last().unwrap().text.clone();
+        assert_eq!(last(sessions.load(&dirs.project, &first).await.unwrap()), "note 9");
+        assert!(sessions.load(&dirs.project, &second).await.is_some());
+
+        // A save whose caller gives up still lands: the ones before it left the file to it.
+        let disk = written.lock().await;
+        session.note(Role::Assistant, "waiting");
+        session.save_at_once();
+        session.note(Role::Assistant, "given up");
+        let gave_up = tokio::time::timeout(std::time::Duration::from_millis(20), session.save()).await;
+        assert!(gave_up.is_err());
+        drop(disk);
+        let saved = saved_when(&sessions, &dirs, &second, |s| s.transcript.last().unwrap().text == "given up").await;
+        assert_eq!(last(saved), "given up");
     }
 
     #[tokio::test]

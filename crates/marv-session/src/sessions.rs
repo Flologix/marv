@@ -302,13 +302,21 @@ pub struct SessionStore {
     /// below this one only. A first save that landed after a test removed the store's folder made the whole tree
     /// again (`write_private` makes every missing parent), and CI's leftover-folder check failed on it.
     first_anchor: Option<PathBuf>,
+    #[cfg(test)]
+    pub(crate) writes: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl SessionStore {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         let dir = dir.into();
         let first_anchor = dir.ancestors().find(|a| !a.as_os_str().is_empty() && a.is_dir()).map(Path::to_path_buf);
-        Self { dir, made: Arc::default(), first_anchor }
+        Self {
+            dir,
+            made: Arc::default(),
+            first_anchor,
+            #[cfg(test)]
+            writes: Arc::default(),
+        }
     }
 
     fn folder(&self, root: &Path) -> PathBuf {
@@ -329,26 +337,35 @@ impl SessionStore {
     /// and no request. A chat that only ever ran turns a mesh message woke has no user message, but its history and
     /// cost are worth keeping.
     pub async fn save(&self, session: &SavedSession) -> std::io::Result<()> {
+        self.save_owned(session.clone()).await
+    }
+
+    /// [`Self::save`] without copying the session: a long one is megabytes, and a busy turn saves every
+    /// [`crate::session::SAVE_DELAY`].
+    pub async fn save_owned(&self, mut session: SavedSession) -> std::io::Result<()> {
         let had_a_turn =
             session.transcript.iter().any(|m| matches!(m.role, Role::User | Role::Assistant)) || session.totals.requests > 0;
         if !had_a_turn {
             return Ok(());
         }
         let root = PathBuf::from(&session.root);
-        let stamped = SavedSession { updated_at: crate::time::now_ms(), ..session.clone() };
-        let text = serde_json::to_string(&stamped).map_err(std::io::Error::other)?;
         let file = self.file(&root, &session.id);
+        let legacy = self.legacy_folder(&root).join(format!("{}.json", session.id));
+        session.updated_at = crate::time::now_ms();
+        let text = tokio::task::spawn_blocking(move || serde_json::to_string(&session)).await??;
+        #[cfg(test)]
+        self.writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self.made.load(std::sync::atomic::Ordering::SeqCst) {
-            write_private_under(&self.dir, &file, &text).await?;
+            write_private_under(&self.dir, &file, text).await?;
         } else {
             match &self.first_anchor {
-                Some(anchor) => write_private_under(anchor, &file, &text).await?,
-                None => write_private(&file, &text).await?,
+                Some(anchor) => write_private_under(anchor, &file, text).await?,
+                None => write_private(&file, text).await?,
             }
             self.made.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         // Saved under the old key before: it lives in the new folder from now on.
-        let _ = tokio::fs::remove_file(self.legacy_folder(&root).join(format!("{}.json", session.id))).await;
+        let _ = tokio::fs::remove_file(legacy).await;
         Ok(())
     }
 
