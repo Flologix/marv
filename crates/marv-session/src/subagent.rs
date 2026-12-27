@@ -616,7 +616,8 @@ async fn drive(
     }
     // #304: its calls go past the user's preToolUse and postToolUse hooks like the main agent's.
     runner.hooks = host.hooks.clone();
-    let provider = host.provider_for(agent_type.model.as_deref());
+    let (provider, other) = host.provider_for(agent_type).await;
+    let model = other.as_ref().map(|m| m.id.clone());
     // A long run compacts and recovers from an overflow by itself, like the main agent.
     let compactor = Arc::new(Compactor {
         provider: provider.clone(),
@@ -627,10 +628,10 @@ async fn drive(
         taint: child_taint.clone(),
         nested: runner.nested.clone(),
         cancel: ctx.cancel.clone(),
-        window: if agent_type.model.is_none() { host.window } else { None },
+        window: other.map_or(host.window, |m| m.context),
         compact_tokens: host.compact_tokens,
         on_usage: {
-            let (sink, model) = (host.sink.clone(), agent_type.model.clone());
+            let (sink, model) = (host.sink.clone(), model.clone());
             Arc::new(move |usage| sink.usage(usage, model.as_deref()))
         },
         measured: Default::default(),
@@ -669,7 +670,7 @@ async fn drive(
                 LoopEvent::Usage(usage, _) => {
                     compactor.used(&usage);
                     tally.used += usage.prompt_tokens + usage.completion_tokens;
-                    host.sink.usage(&usage, agent_type.model.as_deref());
+                    host.sink.usage(&usage, model.as_deref());
                 }
                 LoopEvent::Assistant { text } => run.text = text,
                 LoopEvent::ToolStart { call, label } => {
@@ -929,6 +930,11 @@ mod run_tests {
         fn model(&self) -> &str {
             "test-model"
         }
+        /// On Claude, as far as the shorthands go; its model is an Opus.
+        fn shorthand(&self, family: &str) -> Option<futures::future::BoxFuture<'static, Option<marv_provider::ModelInfo>>> {
+            let id = format!("claude-{family}-9");
+            (family != "opus").then(|| Box::pin(async move { Some(marv_provider::ModelInfo { id, ..Default::default() }) }) as _)
+        }
         fn make(&self, model: Option<&str>, _info: Option<&marv_provider::ModelInfo>) -> Arc<dyn Provider> {
             lock(&self.models).push(model.map(str::to_string));
             self.provider.clone()
@@ -938,6 +944,8 @@ mod run_tests {
     #[derive(Default)]
     struct Seen {
         usage: Mutex<Vec<Usage>>,
+        /// The model each request was counted under.
+        counted: Mutex<Vec<Option<String>>>,
         progress: Mutex<Vec<AgentProgress>>,
         /// (call id, event kind)
         events: Mutex<Vec<(String, String)>>,
@@ -945,7 +953,8 @@ mod run_tests {
     }
     struct Sink(Arc<Seen>);
     impl SubagentSink for Sink {
-        fn usage(&self, usage: &Usage, _model: Option<&str>) {
+        fn usage(&self, usage: &Usage, model: Option<&str>) {
+            lock(&self.0.counted).push(model.map(str::to_string));
             lock(&self.0.usage).push(*usage);
         }
         fn progress(&self, _call_id: &str, progress: AgentProgress) {
@@ -1383,6 +1392,26 @@ mod run_tests {
         let ctx = ctx_with(host, &Asker::yes(), &f.root.0);
         run(agent_call(serde_json::json!({"type": "fast", "description": "x", "prompt": "p"}), "a1"), &ctx).await;
         assert_eq!(*lock(&seen.models), [Some("small-model".to_string())]);
+    }
+
+    // Claude Code's `model: haiku` was dropped: the subagent ran on the session's model, on Claude too.
+    #[tokio::test]
+    async fn a_claude_code_shorthand_is_resolved_and_counted_under_its_model() {
+        let f = Fixture::new();
+        let typed = |name: &str| {
+            let text = format!("---\nname: on-{name}\ndescription: Looks.\nmodel: {name}\n---\nLook.");
+            crate::agents::parse_agent(&text, "a.md", AgentSource::Project, "a.md").unwrap()
+        };
+        let provider = Scripted::new((0..3).map(|_| say_with_usage("ok", 10, 1)).collect());
+        let types = ["haiku", "opus", "inherit"];
+        let (host, seen) = f.host(provider, types.iter().map(|t| typed(t)).collect(), true);
+        let ctx = ctx_with(host, &Asker::yes(), &f.root.0);
+        for t in types {
+            let args = serde_json::json!({"type": format!("on-{t}"), "description": "x", "prompt": "p"});
+            run(agent_call(args, t), &ctx).await;
+        }
+        assert_eq!(*lock(&seen.models), [Some("claude-haiku-9".to_string())]);
+        assert_eq!(*lock(&seen.counted), [Some("claude-haiku-9".to_string()), None, None]);
     }
 
     #[tokio::test]

@@ -5342,16 +5342,20 @@ impl MarvSession {
     /// about its model when the turn started (another model's prices would make the estimate wrong).
     ///
     /// `model` is the one that served the request when it isn't the factory's own (a subagent's type named another
-    /// model); the per-model totals count it under that name, and without its prices the cost is only the reported one.
+    /// model); the per-model totals count it under that name, priced from Marv's own tables where they have it: elsewhere
+    /// the cost is only the reported one.
     pub(crate) fn count(&self, usage: &Usage, factory: &dyn ProviderFactory, info: Option<&ModelInfo>, model: Option<&str>) {
         let mut s = self.state();
         let served = model.unwrap_or_else(|| factory.model());
         let same = factory.id() == s.factory.id() && factory.model() == s.factory.model();
         let own_prices = model.is_none_or(|m| m == factory.model());
-        let prices = match info.or(if same { s.info.as_ref() } else { None }) {
-            Some(info) if own_prices => Prices::from(info),
-            _ => Prices::default(),
-        };
+        let prices = if own_prices {
+            info.or(if same { s.info.as_ref() } else { None }).map(Prices::from)
+        } else {
+            // Anthropic doesn't say what a request cost.
+            factory.known(served).as_ref().map(Prices::from)
+        }
+        .unwrap_or_default();
         let local = (s.totals.requests == 0 || s.totals.local == Some(true)) && factory.local();
         let mut totals = add_model_usage(&s.totals, served, usage, &prices);
         totals.local = Some(local);
@@ -5649,6 +5653,11 @@ mod tests {
         let totals = s.usage().totals;
         assert_eq!((totals.requests, totals.models[&own].requests, totals.models["other/model"].requests), (2, 1, 1));
         assert_eq!(totals.models["other/model"].cost, Some(0.5));
+        // Anthropic reports no cost: another Claude model is priced from Marv's table.
+        let option = ProviderOption::Anthropic { api_key: "k".into(), model: Some("claude-opus-4-8".into()) };
+        let claude = crate::config::provider_factory(option, true, None);
+        s.count(&Usage { cost: None, ..usage }, claude.as_ref(), None, Some("claude-haiku-4-5"));
+        assert!(s.usage().totals.models["claude-haiku-4-5"].cost.is_some_and(|c| c > 0.0));
         s.state().last =
             Some(Usage { prompt_tokens: 900, completion_tokens: 10, cached_tokens: None, cost: None, cache_write_tokens: None });
         assert!(s.nearly_full());

@@ -439,13 +439,13 @@ An agent type is a Markdown file, in the same format as Claude Code's agent file
 name: code-reviewer
 description: Reviews a change for bugs and missing tests. Use after implementing a task, before merging it.
 tools: read_file, grep, glob, bash   # optional; Claude Code names (Read, Grep, Edit…) work too
-model: inherit                       # optional; or a model id on the same provider
+model: inherit                       # optional; or a model id on the same provider; haiku, sonnet, opus: see below
 ---
 
 You are a careful code reviewer. Read the diff, then the code around it…
 ```
 
-Put it in `.marv/agents/<name>.md` (this project) or `~/.marv/agents/<name>.md` (all projects); there are also two built-in agents: `general-purpose`, with every tool, and `explore`, which can only read and search (`read_file`, `grep`, `glob`, `web_fetch`, `web_search`; no edits, no `bash`, no mesh tools, even in yolo) and is the one Marv uses for searches. A file with the same name replaces a built-in one, so `.marv/agents/explore.md` with `model: <a cheaper model>` runs searches on that model (built-ins use the session's model). Keep such a replacement read-only: the agent tool tells the model that `explore` only reads and searches, whatever the file gives it. A subagent starts with a fresh conversation that holds only the task it was given, and never gets the `agent`, `memory` or `plan` tools. Only names and descriptions go into the system prompt, so write descriptions that say when to use the agent. A reference like `superpowers:code-reviewer` finds `code-reviewer`, so skills written for Claude Code work unchanged. `/agents` lists what loaded, and why any file didn't.
+Put it in `.marv/agents/<name>.md` (this project) or `~/.marv/agents/<name>.md` (all projects); there are also two built-in agents: `general-purpose`, with every tool, and `explore`, which can only read and search (`read_file`, `grep`, `glob`, `web_fetch`, `web_search`; no edits, no `bash`, no mesh tools, even in yolo) and is the one Marv uses for searches. A file with the same name replaces a built-in one, so `.marv/agents/explore.md` with `model: <a cheaper model>` runs searches on that model (built-ins use the session's model). `model: haiku`, `sonnet` or `opus`, as Claude Code writes them, is the newest model of that family when the session runs on Claude (an Anthropic key, or an `anthropic/…` model on OpenRouter); on any other model, or when the session's model is of that family already, it's the session's model. Keep such a replacement read-only: the agent tool tells the model that `explore` only reads and searches, whatever the file gives it. A subagent starts with a fresh conversation that holds only the task it was given, and never gets the `agent`, `memory` or `plan` tools. Only names and descriptions go into the system prompt, so write descriptions that say when to use the agent. A reference like `superpowers:code-reviewer` finds `code-reviewer`, so skills written for Claude Code work unchanged. `/agents` lists what loaded, and why any file didn't.
 
 ## Output styles
 

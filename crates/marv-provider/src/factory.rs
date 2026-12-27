@@ -41,6 +41,25 @@ pub trait ProviderFactory: Send + Sync {
     fn lookup(&self) -> Option<BoxFuture<'static, Option<ModelInfo>>> {
         None
     }
+    /// The model a Claude Code shorthand (`haiku`, `sonnet`, `opus`) stands for here, when it's another than the
+    /// session's. `None`: it means nothing on this provider, or the session's model is one of that family already.
+    fn shorthand(&self, _family: &str) -> Option<BoxFuture<'static, Option<ModelInfo>>> {
+        None
+    }
+    /// What Marv's own tables say about another of the provider's models: its prices. No request is made.
+    fn known(&self, _model: &str) -> Option<ModelInfo> {
+        None
+    }
+}
+
+/// A Claude model's version within `family`, to compare: `claude-haiku-5-5` and `anthropic/claude-haiku-5.5` are
+/// `[5, 5]`. A dated id counts as its version. `None`: another family, or a variant (`:beta`, `-fast`).
+fn claude_version(id: &str, family: &str) -> Option<Vec<u32>> {
+    let name = id.strip_prefix("anthropic/").unwrap_or(id).strip_prefix("claude-")?;
+    let (families, numbers): (Vec<&str>, Vec<&str>) =
+        name.split(['-', '.']).partition(|part| !part.chars().all(|c| c.is_ascii_digit()));
+    // Six digits and more: a date.
+    (families == [family]).then(|| numbers.iter().filter(|n| n.len() < 6).filter_map(|n| n.parse().ok()).collect())
 }
 
 /// What the SDK takes: a built-in provider by name, or any [`Provider`] of your own. A provider of
@@ -147,12 +166,8 @@ impl ProviderFactory for ConfigFactory {
             return Some(Box::pin(async move { Some(found) }));
         }
         // #276: Marv's price table (the session's cost estimate); the live list needs the key and adds no prices.
-        if self.config.provider == ProviderKind::Anthropic {
-            let found = crate::anthropic::model_info(&self.config.model);
-            return Some(Box::pin(async move { found }));
-        }
-        if let Some(table) = crate::models::table_for(self.config.provider) {
-            let found = table.into_iter().find(|m| m.id == self.config.model);
+        if self.config.provider == ProviderKind::Anthropic || crate::models::table_for(self.config.provider).is_some() {
+            let found = self.known(&self.config.model);
             return Some(Box::pin(async move { found }));
         }
         if self.config.provider != ProviderKind::OpenRouter {
@@ -161,6 +176,32 @@ impl ProviderFactory for ConfigFactory {
         let models = (self.load)(self.config.provider, self.config.base_url.clone());
         let model = self.config.model.clone();
         Some(Box::pin(async move { models.await.ok()?.into_iter().find(|m| m.id == model) }))
+    }
+
+    /// Only where the session runs on Claude itself. The newest in the model list, so no id is fixed here.
+    fn shorthand(&self, family: &str) -> Option<BoxFuture<'static, Option<ModelInfo>>> {
+        let claude = match self.config.provider {
+            ProviderKind::Anthropic => true,
+            ProviderKind::OpenRouter => self.config.model.starts_with("anthropic/"),
+            _ => false,
+        };
+        if !claude || claude_version(&self.config.model, family).is_some() {
+            return None;
+        }
+        let models = (self.load)(self.config.provider, self.config.base_url.clone());
+        let family = family.to_string();
+        Some(Box::pin(async move {
+            let versions = models.await.ok()?.into_iter().filter_map(|m| Some((claude_version(&m.id, &family)?, m)));
+            // The same version twice: the shorter id, without a date.
+            versions.max_by_key(|(version, m)| (version.clone(), std::cmp::Reverse(m.id.len()))).map(|(_, m)| m)
+        }))
+    }
+
+    fn known(&self, model: &str) -> Option<ModelInfo> {
+        match self.config.provider {
+            ProviderKind::Anthropic => crate::anthropic::model_info(model),
+            kind => crate::models::table_for(kind)?.into_iter().find(|m| m.id == model),
+        }
     }
 }
 
@@ -197,6 +238,55 @@ mod tests {
     use super::*;
     use crate::{EventStream, StreamOptions};
     use marv_core::ChatTurn;
+
+    // `model: haiku` in an agent file ran on the session's Opus, at its price.
+    #[tokio::test]
+    async fn a_claude_code_shorthand_is_the_newest_of_its_family_on_claude() {
+        let factory = |provider, model: &str, ids: &'static [&'static str]| ConfigFactory {
+            config: ProviderConfig {
+                provider,
+                model: model.into(),
+                base_url: String::new(),
+                api_key: None,
+                context_length: 32768,
+                thinking: false,
+                reasoning_effort: None,
+                auth_file: None,
+                endpoint: None,
+            },
+            make: Arc::new(|_, _| Arc::new(Named)),
+            load: Arc::new(move |_, _| {
+                let list = ids.iter().map(|id| ModelInfo { id: (*id).into(), ..Default::default() }).collect();
+                Box::pin(async move { Ok(list) })
+            }),
+        };
+        let ids: &[&str] = &[
+            "claude-3-5-haiku-20241022",
+            "claude-haiku-4-5-20251001",
+            "claude-haiku-10-1-20290101",
+            "claude-haiku-10-1",
+            "claude-haiku-9-5",
+            "claude-haiku-11-fast",
+            "claude-sonnet-12",
+        ];
+        let named = async |f: ConfigFactory, family| match f.shorthand(family) {
+            Some(found) => found.await.map(|m| m.id),
+            None => None,
+        };
+        let anthropic = |model| factory(ProviderKind::Anthropic, model, ids);
+        assert_eq!(named(anthropic("claude-opus-5-5"), "haiku").await.as_deref(), Some("claude-haiku-10-1"));
+        assert_eq!(named(anthropic("claude-opus-5-5"), "sonnet").await.as_deref(), Some("claude-sonnet-12"));
+        // The person chose this Haiku; and a family the list doesn't have.
+        assert_eq!(named(anthropic("claude-haiku-4-5"), "haiku").await, None);
+        assert_eq!(named(anthropic("claude-haiku-4-5"), "opus").await, None);
+
+        let ids: &[&str] =
+            &["anthropic/claude-haiku-4.5", "anthropic/claude-haiku-5.5", "anthropic/claude-haiku-5.5:beta", "x/claude-haiku-9"];
+        let router = |model| factory(ProviderKind::OpenRouter, model, ids);
+        assert_eq!(named(router("anthropic/claude-opus-5.5"), "haiku").await.as_deref(), Some("anthropic/claude-haiku-5.5"));
+        assert_eq!(named(router("z-ai/glm-5.3"), "haiku").await, None);
+        assert_eq!(named(factory(ProviderKind::Ollama, "qwen3.5:9b", ids), "haiku").await, None);
+    }
 
     struct Named;
     impl Provider for Named {
