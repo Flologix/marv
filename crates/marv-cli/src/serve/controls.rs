@@ -104,7 +104,8 @@ pub async fn undo_plan(served: &Served) -> Response<Body> {
     full(StatusCode::OK, shown)
 }
 
-/// `POST /sessions/{id}/undo`: applies the plan with this id, once.
+/// `POST /sessions/{id}/undo`: applies the plan with this id, once. A client may answer long after it was shown, with a
+/// file edited meanwhile: planned again, and applied only if that comes out the same.
 pub async fn undo(served: &Served, id: &str) -> Response<Body> {
     let plan = {
         let mut kept = served.undo.lock().unwrap_or_else(|e| e.into_inner());
@@ -116,6 +117,13 @@ pub async fn undo(served: &Served, id: &str) -> Response<Body> {
             }
         }
     };
+    match served.session.undo_plan().await {
+        Ok(Ok(now)) if now.head == plan.head && now.files == plan.files => {}
+        Ok(_) => {
+            return error(StatusCode::CONFLICT, "The files changed since this undo was shown: GET it again, then send its id.");
+        }
+        Err(e) => return refused(&e),
+    }
     let result = match served.session.undo(&plan).await {
         Ok(result) => result,
         Err(e) => return refused(&e),

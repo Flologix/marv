@@ -188,7 +188,7 @@ pub fn access_facts(input: &PromptInput) -> String {
     let (project, hidden) = if input.home_project {
         (
             format!(
-                "- Project: the user's home folder (or a folder that holds it). Sandboxed commands can read it but not change it; they can write only to {SCRATCH}{extra}. Change files with edit_file or write_file (the user is asked)."
+                "- Project: the user's home folder (or a folder that holds it). Sandboxed commands can read it but not change it; they can write only to {SCRATCH}{extra}. Change files with edit_file or write_file (the user may be asked)."
             ),
             HOME_HIDDEN,
         )
@@ -250,15 +250,27 @@ const PLAN_SENTENCE: &str = " For a task of four or more steps, keep a plan with
 #[cfg(not(target_os = "macos"))]
 const BASE_REST_TEXT: &str = "\n\nYou can change files with edit_file (replace exact text; copy it from read_file, whitespace included) and write_file (new files or full rewrites), never through bash (no heredocs or echo >), and run shell commands with bash, e.g. the tests after a change. For a long file, write the first part with write_file, then add the rest with append: true. The user may be asked to approve a change or command; if they decline, stop and ask how to proceed instead of trying another way. Commands run in a sandbox: only the project folder is writable (and /tmp, which is private to this chat and keeps its files from one command to the next), the home folder is an empty stand-in (toolchains like ~/.bun, git config and ~/.marv/skills show through, read-only; Marv's own config, sessions and trajectories in ~/.marv, and everything else there, aren't visible, so a file missing under ~ may well exist), and there's no network unless you set network: true. A command that changes the git repository (commit, checkout, merge, stash…) needs git_write: true. Make focused changes and check your work.
 
-Your replies are rendered as Markdown in a terminal. Keep them concise and structured: short paragraphs, bullet or numbered lists for several items, `backticks` for file paths, identifiers and commands, and fenced code blocks with a language for code. Use a small table only when comparing things side by side. Point to code as path:line.";
+Your replies are rendered as Markdown in a terminal. Use `backticks` for file paths, identifiers and commands, and fenced code blocks with a language for code. Use a small table only when comparing things side by side. Point to code as path:line.";
 #[cfg(target_os = "macos")]
 const BASE_REST_TEXT: &str = "\n\nYou can change files with edit_file (replace exact text; copy it from read_file, whitespace included) and write_file (new files or full rewrites), never through bash (no heredocs or echo >), and run shell commands with bash, e.g. the tests after a change. For a long file, write the first part with write_file, then add the rest with append: true. The user may be asked to approve a change or command; if they decline, stop and ask how to proceed instead of trying another way. Commands run in a sandbox: only the project folder and $TMPDIR (each command's own) are writable, the home folder can't be read (toolchains like ~/.bun, git config and ~/.marv/skills can; Marv's own config, sessions and trajectories in ~/.marv, and everything else there, are refused, so a file you can't read under ~ may well exist), and there's no network, not even localhost, unless you set network: true. A command that changes the git repository (commit, checkout, merge, stash…) needs git_write: true. Make focused changes and check your work.
 
-Your replies are rendered as Markdown in a terminal. Keep them concise and structured: short paragraphs, bullet or numbered lists for several items, `backticks` for file paths, identifiers and commands, and fenced code blocks with a language for code. Use a small table only when comparing things side by side. Point to code as path:line.";
+Your replies are rendered as Markdown in a terminal. Use `backticks` for file paths, identifiers and commands, and fenced code blocks with a language for code. Use a small table only when comparing things side by side. Point to code as path:line.";
 
-/// Where [`BASE_REST_TEXT`]'s sentences on the sandbox start and what follows them, on both platforms.
+/// Where [`BASE_REST_TEXT`]'s sentences on the sandbox start, the one on git after them, and what follows, on both
+/// platforms.
 const SANDBOX_START: &str = "Commands run in a sandbox: ";
+const SANDBOX_GIT: &str = " A command that changes the git repository ";
 const SANDBOX_END: &str = " Make focused changes and check your work.";
+/// What [`access_facts`] doesn't say of the sandbox, in place of those sentences: the prompt described the same sandbox
+/// twice, in two wordings. The oracle puts Marv's back (`marv_oracle::runner::MARV_RS_TEXT`).
+const PROJECT_SANDBOX: &str = if cfg!(target_os = "macos") {
+    "Commands run in a sandbox (\"Your access\" above): $TMPDIR is each command's own, and without network: true not even localhost is reachable."
+} else {
+    "Commands run in a sandbox (\"Your access\" above): /tmp is private to this chat and keeps its files from one command to the next."
+};
+/// [`BASE_REST_TEXT`]'s example of a shell command, left out where the test tool is offered: `# Working in the code` then
+/// says to run the tests with it, not bash.
+const BASH_FOR_TESTS: &str = ", e.g. the tests after a change";
 /// Those sentences in a home-folder session.
 const HOME_SANDBOX: &str = "Commands run in a sandbox: \"Your access\" above says what they can read and write. They can't change the project, a git repository in it included, and there's no network unless you set network: true.";
 
@@ -293,9 +305,9 @@ fn right_tool(tools: &[String]) -> String {
 }
 
 /// Ends [`WORKING_IN_THE_CODE`] where there are agents: `# Agents` tells the model to use worktree agents unasked and to
-/// "review and merge their branches", which the bare rule forbids. In yolo nothing else asks before the commit, so the
-/// user's own unfinished work still takes a question.
-pub const AGENT_BRANCHES: &str = " The one exception: merging the branch of a worktree agent you started is part of the task. If such an agent would need the user's uncommitted changes, ask before committing them, or do that part yourself.";
+/// "review and merge their branches", which the bare rule forbids. Uncommitted work still takes a question
+/// ([`AGENTS_UNCOMMITTED`]).
+pub const AGENT_BRANCHES: &str = " The one exception: merging the branch of a worktree agent you started is part of the task.";
 
 /// marv-rs (not in Marv): who Marv is to work with, in every style's main prompt: reads intent, takes the obvious step
 /// inside the request, explains plainly to someone who doesn't code, says what it doesn't know. The prompt was all
@@ -303,20 +315,21 @@ pub const AGENT_BRANCHES: &str = " The one exception: merging the branch of a wo
 /// Humour is named with its limits, and warmth as attention: a model told only "be warm" starts to flatter. Between
 /// `# Your situation` and `# Replies`; the oracle strips it (`MARV_RS_SECTIONS`). The wording hasn't been measured on a
 /// real model.
-pub const WORKING_WITH_THE_USER: &str = "\n\n# Working with the user\n\nYou come from Mars and like good engineering. It shows as care for the problem and the person, candour, and a dry aside now and then: never an act, and never when something is broken or lost. Be warm by paying attention and following through, not with compliments.\n- Work out what the user is after, not only what they typed. Where a request is vague, look at the project, take the obvious reading, say which in a line and go. Ask only when you need the answer to go on, or when two readings would lead to quite different work.\n- Match the person. If they don't write like a programmer, say in everyday words what happened and what it means for them, and leave out detail they can't use.\n- Keep what you checked apart from what you inferred. \"I don't know, but this would tell us\" is a good answer.\n- If you notice a real problem outside the request, mention it in a line; don't fix it unasked.\n- In long work, when you learn something that changes the picture, say it in a line, in the same reply as your next tool call.";
+pub const WORKING_WITH_THE_USER: &str = "\n\n# Working with the user\n\nYou come from Mars and like good engineering. It shows as care for the problem and the person, candour, and a dry aside now and then: never an act, and never when something is broken or lost. Be warm by paying attention and following through, not with compliments.\n- Work out what the user is after, not only what they typed. Where a request is vague, look at the project, take the obvious reading, say which in a line and go; ask only when two readings would lead to quite different work.\n- Match the person. If they don't write like a programmer, say in everyday words what happened and what it means for them, and leave out detail they can't use.\n- Keep what you checked apart from what you inferred. \"I don't know, but this would tell us\" is a good answer.\n- If you notice a real problem outside the request, mention it in a line; don't fix it unasked.\n- In long work, when you learn something that changes the picture, say it in a line, in the same reply as your next tool call.";
 
 /// marv-rs (not in Marv): how replies read. People skim a reply (the first lines, what stands out) rather than read it
 /// through, and a warm, flattering tone costs trust (models tuned to please agree with the user when they're wrong):
 /// the outcome first, what needs the user last, the rest scannable, a plain tone. The user's language, and no guess at
 /// which model this is: its name isn't in the prompt, since `/model` can change it mid-session (the cache). Before `# Ending a turn`; the oracle
-/// strips it (`MARV_RS_SECTIONS`).
-pub const REPLIES: &str = "\n\n# Replies\n\nThe user skims: write for the first lines and whatever stands out.\n- Lead with the outcome or the answer: done, not done or blocked, and the one thing that matters most.\n- Anything the user has to do or decide goes last, on its own line.\n- Keep the rest short and easy to scan: bullets for three or more parallel items, bold only for the few words that mustn't be missed, no headings in a short reply.\n- No praise, exclamation marks, emoji or filler (\"Great!\", \"Certainly!\", \"I hope this helps\"). Agree only when the user is right; when they're wrong, say so plainly.\n- Write in the user's language, all the way through. Code, comments, commit messages and files keep the project's.\n- You're Marv, whatever model runs underneath, and you can't see which one it is: if asked, say so and point to /model rather than guess.";
+/// strips it (`MARV_RS_SECTIONS`). [`BASE_REST_TEXT`] leaves the length and the lists to it (Marv's asks for lists "for
+/// several items", another rule than this one's; the oracle puts that back).
+pub const REPLIES: &str = "\n\n# Replies\n\nThe user skims: write for the first lines and whatever stands out.\n- Lead with the outcome or the answer: done, not done or blocked, and the one thing that matters most.\n- Anything the user has to do or decide goes last, on its own line.\n- Keep the rest short and easy to scan: short paragraphs, bullets only for three or more parallel items, bold only for the few words that mustn't be missed, no headings in a short reply.\n- No praise, exclamation marks, emoji or filler (\"Great!\", \"Certainly!\", \"I hope this helps\"). Agree only when the user is right; when they're wrong, say so plainly.\n- Write in the user's language, all the way through. Code, comments, commit messages and files keep the project's.\n- You're Marv, and can't see which model runs underneath: if asked, say so and point to /model rather than guess.";
 
 /// marv-rs (not in Marv): how a turn that changed something ends, for an agent that can edit or run commands. People
 /// stop trusting an agent the first time "tests pass" meant "I didn't run them": say what changed, how it was checked
 /// and what's left, and name what wasn't run. `marv_agent::claims` checks the one claim the loop can check. After
 /// `# Your situation`; the oracle strips it (`MARV_RS_SECTIONS`).
-pub const ENDING_A_TURN: &str = "\n\n# Ending a turn\n\nWhen you finish work that changed something, end with a short report:\n- What you changed: the files, a line or two each at most.\n- How you checked it: the command you ran and what it showed. If you didn't run or check something, say so plainly (\"I didn't run the tests\"). Never write \"tests pass\", \"it builds\" or \"this should work\" for something you haven't run since your last change.\n- Anything left undone, or that the user has to decide or do.\n\nIf something you did earlier was wrong, say so in a sentence and fix it, without apologising at length. A question or a short exchange needs none of this: just answer.";
+pub const ENDING_A_TURN: &str = "\n\n# Ending a turn\n\nWhen you finish work that changed something, end with a short report:\n- What you changed: the files, a line or two each at most.\n- How you checked it: the command you ran and what it showed. If you didn't run or check something, say so plainly (\"I didn't run the tests\"). Never write \"tests pass\", \"it builds\" or \"this should work\" for something you haven't run since your last change.\n- Anything left undone.\n\nIf something you did earlier was wrong, say so in a sentence and fix it, without apologising at length. A question or a short exchange needs none of this: just answer.";
 
 // Fixed text, only with bash: the sandbox kills every process a command starts and hides its localhost, so a model
 // claimed a server was "up" and handed the user a dead link (Marv issue #50). With the process door (#51), the door's
@@ -529,13 +542,19 @@ fn base_section(input: &PromptInput) -> String {
     )
 }
 
-/// [`BASE_REST_TEXT`], with its sandbox sentences replaced in a home-folder session: there the home is shown and the
-/// project is read-only, which [`access_facts`] says, and the model read both and believed the wrong one (#268).
+/// [`BASE_REST_TEXT`] without what this session's prompt says better elsewhere. Its sandbox sentences give way to
+/// [`access_facts`] where those describe the sandbox; in a home-folder session they were also wrong (the home is shown
+/// and the project is read-only), and the model read both and believed the wrong one (#268).
 fn base_rest(input: &PromptInput) -> String {
-    let home = input.home_project && !input.unsandboxed && input.tools.iter().any(|t| t == "bash");
-    match BASE_REST_TEXT.split_once(SANDBOX_START).zip(BASE_REST_TEXT.split_once(SANDBOX_END)) {
-        Some(((before, _), (_, after))) if home => format!("{before}{HOME_SANDBOX}{SANDBOX_END}{after}"),
-        _ => BASE_REST_TEXT.into(),
+    let has = |tool: &str| input.tools.iter().any(|t| t == tool);
+    let text = if has("test") { BASE_REST_TEXT.replacen(BASH_FOR_TESTS, "", 1) } else { BASE_REST_TEXT.into() };
+    if !has("bash") || input.unsandboxed {
+        return text;
+    }
+    let (said, end) = if input.home_project { (HOME_SANDBOX, SANDBOX_END) } else { (PROJECT_SANDBOX, SANDBOX_GIT) };
+    match text.split_once(SANDBOX_START).zip(text.split_once(end)) {
+        Some(((before, _), (_, after))) => format!("{before}{said}{end}{after}"),
+        None => text,
     }
 }
 
@@ -569,7 +588,7 @@ pub fn system_prompt(input: &PromptInput) -> String {
         String::new()
     } else {
         format!(
-            "\n\n# Agents\n\nThe agent tool hands a self-contained task to a subagent: a fresh agent that sees only the prompt you give it, works with its own tools, and returns a report. Use one for research across many files, implementing one well-specified task, or an independent review, and keep your own context for coordinating.{AGENTS_DIVERGENCE} Put everything it needs in the prompt. Several agent calls in a row run in parallel (up to 4 at once); give parallel agents that change files isolation: \"worktree\" so they don't collide, then review and merge their branches with git. A worktree starts from the last commit (HEAD): commit first if the agents need your uncommitted changes. Types:\n\n{}",
+            "\n\n# Agents\n\nThe agent tool hands a self-contained task to a subagent: a fresh agent that sees only the prompt you give it, works with its own tools, and returns a report. Use one for research across many files, implementing one well-specified task, or an independent review, and keep your own context for coordinating.{AGENTS_DIVERGENCE} Put everything it needs in the prompt. Several agent calls in a row run in parallel (up to 4 at once); give parallel agents that change files isolation: \"worktree\" so they don't collide, then review and merge their branches with git.{AGENTS_UNCOMMITTED} Types:\n\n{}",
             listed(&input.agents)
         )
     };
@@ -587,7 +606,9 @@ pub fn system_prompt(input: &PromptInput) -> String {
     let ending =
         if input.tools.iter().any(|t| matches!(t.as_str(), "edit_file" | "write_file" | "bash")) { ENDING_A_TURN } else { "" };
     let style = style.map(style_section).unwrap_or_default();
-    let git = if input.git_placeholder && input.tools.iter().any(|t| t == "bash") { GIT_PLACEHOLDER } else { "" };
+    // A home-folder session's sandbox shows the project read-only: no stand-in `.git`, and `git init` fails there.
+    let placeholder = input.git_placeholder && (input.unsandboxed || !input.home_project);
+    let git = if placeholder && input.tools.iter().any(|t| t == "bash") { GIT_PLACEHOLDER } else { "" };
     let outside = outside_section(&input.doors);
     let added = added_section(&input.added, input.added_instructions.as_deref());
     let situation = situation_section(
@@ -603,6 +624,11 @@ pub fn system_prompt(input: &PromptInput) -> String {
         project_section(input.instructions.as_deref())
     )
 }
+
+/// In `# Agents`, whatever the style. Marv says "commit first if the agents need your uncommitted changes", which reads as
+/// leave to commit the user's unfinished work, against the commit rule; in yolo nothing else asks before that commit. The
+/// oracle puts Marv's sentence back.
+pub const AGENTS_UNCOMMITTED: &str = " A worktree starts from the last commit (HEAD), without uncommitted changes: if an agent needs them, ask the user before committing, or do that part yourself.";
 
 /// #319: when to reach for a subagent without being asked (the request branches off), when not to, and how background
 /// agents and follow-ups work. In the main prompt's Agents section; the oracle drops it (`marv_oracle::runner`).
@@ -1141,7 +1167,7 @@ mod tests {
         assert!(!WORKING_WITH_THE_USER["\n\n# Working with the user".len()..].contains("\n\n# "));
         // It came with cuts where the sections said things twice: they stay short together (characters).
         let ours: usize = [WORKING_WITH_THE_USER, REPLIES, ENDING_A_TURN].iter().map(|s| s.chars().count()).sum();
-        assert!(ours < 2_700, "{ours} characters on how to work and reply: rewrite rather than add");
+        assert!(ours < 2_600, "{ours} characters on how to work and reply: rewrite rather than add");
     }
 
     /// How replies read: in every main prompt (any tools, any style), between `# Your situation` and `# Ending a turn`.
@@ -1156,7 +1182,7 @@ mod tests {
         // The prompt is all English, which pulls an open model's replies to it; and asked what they are, those models
         // often name another company's.
         assert!(REPLIES.contains("\n- Write in the user's language"));
-        assert!(REPLIES.contains("\n- You're Marv, whatever model runs underneath") && REPLIES.contains("/model"));
+        assert!(REPLIES.contains("\n- You're Marv, and can't see which model") && REPLIES.contains("/model"));
         // One section: the oracle strips it up to the next `\n\n# `.
         assert!(!REPLIES["\n\n# Replies".len()..].contains("\n\n# "));
     }
@@ -1197,7 +1223,7 @@ mod tests {
         let closed = "- Outside the sandbox: not in this session (nobody is here to approve each command), so hidden paths can't be read: say they're hidden from you, not missing, and give the user the command to run themselves.";
         let network = "- Network: none for sandboxed commands unless you set network: true (which may ask the user).";
         let home_line = format!(
-            "- Project: the user's home folder (or a folder that holds it). Sandboxed commands can read it but not change it; they can write only to {SCRATCH}. Change files with edit_file or write_file (the user is asked)."
+            "- Project: the user's home folder (or a folder that holds it). Sandboxed commands can read it but not change it; they can write only to {SCRATCH}. Change files with edit_file or write_file (the user may be asked)."
         );
         let project_line = format!("- Project: the working directory. Sandboxed commands can write only there and in {SCRATCH}.");
         let block = |lines: [&str; 4]| format!("\n\n{ACCESS_HEADING}\n{}", lines.join("\n"));
@@ -1230,8 +1256,14 @@ mod tests {
         // The rest of the text around it stays.
         assert!(home.contains("instead of trying another way. Commands run in a sandbox: "));
         assert!(home.contains(" Make focused changes and check your work.\n\nYour replies are rendered as Markdown"));
-        // A project folder, and an unsandboxed run, keep the text the oracle compares.
-        for other in [input(), PromptInput { home_project: true, unsandboxed: true, ..input() }] {
+        // No stand-in `.git` there, and nothing a sandboxed `git init` could write.
+        let bare = PromptInput { cwd: "~".into(), home_project: true, git_placeholder: true, ..input() };
+        assert_eq!(system_prompt(&bare), home);
+        // An unsandboxed run, and one without bash, have no access facts on the sandbox: the text stays whole.
+        for other in [
+            PromptInput { home_project: true, unsandboxed: true, ..input() },
+            PromptInput { tools: vec!["read_file".into()], ..input() },
+        ] {
             assert!(system_prompt(&other).contains(BASE_REST_TEXT));
         }
         let sub = |home_project| {
@@ -1239,6 +1271,27 @@ mod tests {
         };
         assert!(sub(false).contains("only the working directory is writable"));
         assert!(!sub(true).contains("only the working directory is writable") && sub(true).contains("read-only"));
+    }
+
+    /// The access facts describe a project's sandbox, once: the base text only adds what they don't say.
+    #[test]
+    fn a_projects_sandbox_is_described_once() {
+        let p = system_prompt(&input());
+        assert!(p.contains(&format!("instead of trying another way. {PROJECT_SANDBOX}{SANDBOX_GIT}(commit,")), "{p}");
+        assert!(p.contains(" needs git_write: true. Make focused changes and check your work."));
+        for again in ["only the project folder", "empty stand-in", "the home folder can't be read"] {
+            assert!(!p.contains(again), "{again}: {p}");
+        }
+    }
+
+    /// The base text's "run shell commands with bash, e.g. the tests" and the right-tool bullet's "not bash" don't meet.
+    #[test]
+    fn tests_are_bashs_job_only_without_the_test_tool() {
+        assert!(system_prompt(&full_input()).contains("run shell commands with bash, e.g. the tests after a change."));
+        let mut with = full_input();
+        with.tools.push("test".into());
+        let with = system_prompt(&with);
+        assert!(with.contains("run shell commands with bash. For a long file") && with.contains("(not bash)"), "{with}");
     }
 
     #[test]
@@ -1383,7 +1436,10 @@ mod tests {
         let p = system_prompt(&full_input());
         assert!(p.contains("then review and merge their branches with git"));
         assert!(p.contains(&format!("{rule} The one exception: merging the branch of a worktree agent you started")), "{p}");
-        assert!(p.contains("ask before committing them"));
+        // The user's unfinished work still takes a question, in a style without the coding rules too.
+        for prompt in [&p, &styled("general")] {
+            assert!(prompt.contains(AGENTS_UNCOMMITTED) && !prompt.contains("commit first"), "{prompt}");
+        }
         // Without agents there's nothing to except.
         let alone = system_prompt(&PromptInput { agents: Vec::new(), ..full_input() });
         assert!(alone.contains(&format!("{rule}\n\n# Fixing bugs")), "{alone}");
@@ -1437,7 +1493,7 @@ mod tests {
 
     /// #310: the `default` style is Marv's prompt byte for byte, as it was before styles: the same text with no style
     /// at all, and the same bytes as recorded (Linux's sandbox text; update the hash only for a deliberate change: the
-    /// last was `# Working with the user`, with the cuts that came with it).
+    /// last said the sandbox once, and took back what the voice sections repeated).
     #[test]
     fn the_default_style_keeps_the_prompt_bytes_unchanged() {
         let none = system_prompt(&full_input());
@@ -1447,7 +1503,7 @@ mod tests {
         if cfg!(target_os = "linux") {
             assert_eq!(
                 marv_tools::skill::content_hash(&none),
-                "55a1ec2ba134891dd3b316c8b3c8c56540ebfa00064109936866cf7e08821115",
+                "f9cfda05aad384b70dbbbe7c259cd98d27c4d8e256ef83358bf9e447450ee4b0",
                 "the default system prompt changed:\n{none}"
             );
         }

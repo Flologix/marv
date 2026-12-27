@@ -400,6 +400,22 @@ fn an_image_goes_with_a_message_and_taints() {
     assert!(first.contains("image_url") && first.contains("data:image/png;base64,"), "{first}");
 }
 
+/// The room for images isn't room for text, which the event log keeps; and an empty message starts no turn.
+#[test]
+fn a_message_needs_some_text_and_not_a_flood_of_it() {
+    let dirs = Dirs::new("size");
+    let fake = FakeServer::start(vec![reply(json!({"text": "Done."}))], Vec::new()).unwrap();
+    configure(&dirs, &fake, json!({}));
+    let served = start(&dirs);
+    let id = served.create(json!({}));
+    assert_eq!(served.post(&id, "messages", json!({"text": "x".repeat(1024 * 1024 + 1)})).0, 413);
+    assert_eq!(served.post(&id, "messages", json!({"text": " \n"})).0, 400);
+    let events = served.events(&id);
+    assert_eq!(served.post(&id, "messages", json!({"text": "go"})).0, 202);
+    wait_for(&events, "result");
+    assert_eq!(chats(&fake).len(), 1, "neither reached the model");
+}
+
 /// `"when_busy": "now"`: the running turn reads the message at its next step; one it never read comes back.
 #[test]
 fn a_message_can_go_into_the_running_turn() {
@@ -485,6 +501,12 @@ fn a_client_undoes_the_last_turn_after_seeing_what_it_does() {
     assert_eq!((&plan["files"][0]["path"], &plan["files"][0]["action"]), (&json!("new.txt"), &json!("delete")), "{plan}");
     assert_eq!(served.post(&id, "undo", json!({"id": "u0"})).0, 409, "not the one shown");
     assert!(made.exists());
+    // The person edited the file after the undo was shown: not what they said yes to.
+    std::fs::write(&made, "mine\n").unwrap();
+    assert_eq!(served.post(&id, "undo", json!({"id": plan["id"]})).0, 409, "changed since it was shown");
+    assert_eq!(std::fs::read_to_string(&made).unwrap(), "mine\n");
+    let (_, plan) = served.call("GET", &undo, None);
+    assert_eq!(plan["files"][0]["changed_since"], true, "{plan}");
     let (status, undone) = served.post(&id, "undo", json!({"id": plan["id"]}));
     assert_eq!((status, &undone["deleted"]), (200, &json!(["new.txt"])), "{undone}");
     assert!(!made.exists());

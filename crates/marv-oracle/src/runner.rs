@@ -451,6 +451,26 @@ pub const MARV_RS_TEXT: &[(&str, &str)] = &[
     (", codemod,", ","),
     // read_file shows an image to a model that reads images (`marv_tools::read_file`).
     (" If you can read images, a PNG, JPEG, WebP or GIF is shown to you.", ""),
+    // The sandbox, which the access facts describe (`marv_session::prompt`'s `PROJECT_SANDBOX`, Linux's), and the tests,
+    // which are the test tool's where it's offered (`BASH_FOR_TESTS`).
+    (
+        "Commands run in a sandbox (\"Your access\" above): /tmp is private to this chat and keeps its files from one command to the next.",
+        "Commands run in a sandbox: only the project folder is writable, the home folder is an empty stand-in (toolchains like ~/.bun, git config and ~/.marv/skills show through, read-only; Marv's own config, sessions and trajectories in ~/.marv, and everything else there, aren't visible, so a file missing under ~ may well exist), and there's no network unless you set network: true.",
+    ),
+    (
+        "run shell commands with bash. For a long file",
+        "run shell commands with bash, e.g. the tests after a change. For a long file",
+    ),
+    // How long and how listed a reply is, which `# Replies` says.
+    (
+        "rendered as Markdown in a terminal. Use `backticks` for",
+        "rendered as Markdown in a terminal. Keep them concise and structured: short paragraphs, bullet or numbered lists for several items, `backticks` for",
+    ),
+    // Uncommitted work and worktree agents (`marv_session::prompt::AGENTS_UNCOMMITTED`).
+    (
+        " A worktree starts from the last commit (HEAD), without uncommitted changes: if an agent needs them, ask the user before committing, or do that part yourself.",
+        " A worktree starts from the last commit (HEAD): commit first if the agents need your uncommitted changes.",
+    ),
     // A subagent's batching and how-you-checked-it sentences (`marv_session::prompt`'s `SUBAGENT_BATCHING` and
     // `SUBAGENT_CHECKED`), which Marv doesn't have.
     (" Send independent calls together in one reply: reads, greps and globs sent together run at the same time.", ""),
