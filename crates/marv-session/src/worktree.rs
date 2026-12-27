@@ -308,11 +308,15 @@ async fn commit_with(wt: &Worktree, git_dir: &Path, message: &str) -> Option<Str
     if !ok {
         return Some(format!("couldn't stage the changes ({out})."));
     }
-    // Unsigned, even if the repository signs commits: the full-screen UI can't host a pinentry prompt, and every
-    // parallel subagent would wait on it. The parent's merge can sign.
-    let (ok, out) = git(&wt.dir, &["-c", "commit.gpgSign=false", "commit", "-q", "-m", message], &pinned).await;
-    if !ok {
-        return Some(format!("couldn't commit the changes ({out})."));
+    // Already on the branch when Marv ended after the commit: the worktree's index, from before it, says "changed".
+    let (committed, _) = run(&["diff-index", "--cached", "--quiet", "HEAD", "--"]).await;
+    if !committed {
+        // Unsigned, even if the repository signs commits: the full-screen UI can't host a pinentry prompt, and every
+        // parallel subagent would wait on it. The parent's merge can sign.
+        let (ok, out) = git(&wt.dir, &["-c", "commit.gpgSign=false", "commit", "-q", "-m", message], &pinned).await;
+        if !ok {
+            return Some(format!("couldn't commit the changes ({out})."));
+        }
     }
     if !run(&["status", "--porcelain"]).await.1.is_empty() {
         return Some("some changes couldn't be committed.".into());
@@ -543,6 +547,21 @@ pub(crate) mod tests {
         write(wt.dir.join("b.txt"), "bee\n");
         assert!(finish_worktree(&wt, "Config", false).await.contains("1 commit"));
         assert!(!pwned.exists());
+    }
+
+    // Leaving Marv waits only so long: it could end after the commit, before the record went. The next session then had
+    // nothing to commit, said the changes couldn't be, and left the folder behind for good.
+    #[tokio::test]
+    async fn a_worktree_whose_marv_ended_right_after_the_commit_is_finished_not_failed() {
+        let (repo, trees) = setup();
+        let wt = create_worktree(&repo.0, &trees.0, "Late").await.unwrap();
+        drop(record(&wt, "Late").unwrap());
+        write(wt.dir.join("b.txt"), "bee\n");
+        assert_eq!(commit_changes(&wt, "marv: Late (interrupted)").await, None);
+        let lines = recover(&repo.0, &trees.0).await;
+        assert!(lines[0].contains("1 commit on"), "{lines:?}");
+        assert!(!wt.dir.exists());
+        assert_eq!(sh_git(&repo.0, &["show", &format!("{}:b.txt", wt.branch)]), "bee");
     }
 
     #[tokio::test]
