@@ -22,12 +22,15 @@
 //! - marv-rs: `context` shows the lines around each match, `path-line-text`, groups split by `--`, at most [`MAX_ROWS`]
 //!   lines in all. Past a cap, the files holding the rest are named with their counts, at most [`MAX_REST_FILES`].
 //! - marv-rs: each listed file is checked and searched on worker threads ([`Scan`]), at most [`MAX_WORKERS`]: the checks
-//!   alone held the async thread for 0.4 s on 30,000 files, and with it Esc and every call running beside this one.
+//!   alone held the async thread for 0.4 s on 30,000 files, and with it Esc and every call running beside this one. The
+//!   searches of a whole process share the extra threads ([`HELPERS`]), and a pattern's memory is capped
+//!   ([`MAX_REGEX_CACHE_BYTES`]): `marv serve` runs many chats.
 //! - marv-rs: a CRLF line ends before its `\r`, for `$` and as shown ([`line_matcher`]); a pattern with a `\n` is an
 //!   error, since no match spans two lines.
 //! - marv-rs (#61): a `path` may also name one of the session's saved tool outputs, the one place outside the project
 //!   (`files::resolve_readable`), searched whatever its size; matches show its absolute path.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
@@ -228,6 +231,7 @@ impl Tool for Grep {
 fn line_matcher(pattern: &str, ignore_case: bool) -> Result<(RegexMatcher, LineTerminator), ToolError> {
     let mut builder = RegexMatcherBuilder::new();
     builder.case_insensitive(ignore_case).multi_line(true).crlf(true);
+    builder.size_limit(MAX_REGEX_BYTES).dfa_size_limit(MAX_REGEX_CACHE_BYTES);
     let mut line_end = LineTerminator::crlf();
     let mut matcher = builder.build(pattern);
     if matcher.as_ref().is_err_and(|e| e.to_string().contains("\"\\r\" is not allowed")) {
@@ -284,8 +288,52 @@ impl Found {
 /// Files a worker takes at a time.
 const CHUNK: usize = 32;
 const MAX_WORKERS: usize = 8;
+/// The most memory a compiled pattern takes, and what each worker may cache while it searches with one. The library's own
+/// (100 MB and 1 GB) are for one person's `rg`: with a pattern like `[ab]*a[ab]{2500}` every worker of every search in
+/// the process filled a gigabyte. A full cache is emptied and the search goes on.
+const MAX_REGEX_BYTES: usize = 32 << 20;
+const MAX_REGEX_CACHE_BYTES: usize = 10 << 20;
 
-/// One search. It runs on a blocking thread, and spreads over a few more.
+/// The threads all searches in this process have beside their own, at most one for each core but one: on a server many
+/// people search at once.
+static HELPERS: Mutex<usize> = Mutex::new(0);
+
+/// A search's share of [`HELPERS`], given back when it ends.
+struct Helpers(usize);
+
+impl Helpers {
+    fn take(wanted: usize) -> Self {
+        let most = std::thread::available_parallelism().map_or(1, usize::from).min(MAX_WORKERS) - 1;
+        let mut used = HELPERS.lock().unwrap_or_else(|e| e.into_inner());
+        let got = wanted.min(most.saturating_sub(*used));
+        *used += got;
+        Self(got)
+    }
+}
+
+impl Drop for Helpers {
+    fn drop(&mut self) {
+        *HELPERS.lock().unwrap_or_else(|e| e.into_inner()) -= self.0;
+    }
+}
+
+/// A file's bytes for the searcher, ending with an error once the call is stopped: a hard pattern takes minutes on a
+/// large file, and a stop between files came too late.
+struct Stoppable<'a> {
+    bytes: &'a [u8],
+    cancel: &'a tokio_util::sync::CancellationToken,
+}
+
+impl std::io::Read for Stoppable<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancel.is_cancelled() {
+            return Err(std::io::ErrorKind::ConnectionAborted.into());
+        }
+        self.bytes.read(buf)
+    }
+}
+
+/// One search. It runs on a blocking thread, and spreads over a few more where there are any free ([`HELPERS`]).
 struct Scan {
     ctx: ToolContext,
     matcher: RegexMatcher,
@@ -354,15 +402,17 @@ enum Content {
 impl Scan {
     /// Counts the matches of every file in parallel, then shows the first [`MAX_MATCHES`] by searching the few files
     /// they're in again: so no worker holds lines that won't be shown, and the output is in the files' order. Esc stops
-    /// it between files.
+    /// it, inside a file too ([`Stoppable`]).
     fn run(&self, files: &[String]) -> Found {
-        let workers = std::thread::available_parallelism().map_or(1, usize::from).min(MAX_WORKERS);
+        let helpers = Helpers::take(files.len().div_ceil(CHUNK).saturating_sub(1));
         let next = AtomicUsize::new(0);
         let mut results: Vec<(usize, Option<usize>)> = std::thread::scope(|scope| {
-            let handles: Vec<_> =
-                (0..workers.min(files.len().div_ceil(CHUNK))).map(|_| scope.spawn(|| self.count(files, &next))).collect();
-            handles.into_iter().flat_map(|h| h.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+            let handles: Vec<_> = (0..helpers.0).map(|_| scope.spawn(|| self.count(files, &next))).collect();
+            let mut results = self.count(files, &next);
+            results.extend(handles.into_iter().flat_map(|h| h.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))));
+            results
         });
+        drop(helpers);
         results.sort_unstable();
         let mut found = Found::default();
         for (i, count) in results {
@@ -407,7 +457,7 @@ impl Scan {
                             count += 1;
                             Ok(true)
                         });
-                        let _ = searcher.search_slice(&self.matcher, &bytes, sink);
+                        let _ = searcher.search_reader(&self.matcher, self.stoppable(&bytes), sink);
                         if count > 0 {
                             results.push((i, Some(count)));
                         }
@@ -425,8 +475,15 @@ impl Scan {
         let Content::Text(bytes) = self.content(file) else { return };
         // As between two groups in one file.
         let before = if self.context > 0 && !shown.rows.is_empty() { vec!["--".into()] } else { Vec::new() };
-        let _ =
-            self.searcher(self.context).search_slice(&self.matcher, &bytes, Rows { file, matcher: &self.matcher, shown, before });
+        let _ = self.searcher(self.context).search_reader(
+            &self.matcher,
+            self.stoppable(&bytes),
+            Rows { file, matcher: &self.matcher, shown, before },
+        );
+    }
+
+    fn stoppable<'a>(&'a self, bytes: &'a [u8]) -> Stoppable<'a> {
+        Stoppable { bytes, cancel: &self.ctx.cancel }
     }
 
     fn searcher(&self, context: usize) -> Searcher {
@@ -500,6 +557,57 @@ mod tests {
     async fn run(root: &TempDir, args: Value) -> ToolOutcome {
         let call = ToolCall { id: "g".into(), name: "grep".into(), arguments: args.to_string() };
         run_tool(&call, &ToolContext::new(root.path()), builtin_tools()).await
+    }
+
+    /// The library lets each worker's pattern cache grow to 1 GB: `[ab]*a[ab]{2500}[ab]{2500}` over one 1 MB file took
+    /// 1.06 GB, and 4.2 GB with four workers; with the cap 18 and 52 MB. Read from the matcher's
+    /// own settings: filling the cache takes half a minute in a debug build.
+    #[test]
+    fn a_hard_patterns_memory_is_capped() {
+        for pattern in ["a", "a\\r"] {
+            let settings = format!("{:?}", line_matcher(pattern, false).unwrap().0);
+            assert!(settings.contains(&format!("hybrid_cache_capacity: Some({MAX_REGEX_CACHE_BYTES})")), "{settings}");
+        }
+        assert!(line_matcher(r"(\w{100}){20}", false).unwrap_err().0.contains("size limit"));
+    }
+
+    /// A named file can be 100 MB, and a pattern can take a minute on each of them: the stop is inside a file.
+    #[test]
+    fn a_stop_ends_the_search_inside_a_file() {
+        let root = TempDir::new("grep-stop");
+        root.write("big.log", "a line\n".repeat(200_000));
+        let ctx = ToolContext::new(root.path());
+        let (matcher, line_end) = line_matcher("line", false).unwrap();
+        let cancel = ctx.cancel.clone();
+        let mut scan = Scan { ctx, matcher, line_end, max_bytes: u64::MAX, listed: false, context: 0 };
+        let mut seen = 0;
+        let bytes = std::fs::read(root.path().join("big.log")).unwrap();
+        let sink = sinks::Bytes(|_, _| {
+            seen += 1;
+            cancel.cancel();
+            Ok(true)
+        });
+        assert!(scan.searcher(0).search_reader(&scan.matcher, scan.stoppable(&bytes), sink).is_err());
+        assert!((1..100_000).contains(&seen), "{seen}");
+        assert_eq!(scan.run(&["big.log".into()]).count, 0);
+        scan.ctx.cancel = Default::default();
+        assert_eq!(scan.run(&["big.log".into()]).count, 200_000);
+    }
+
+    /// Many searches at once share the extra threads; with none left, a search does its own work.
+    #[test]
+    fn searches_share_the_extra_threads() {
+        let most = std::thread::available_parallelism().map_or(1, usize::from).min(MAX_WORKERS) - 1;
+        let held: Vec<Helpers> = (0..100).map(|_| Helpers::take(100)).collect();
+        assert!(held.iter().map(|h| h.0).sum::<usize>() <= most);
+        let root = TempDir::new("grep-helpers");
+        let files: Vec<String> = (0..CHUNK * 3).map(|n| format!("{n}.txt")).collect();
+        files.iter().for_each(|f| root.write(f, "hit\n"));
+        let (matcher, line_end) = line_matcher("hit", false).unwrap();
+        let ctx = ToolContext::new(root.path());
+        let scan = Scan { ctx, matcher, line_end, max_bytes: MAX_FILE_BYTES, listed: true, context: 0 };
+        assert_eq!(scan.run(&files).count, files.len());
+        drop(held);
     }
 
     #[tokio::test]

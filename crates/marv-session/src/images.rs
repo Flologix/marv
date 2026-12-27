@@ -27,7 +27,7 @@
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use base64::Engine;
 use futures::StreamExt;
@@ -102,6 +102,25 @@ pub fn read_figure(path: &Path) -> Result<ImagePart, String> {
     file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).map_err(|e| format!("Can't read {shown}: {e}"))?;
     let name = path.file_name().map_or_else(|| shown.to_string(), |n| n.to_string_lossy().into_owned());
     prepare(&bytes, &name)
+}
+
+/// The most images decoded at once in this process, over every chat in it. A 50-megapixel picture takes up to 600 MB
+/// while it's decoded and scaled, however small its file, and `read_file` calls run side by side: four of one 2 MB file
+/// took 2.3 GB.
+const MAX_DECODES: usize = 1;
+static DECODES: LazyLock<Arc<tokio::sync::Semaphore>> = LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_DECODES)));
+
+/// Runs `work`, which decodes tools' images, off the async threads (a large photo takes seconds) and at most
+/// [`MAX_DECODES`] at a time. None: it panicked. Dropped while it waits, it never starts; once started it keeps its place
+/// until it has ended.
+pub(crate) async fn decoding<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let turn = DECODES.clone().acquire_owned().await.ok()?;
+    tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        work()
+    })
+    .await
+    .ok()
 }
 
 /// Checks, decodes, scales down and re-encodes an image (see the module doc). `name` is only shown.
@@ -400,6 +419,18 @@ pub(crate) mod tests {
                 ProviderEvent::Done { reason: Some("stop".into()) },
             ]))
         }
+    }
+
+    /// A small file's picture can take 600 MB to decode (16 bits a channel, just under [`MAX_PIXELS`]): several read at
+    /// once wait for each other.
+    #[tokio::test]
+    async fn tools_images_are_decoded_one_at_a_time() {
+        let held = DECODES.clone().acquire_many_owned(MAX_DECODES as u32).await.unwrap();
+        let mut waiting = Box::pin(futures::future::join_all((0..4).map(|n| decoding(move || n))));
+        let soon = std::time::Duration::from_millis(300);
+        assert!(tokio::time::timeout(soon, &mut waiting).await.is_err(), "decoded beside another");
+        drop(held);
+        assert_eq!(waiting.await, [Some(0), Some(1), Some(2), Some(3)]);
     }
 
     // The thrown-away reply stayed in front of the new one.

@@ -204,14 +204,15 @@ impl SessionToolRunner {
     async fn pre_tool_use(
         &self,
         call: &ToolCall,
+        args: &serde_json::Value,
         cancel: &CancellationToken,
     ) -> Result<marv_tools::HookPermission, Box<ToolRun>> {
-        use crate::event_hooks::{blocked_call, fields, tool_input};
+        use crate::event_hooks::{blocked_call, fields};
         use crate::hooks::HookEvent;
         let Some(hooks) = self.hooks.as_ref().filter(|h| h.has(HookEvent::PreToolUse, Some(&call.name))) else {
             return Ok(marv_tools::HookPermission::None);
         };
-        let input = fields([("tool_name", call.name.clone().into()), ("tool_input", tool_input(call, &self.tools()))]);
+        let input = fields([("tool_name", call.name.clone().into()), ("tool_input", args.clone())]);
         let outcome = hooks.run(HookEvent::PreToolUse, Some(&call.name), input, cancel).await;
         hooks.tell(&outcome.notes);
         // `ask_user` and `exit_plan` put their question to the person themselves: an approval in front of it (ask), or
@@ -232,8 +233,8 @@ impl SessionToolRunner {
     }
 
     /// The user's postToolUse hooks after `call` ran (#304): what they said, for the model, after the result.
-    async fn post_tool_use(&self, call: &ToolCall, run: &mut ToolRun, cancel: &CancellationToken) {
-        use crate::event_hooks::{after_call, fields, tool_input};
+    async fn post_tool_use(&self, call: &ToolCall, args: &serde_json::Value, run: &mut ToolRun, cancel: &CancellationToken) {
+        use crate::event_hooks::{after_call, fields};
         use crate::hooks::HookEvent;
         let Some(hooks) = self.hooks.as_ref().filter(|h| h.has(HookEvent::PostToolUse, Some(&call.name))) else { return };
         // Only a call that ran: not one declined, stopped or invalid.
@@ -241,11 +242,7 @@ impl SessionToolRunner {
             return;
         }
         let response = serde_json::json!({"output": run.result.output, "is_error": run.result.is_error});
-        let input = fields([
-            ("tool_name", call.name.clone().into()),
-            ("tool_input", tool_input(call, &self.tools())),
-            ("tool_response", response),
-        ]);
+        let input = fields([("tool_name", call.name.clone().into()), ("tool_input", args.clone()), ("tool_response", response)]);
         let outcome = hooks.run(HookEvent::PostToolUse, Some(&call.name), input, cancel).await;
         hooks.tell(&outcome.notes);
         let said: Vec<_> = outcome.context.iter().filter(|s| !s.text.trim().is_empty()).collect();
@@ -306,7 +303,9 @@ impl ToolRunner for SessionToolRunner {
         let mut ctx = self.ctx.clone();
         // Whatever an earlier context said (a subagent's is copied from its `agent` call's): only this call's hooks.
         let named = self.as_run(&call);
-        ctx.hook_permission = match self.pre_tool_use(&named, &cancel).await {
+        // Once, before it runs: what its run learns (a command that needs the network) is for the next call.
+        let args = self.hooks.as_ref().map(|_| crate::event_hooks::tool_input(&named, &self.tools(), &ctx)).unwrap_or_default();
+        ctx.hook_permission = match self.pre_tool_use(&named, &args, &cancel).await {
             Ok(permission) => permission,
             Err(blocked) => return Ok(*blocked),
         };
@@ -337,7 +336,16 @@ impl ToolRunner for SessionToolRunner {
             && let Some(route) = &self.figures
             && !figures.is_empty()
         {
-            run.images = route.images(&figures, &mut run.result.output);
+            let (route, paths) = (route.clone(), figures.clone());
+            let read = crate::images::decoding(move || {
+                let mut said = String::new();
+                (route.images(&paths, &mut said), said)
+            });
+            let (images, said) = read
+                .await
+                .unwrap_or_else(|| (Vec::new(), "\nMarv: the images couldn't be read, so they aren't shown to you.".into()));
+            run.images = images;
+            run.result.output.push_str(&said);
             // A figure carries its run's provenance; a screenshot is outside content (the page's pixels), and an image
             // file in the project can come from anywhere, as the person's attachment can: sent, they taint as an image
             // does (docs/SECURITY.md).
@@ -357,7 +365,7 @@ impl ToolRunner for SessionToolRunner {
                 run.result.output.push_str(IMAGE_NOT_SHOWN);
             }
         }
-        self.post_tool_use(&call, &mut run, &cancel).await;
+        self.post_tool_use(&call, &args, &mut run, &cancel).await;
         Ok(run)
     }
 }

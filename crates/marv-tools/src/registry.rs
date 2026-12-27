@@ -216,6 +216,14 @@ pub fn arguments_as_read(call: &ToolCall, available: &[ToolRef]) -> Option<Value
     })
 }
 
+/// [`arguments_as_read`], then the tool's own repair ([`crate::types::Tool::repair`]): what `run_tool` runs for the call in
+/// `ctx`. bash's turns a command that failed for want of the network into one with `network: true`, and a leading slash
+/// is taken off a project path; a hook that refuses by either has to see it.
+pub fn arguments_as_run(call: &ToolCall, available: &[ToolRef], ctx: &ToolContext) -> Option<Value> {
+    let read = arguments_as_read(call, available)?;
+    Some(tool_called(&call.name, available).and_then(|tool| tool.repair(&read, ctx)).map_or(read, |repaired| repaired.input))
+}
+
 /// [`rename_fields`] with `tool`'s own table. Reads aren't strict (a field left out changes how much is read, and the
 /// note says so); everything else is.
 fn renamed(tool: &dyn DynTool, raw: Value) -> (Value, Vec<String>) {

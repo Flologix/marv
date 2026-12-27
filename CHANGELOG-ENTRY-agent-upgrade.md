@@ -76,3 +76,7 @@
 - A message to a running subagent now brings the main agent's taint with it: after the main agent read a web page and passed its words on, the subagent still counted as clean.
 - A tool call shown on a page with characters that don't show in it, quoted by the model without them, stays text.
 - An image description the provider threw away and wrote again no longer keeps the thrown-away text.
+- A search with a very large pattern no longer takes gigabytes of memory, searches running side by side share their threads, and Stop works inside a large file.
+- Several large images read at once are decoded one after the other, not together (2.3 GB at the peak before).
+- `read_file` on a large file of very short lines no longer takes many times the file's size in memory.
+- A `preToolUse` hook sees a call as it will run, including the `network: true` Marv adds when it retries a command that failed without the network.

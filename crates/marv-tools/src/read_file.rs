@@ -116,15 +116,17 @@ pub fn render_up_to(text: &str, offset: usize, limit: usize, shown: &str, max_ch
         return Ok(ToolOutput::ok("(empty file)", "empty"));
     }
     let body = text.strip_suffix('\n').unwrap_or(text);
-    let lines: Vec<&str> = body.split('\n').collect();
-    let total = lines.len();
+    // Counted, not collected: a slice for each line of a large file was many times its size.
+    let total = body.bytes().filter(|b| *b == b'\n').count() + 1;
     if offset > total {
         return Err(ToolError(format!("{shown} has only {total} lines; offset {offset} is past the end.")));
     }
     let end = total.min(offset + limit - 1);
     let cap = MAX_LINE_CHARS.max(LINE_BUDGET_CHARS / (end - offset + 1));
-    let mut numbered: Vec<String> = lines[offset - 1..end]
-        .iter()
+    let mut numbered: Vec<String> = body
+        .split('\n')
+        .skip(offset - 1)
+        .take(end + 1 - offset)
         .enumerate()
         .map(|(i, line)| {
             let n = offset + i;
