@@ -16,8 +16,10 @@
 //! - it starts a line (or directly follows a sentence's end, as GLM and DeepSeek write it), outside a fenced block, and
 //!   nothing but calls follows it. A quote closed by anything (a fence, a tag, a word) is therefore never one;
 //! - every call names an offered tool and is whole, with arguments that parse;
-//! - no call is a copy of something the model was given: the person's messages, tool results or the system prompt. This
-//!   is what stops a file, shown without a fence at the end of a reply, from running;
+//! - no call is a copy of something the model was given (the person's messages, tool results, the system prompt, a tool's
+//!   description) or wrote into a call itself, whatever happened to its line breaks, indentation and escapes. This is
+//!   what stops a file, shown without a fence at the end of a reply, from running. It goes for each plain-text argument
+//!   too: a file copied into one may be made to close it and open another argument, or a call, of its own;
 //! - **the first markup decides.** Once some outside a fence isn't a call, the rest of the reply is text, so a rejected
 //!   call can't expose one inside its arguments.
 //!
@@ -53,6 +55,8 @@ const NESTED: [&str; 6] = [TOOL_CALL, FUNCTION, "<parameter=", "<arg_key>", "<ar
 
 /// The longest tool name, argument name or harmony header looked for.
 const MAX_NAME: usize = 200;
+/// The most whitespace between two parts of a call, or after it.
+const MAX_BLANK: usize = 1024;
 /// Held text is looked at again when it has doubled, from this size on (so a long file costs one pass, not one a chunk).
 const FIRST_LOOK: usize = 32;
 
@@ -69,25 +73,58 @@ impl Offer {
         if tools.is_empty() {
             return Self::default();
         }
-        let given = history.iter().filter_map(|turn| match turn {
-            ChatTurn::User { text, .. } | ChatTurn::Tool { text, .. } => Some(text.clone()),
-            ChatTurn::Assistant { .. } => None,
-        });
-        Self { tools, given: system.map(str::to_string).into_iter().chain(given).collect() }
+        let mut given: Vec<String> = system.map(str::to_string).into_iter().collect();
+        given.extend(tools.iter().map(|tool| format!("{}\n{}", tool.description, tool.parameters)));
+        for turn in history {
+            match turn {
+                ChatTurn::User { text, .. } | ChatTurn::Tool { text, .. } => given.push(text.clone()),
+                // Not its words: it may make the same call again. But a file it wrote may show one.
+                ChatTurn::Assistant { tool_calls, .. } => given.extend(tool_calls.iter().map(|call| call.arguments.clone())),
+            }
+        }
+        Self { tools, given }
     }
 
     fn tool(&self, name: &str) -> Option<&ToolSpec> {
         self.tools.iter().find(|tool| tool.name == name)
     }
 
-    /// Whether every line of `call` is in one of the texts the model was given. By line, so a file shown with line
-    /// numbers or another indentation still matches; and as JSON escapes it, since a tool may answer with JSON.
-    fn gave(&self, call: &str) -> bool {
-        let lines: Vec<&str> = call.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
-        let escaped: Vec<String> = lines.iter().map(|line| Value::from(*line).to_string()).collect();
-        let has = |text: &str, i: usize| text.contains(lines[i]) || text.contains(escaped[i].trim_matches('"'));
-        self.given.iter().any(|text| (0..lines.len()).all(|i| has(text, i)))
+    /// Whether every line of one of `parts` is in one of the texts the model was given, as [`bare_text`]. By line, so a
+    /// file shown with line numbers still matches; and without those numbers, so one whose lines were joined does too.
+    fn gave<'t>(&self, parts: impl Iterator<Item = &'t str>) -> bool {
+        static NUMBER: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?m)^[ \t]*\d+[→\t:|]").unwrap());
+        // What closes a call isn't looked for: a copied file that opened one leaves that to the reply.
+        static END: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r#"(?:["}\]\s]|</[^<>\s]+>)+$"#).unwrap());
+        let parts: Vec<Vec<String>> = parts.map(|part| END.replace(part, "").lines().map(bare_text).collect()).collect();
+        let has = |text: &str| {
+            let text = bare_text(text);
+            parts.iter().any(|lines| lines.iter().all(|line| text.contains(line)))
+        };
+        self.given.iter().any(|text| has(text) || has(&NUMBER.replace_all(text, "")))
     }
+}
+
+/// `text` without what a copy of it may change: whitespace, and the escapes of JSON and HTML. Without emoji either: JSON
+/// may escape one as two halves.
+fn bare_text(text: &str) -> String {
+    static ESCAPE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"\\+(?:u([0-9a-fA-F]{4})|[nrt])|&(?:amp;)*(?:(lt|gt|quot|apos|amp);|#(\d{1,7});|#[xX]([0-9a-fA-F]{1,6});)",
+        )
+        .unwrap()
+    });
+    let plain = ESCAPE.replace_all(text, |c: &regex::Captures| {
+        let code = |i: usize, radix| c.get(i).and_then(|n| u32::from_str_radix(n.as_str(), radix).ok()).and_then(char::from_u32);
+        let named = c.get(2).map(|name| match name.as_str() {
+            "lt" => '<',
+            "gt" => '>',
+            "quot" => '"',
+            "apos" => '\'',
+            _ => '&',
+        });
+        named.or(code(1, 16)).or(code(3, 10)).or(code(4, 16)).map(String::from).unwrap_or_default()
+    });
+    plain.chars().filter(|c| !c.is_whitespace() && *c != '\\' && *c <= '\u{ffff}').collect()
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -135,9 +172,10 @@ impl TextCalls {
         calls
     }
 
-    /// A call is being written (a drop now can't be continued).
+    /// A call is being written (a drop now can't be continued: what came next would be half a call, read as text). From
+    /// its first marker on, though the marker isn't whole; a lone `<` is more likely a comparison.
     pub fn writing(&self) -> bool {
-        self.writing
+        self.writing || matches!(self.state, State::Call { .. }) || (self.state == State::Looking && self.held.len() > 1)
     }
 
     /// Adds a piece of the reply's text; what isn't a call goes to `out`.
@@ -169,8 +207,8 @@ impl TextCalls {
             self.next_look = (2 * self.held.len()).max(FIRST_LOOK);
             let mut parser = Parser::new(&self.held, &self.offer, ended);
             match parser.reply(bare) {
-                Ok(()) if !parser.calls.iter().any(|(_, at)| self.offer.gave(&self.held[at.clone()])) => {
-                    calls = parser.calls.into_iter().map(|(call, _)| call).collect();
+                Ok(()) if !self.offer.gave(parser.parts.iter().map(|at| &self.held[at.clone()])) => {
+                    calls = parser.calls;
                     self.held.clear();
                     break;
                 }
@@ -197,6 +235,7 @@ impl TextCalls {
 
     /// The stream broke off or failed: what was held back goes to `out`, so it isn't lost.
     pub fn release(&mut self, out: &mut Vec<ProviderEvent>) {
+        self.writing = self.writing();
         let mut passed = String::new();
         self.pass(self.held.len(), &mut passed);
         if self.state != State::Looking {
@@ -351,14 +390,16 @@ struct Parser<'a> {
     /// `text` is all there will be.
     ended: bool,
     offer: &'a Offer,
-    calls: Vec<(ToolCall, Range<usize>)>,
+    calls: Vec<ToolCall>,
+    /// Where each call is, and each argument written as plain text, for [`Offer::gave`].
+    parts: Vec<Range<usize>>,
     /// The first tool named, as soon as it is.
     name: Option<String>,
 }
 
 impl<'a> Parser<'a> {
     fn new(text: &'a str, offer: &'a Offer, ended: bool) -> Self {
-        Self { text, at: 0, ended, offer, calls: Vec::new(), name: None }
+        Self { text, at: 0, ended, offer, calls: Vec::new(), parts: Vec::new(), name: None }
     }
 
     /// The whole text as calls, one after another.
@@ -367,7 +408,7 @@ impl<'a> Parser<'a> {
             self.bare()?;
         }
         loop {
-            self.blank();
+            self.blank()?;
             if self.rest().is_empty() && (!self.calls.is_empty()) {
                 return if self.ended { Ok(()) } else { Err(Stop::Partial) };
             }
@@ -382,13 +423,16 @@ impl<'a> Parser<'a> {
         &self.text[self.at..]
     }
 
-    fn blank(&mut self) {
+    /// Skips whitespace. A flood of it is no call: it goes on as text, where the degenerate guard sees it.
+    fn blank(&mut self) -> Parsed<()> {
+        let start = self.at;
         self.at = self.text.len() - self.rest().trim_start().len();
+        if self.at - start > MAX_BLANK { Err(Stop::No) } else { Ok(()) }
     }
 
     /// Skips whitespace, then `token` if it's next.
     fn maybe(&mut self, token: &str) -> Parsed<bool> {
-        self.blank();
+        self.blank()?;
         if self.rest().starts_with(token) {
             self.at += token.len();
             return Ok(true);
@@ -438,7 +482,7 @@ impl<'a> Parser<'a> {
 
     /// The arguments, a JSON object kept as the model wrote it.
     fn arguments(&mut self) -> Parsed<String> {
-        self.blank();
+        self.blank()?;
         object(self.json()?)
     }
 
@@ -449,13 +493,13 @@ impl<'a> Parser<'a> {
             self.named(&name[1])?;
         }
         let (name, arguments) = parts(self.json()?);
-        self.named(&name)?;
-        Ok((name, object(arguments)?))
+        Ok((self.named(&name)?.name.clone(), object(arguments)?))
     }
 
     fn call(&mut self, start: usize, name: &str, arguments: String) {
         let id = format!("call_{}", self.calls.len());
-        self.calls.push((ToolCall { id, name: name.to_string(), arguments }, start..self.at));
+        self.calls.push(ToolCall { id, name: name.to_string(), arguments });
+        self.parts.push(start..self.at);
     }
 
     fn bare(&mut self) -> Parsed<()> {
@@ -474,7 +518,7 @@ impl<'a> Parser<'a> {
     fn block(&mut self) -> Parsed<()> {
         let start = self.at;
         if self.maybe(TOOL_CALL)? {
-            self.blank();
+            self.blank()?;
             return match self.rest().chars().next() {
                 None => Err(Stop::Partial),
                 Some('{') => {
@@ -542,9 +586,11 @@ impl<'a> Parser<'a> {
         let tool = self.named(name)?;
         let mut fields = Fields::new(tool);
         while !self.maybe("</function>")? {
+            let from = self.at;
             self.token("<parameter=")?;
             let key = self.until(">")?;
             let value = self.value("</parameter>", &["<parameter=", "</function>"])?;
+            self.parts.push(from..self.at);
             // The template puts the value on lines of its own.
             let value = value.strip_prefix("\r\n").or(value.strip_prefix('\n')).unwrap_or(value);
             let value = value.strip_suffix("\r\n").or(value.strip_suffix('\n')).unwrap_or(value);
@@ -567,10 +613,12 @@ impl<'a> Parser<'a> {
         let tool = self.named(&rest[..end])?;
         let mut fields = Fields::new(tool);
         while !self.maybe("</tool_call>")? {
+            let from = self.at;
             self.token("<arg_key>")?;
             let key = self.until("</arg_key>")?;
             self.token("<arg_value>")?;
             let value = self.value("</arg_value>", &["<arg_key>", "</tool_call>"])?;
+            self.parts.push(from..self.at);
             fields.add(key, value, None)?;
         }
         self.call(start, &tool.name, fields.object());
@@ -630,10 +678,12 @@ impl<'a> Parser<'a> {
             let tool = self.named(name)?;
             let mut fields = Fields::new(tool);
             while !self.maybe("</｜DSML｜invoke>")? {
+                let from = self.at;
                 self.token("<｜DSML｜parameter name=\"")?;
                 let key = self.until("\" string=\"")?;
                 let string = self.until("\">")?;
                 let value = self.value("</｜DSML｜parameter>", &["<｜DSML｜parameter", "</｜DSML｜invoke>"])?;
+                self.parts.push(from..self.at);
                 fields.add(key, value, Some(string == "true"))?;
             }
             self.call(start, &tool.name, fields.object());

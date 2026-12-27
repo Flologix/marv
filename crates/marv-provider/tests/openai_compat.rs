@@ -1371,3 +1371,41 @@ async fn an_error_after_a_written_call_leaves_it_as_text() {
     assert_eq!((text_of(&events).as_str(), calls_in(&events)), (WRITTEN, vec![]));
     assert!(matches!(events.last(), Some(ProviderEvent::Error(_))));
 }
+
+/// A drop inside the marker, or before the call's name: the rest was read as text, so the run ended on half a call. Also
+/// when a proxy closes the stream cleanly.
+#[tokio::test]
+async fn a_drop_inside_a_written_calls_marker_starts_over() {
+    for end in [End::Drop, End::Complete] {
+        for cut in [6, 16] {
+            let server = FakeServer::start(counting(move |n| match n {
+                1 => Reply { end, ..Reply::sse(&[delta("Look.\n"), delta(&WRITTEN[..cut])]) },
+                _ => Reply::sse(&[delta(WRITTEN), stop(), done()]),
+            }))
+            .await;
+            let events = collect(provider(&v1(&server), None).stream(&hi(), may_call())).await;
+            assert_eq!(retries(&events), [false], "{cut}");
+            assert_eq!(calls_in(&events).len(), 1, "{cut}");
+        }
+    }
+}
+
+/// #96: a flood of blank lines after a written call, or inside its opening tag, is caught like any other. The call was
+/// held back until its end, so the guard never saw them and the model wrote newlines up to its length limit.
+#[tokio::test]
+async fn a_newline_flood_around_a_written_call_is_degenerate() {
+    for start in [WRITTEN, "<tool_call>"] {
+        let server = FakeServer::start(counting(move |n| match n {
+            1 => {
+                let mut events = vec![delta(start)];
+                events.extend((0..400).map(|_| delta(&"\n".repeat(100))));
+                Reply::sse(&[events, vec![stop(), done()]].concat())
+            }
+            _ => Reply::sse(&[delta(WRITTEN), stop(), done()]),
+        }))
+        .await;
+        let events = collect(provider(&v1(&server), None).stream(&hi(), may_call())).await;
+        assert_eq!(server.requests().len(), 2, "asked again");
+        assert_eq!(calls_in(&events).len(), 1);
+    }
+}

@@ -630,3 +630,38 @@ async fn the_list_and_every_provider_reuse_one_connection() {
     }
     assert_eq!(*opened.lock().unwrap(), 1);
 }
+
+/// A pooled connection the server gives up just as it's used again (closed between two steps, without an answer): the
+/// request goes out once more on a new one, and nothing of the reply is lost.
+#[tokio::test]
+async fn a_reused_connection_that_turns_out_dead_costs_a_retry_not_the_reply() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let opened = Arc::new(Mutex::new(0));
+    let count = opened.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            *count.lock().unwrap() += 1;
+            tokio::spawn(async move {
+                let mut chunk = [0u8; 65536];
+                // The request is small: one read has it.
+                let _ = socket.read(&mut chunk).await;
+                let events =
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", events.len());
+                socket.write_all(format!("{head}{events}").as_bytes()).await.unwrap();
+                let _ = socket.read(&mut chunk).await;
+            });
+        }
+    });
+    let provider = create_provider(&openrouter(&base, false), None, None);
+    for step in 1..=2 {
+        let events: Vec<_> = provider.stream(&hi(), StreamOptions::default()).collect().await;
+        let said: Vec<_> = events.iter().filter(|e| matches!(e, ProviderEvent::TextDelta(_))).collect();
+        assert_eq!(said, [&ProviderEvent::TextDelta("hi".into())], "step {step}: {events:?}");
+        assert!(matches!(events.last(), Some(ProviderEvent::Done { .. })), "step {step}: {events:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(*opened.lock().unwrap(), 2);
+}

@@ -194,11 +194,13 @@ static VLLM_REFUSAL: LazyLock<regex::Regex> = LazyLock::new(|| {
 /// The window alone, for a refusal of `max_tokens` that doesn't give the prompt's size ([`window_refusal`] is tried
 /// first): vLLM's "max_tokens=32000 cannot be greater than max_model_len=max_total_tokens=N".
 fn refused_window(detail: &str) -> Option<u64> {
+    // Less is another number: a model's version in its name, or `128k` and `8,192` cut short.
+    const SMALLEST: u64 = 1024;
     static WINDOW: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"(?is)(?:maximum context length (?:is|of)|cannot be greater than max_model_len\b)[^\d.]{0,40}(\d+)")
             .unwrap()
     });
-    WINDOW.captures(detail)?.get(1)?.as_str().parse().ok().filter(|n| *n > 0)
+    WINDOW.captures(detail)?.get(1)?.as_str().parse().ok().filter(|n| *n >= SMALLEST)
 }
 
 /// #116: what the adapter has learned about the room in the window, shared by every stream of this provider (the
@@ -1987,6 +1989,21 @@ mod tests {
         ]);
         let expected = [call_of("a", "glob", r#"{"p":1}"#), call_of("b", "grep", "{}"), call_of("call_2", "ls", "{}")];
         assert_eq!(calls_of(&events), expected);
+    }
+
+    /// The window learned from a refusal is what the session compacts to: a number that isn't one (a model's version,
+    /// `128k`, `8,192`) isn't taken for it.
+    #[test]
+    fn a_refused_window_is_a_number_of_tokens() {
+        for (detail, window) in [
+            ("max_tokens=32000 cannot be greater than max_model_len=max_total_tokens=32768.", Some(32_768)),
+            ("This model's maximum context length is 8192 tokens.", Some(8192)),
+            ("max_tokens is over the maximum context length of gpt-4 (8192)", None),
+            ("max_tokens is over the maximum context length of 128k tokens", None),
+            ("max_tokens is over the maximum context length of 8,192 tokens", None),
+        ] {
+            assert_eq!(refused_window(detail), window, "{detail}");
+        }
     }
 
     /// The index comes from the server: the largest one there is doesn't overflow.
