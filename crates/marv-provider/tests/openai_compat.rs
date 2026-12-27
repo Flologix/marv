@@ -1217,3 +1217,104 @@ async fn text_held_back_is_kept_when_the_stream_drops() {
     assert_eq!(server.last().json()["messages"][1]["content"], "<th<th");
     assert_eq!(retries(&events), [true, true]);
 }
+
+// marv-rs: a tool call the model wrote as text (`marv_provider::text_calls`; the formats are in its unit tests).
+
+const WRITTEN: &str = "<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"a.ts\"}}\n</tool_call>";
+
+fn may_call() -> StreamOptions {
+    let parameters = json!({"type": "object", "properties": {"path": {"type": "string"}}});
+    StreamOptions {
+        tools: vec![ToolSpec { name: "read_file".into(), description: "Read a file".into(), parameters }],
+        ..Default::default()
+    }
+}
+
+fn calls_in(events: &[ProviderEvent]) -> Vec<ToolCall> {
+    events.iter().filter_map(|e| if let ProviderEvent::ToolCall(c) = e { Some(c.clone()) } else { None }).collect()
+}
+
+fn finished(reason: &str) -> Value {
+    json!({"choices": [{"delta": {}, "finish_reason": reason}]})
+}
+
+#[tokio::test]
+async fn a_tool_call_written_as_text_is_a_call() {
+    let usage = json!({"choices": [], "usage": {"prompt_tokens": 9, "completion_tokens": 2}});
+    let server = FakeServer::start(move |_| {
+        let mut events = vec![delta("<think>Look first.</think>\n\nLet me look.\n")];
+        events.extend(WRITTEN.chars().map(|c| delta(&c.to_string())));
+        events.extend([stop(), usage.clone(), done()]);
+        Reply::sse(&events)
+    })
+    .await;
+    let events = collect(provider(&v1(&server), None).stream(&hi(), may_call())).await;
+    assert_eq!(text_of(&events), "Let me look.\n");
+    let call = ToolCall { id: "call_0".into(), name: "read_file".into(), arguments: r#"{"path": "a.ts"}"#.into() };
+    assert_eq!(calls_in(&events), [call]);
+    assert_eq!(events.last(), Some(&ProviderEvent::Done { reason: Some("tool_calls".into()) }));
+    // The record keeps what the server said.
+    let ended = events.iter().find_map(|e| if let ProviderEvent::Usage(_, end) = e { end.finish_reason.clone() } else { None });
+    assert_eq!(ended.as_deref(), Some("stop"));
+}
+
+/// Where it can't be a call, the reply comes through as it was written.
+#[tokio::test]
+async fn markup_beside_a_real_call_or_where_calls_arent_wanted_is_text() {
+    let native = json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "read_file", "arguments": "{}"}}]}}]});
+    let wrap_up = StreamOptions { tool_choice: marv_core::ToolChoice::None, ..may_call() };
+    let copied = vec![ChatTurn::user(format!("What does this do?\n{WRITTEN}"))];
+    for (case, events, options, history, calls) in [
+        ("a call of the server's own", vec![delta(WRITTEN), native, finished("tool_calls")], may_call(), hi(), vec!["c1"]),
+        ("cut off", vec![delta(WRITTEN), finished("length")], may_call(), hi(), vec![]),
+        ("cut off inside", vec![delta(&WRITTEN[..40]), finished("length")], may_call(), hi(), vec![]),
+        ("the wrap-up reply", vec![delta(WRITTEN), stop()], wrap_up, hi(), vec![]),
+        ("no tools", vec![delta(WRITTEN), stop()], StreamOptions::default(), hi(), vec![]),
+        ("the person's own words", vec![delta(WRITTEN), stop()], may_call(), copied, vec![]),
+    ] {
+        let sent = events.clone();
+        let server = FakeServer::start(move |_| Reply::sse(&[sent.clone(), vec![done()]].concat())).await;
+        let got = collect(provider(&v1(&server), None).stream(&history, options)).await;
+        let ids: Vec<String> = calls_in(&got).into_iter().map(|c| c.id).collect();
+        assert_eq!(ids, calls, "{case}");
+        let written = events[0]["choices"][0]["delta"]["content"].as_str().unwrap();
+        assert_eq!(text_of(&got), written, "{case}");
+        let reason = events.last().unwrap()["choices"][0]["finish_reason"].as_str().map(String::from);
+        assert_eq!(got.last(), Some(&ProviderEvent::Done { reason }), "{case}");
+    }
+}
+
+/// #64: a drop inside a written call starts over, like one inside a native call; one before it goes on from the text,
+/// and remembers a fence that text left open.
+#[tokio::test]
+async fn a_drop_around_a_written_call_restarts_or_continues() {
+    let server = FakeServer::start(counting(|n| match n {
+        1 => Reply { end: End::Drop, ..Reply::sse(&[delta("Look.\n"), delta(&WRITTEN[..40])]) },
+        _ => Reply::sse(&[delta(WRITTEN), stop(), done()]),
+    }))
+    .await;
+    let events = collect(provider(&v1(&server), None).stream(&hi(), may_call())).await;
+    assert_eq!(retries(&events), [false]);
+    assert_eq!(server.last().json()["messages"], json!([{"role": "user", "content": "hi"}]));
+    assert_eq!(calls_in(&events).len(), 1);
+
+    let server = FakeServer::start(counting(|n| match n {
+        1 => Reply { end: End::Drop, ..Reply::sse(&[delta("A call looks like this:\n```xml\n")]) },
+        _ => Reply::sse(&[delta(WRITTEN), stop(), done()]),
+    }))
+    .await;
+    let events = collect(provider(&v1(&server), None).stream(&hi(), may_call())).await;
+    assert_eq!(retries(&events), [true]);
+    assert_eq!(calls_in(&events), []);
+    assert_eq!(text_of(&events), format!("A call looks like this:\n```xml\n{WRITTEN}"));
+}
+
+/// An error in the stream doesn't lose what was held back, and doesn't run it.
+#[tokio::test]
+async fn an_error_after_a_written_call_leaves_it_as_text() {
+    let server =
+        FakeServer::start(|_| Reply::sse(&[delta(WRITTEN), json!({"error": {"message": "bad request", "code": 400}})])).await;
+    let events = collect(provider(&v1(&server), None).stream(&hi(), may_call())).await;
+    assert_eq!((text_of(&events).as_str(), calls_in(&events)), (WRITTEN, vec![]));
+    assert!(matches!(events.last(), Some(ProviderEvent::Error(_))));
+}

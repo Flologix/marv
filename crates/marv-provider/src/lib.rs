@@ -40,6 +40,7 @@ pub mod openai_compat;
 pub mod responses;
 pub mod retry;
 pub mod sse;
+pub mod text_calls;
 pub mod think;
 
 pub use errors::ErrorHints;

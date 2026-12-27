@@ -194,6 +194,8 @@ Each guard's doc comment says how it was proven: the guard was reverted, and the
 | File changes: the check and the write are one step under a cross-process lock | `stale_writes.rs::the_check_and_write_are_atomic_across_processes` | Proven |
 | File changes: no lock outlives one call | `stale_writes.rs::no_lock_outlives_one_call` | Proven |
 | File changes: every spelling of a file (`~/…` included) is one lock | `stale_writes.rs::a_home_spelling_of_a_file_waits_for_the_same_lock` | Proven |
+| A call written as text asks for exactly what a native one does, and a "no" writes nothing | `text_calls.rs::a_call_written_as_text_asks_like_a_native_one` | Holds by construction (one `ToolCall`, one `run_tool`) |
+| A file that shows a call's markup, repeated by the model without a fence, doesn't run | `text_calls.rs::a_repeated_file_that_shows_a_call_does_not_run` | Proven (`Offer::gave` made to answer false) |
 | Images: any image taints | `images.rs::an_image_taints` | Proven |
 | Images: an attached image taints the session | `images.rs::an_attached_image_taints_the_session` | Proven (#175: the turn's `taint.mark(Image)` removed) |
 | Images: in describe mode the main model never gets the raw image; the reader has no tools | `images.rs::in_describe_mode_the_main_model_never_gets_the_raw_image` | Proven (#175: the describe route made raw) |

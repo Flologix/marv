@@ -40,7 +40,8 @@
 //!   ([`server_mark`]); it goes back only to that server, since strict gateways refuse fields they don't know. With
 //!   [`OpenAiCompatOptions::needs_reasoning`] a turn without one gets [`REASONING_NOT_KEPT`]. `reasoning_details` leaves
 //!   out other providers' blocks (Anthropic's, the Responses API's), as those adapters do.
-//! - **`<think>` in the text** is reasoning ([`crate::think`]).
+//! - **`<think>` in the text** is reasoning ([`crate::think`]), and **a tool call written as text** is a call
+//!   ([`crate::text_calls`]); the `Done` reason is then `tool_calls`, the recorded one stays the server's.
 //! - **#59 `tool_choice: "none"`** for the wrap-up reply at the step limit (tools still sent).
 //! - **#64 continue after a dropped stream**: a drop after text arrived, with no tool call
 //!   mid-stream ([`crate::retry::drop_recovery`]), sends the next attempt with the partial text as
@@ -76,7 +77,7 @@ use crate::retry::{
     retriable_failure, retriable_http_status, sleep_abortable,
 };
 use crate::sse::parse_sse;
-use crate::think::ThinkSplitter;
+use crate::text_calls::{Offer, ReplyText};
 use crate::{EventStream, Provider, StreamOptions};
 
 /// Marv #64: sent after the partial reply kept from a dropped stream. The same text as
@@ -634,8 +635,8 @@ pub struct ReplyAssembler {
     slots: BTreeMap<usize, usize>,
     /// The slot of the last fragment.
     last_slot: Option<usize>,
-    /// Takes a `<think>` block that opens the text out of it.
-    think: ThinkSplitter,
+    /// Takes reasoning and calls written as text out of it.
+    text: ReplyText,
     reason: Option<String>,
     /// Whether the server said the reply was complete (`[DONE]` or a `finish_reason`).
     complete: bool,
@@ -673,7 +674,7 @@ impl ReplyAssembler {
             pending: BTreeMap::new(),
             slots: BTreeMap::new(),
             last_slot: None,
-            think: ThinkSplitter::default(),
+            text: ReplyText::default(),
             reason: None,
             complete: false,
             reasoning: Vec::new(),
@@ -693,14 +694,20 @@ impl ReplyAssembler {
         self
     }
 
+    /// How this reply's text is read: with the tools it may call ([`ReplyText::new`]). Without it, no text is a call.
+    pub fn with_text(mut self, text: ReplyText) -> Self {
+        self.text = text;
+        self
+    }
+
     /// #64: a tool call is mid-stream (a drop now can't be continued).
     pub fn tool_call_in_progress(&self) -> bool {
-        !self.pending.is_empty()
+        !self.pending.is_empty() || self.text.writing_call()
     }
 
     /// The stream broke off or failed: text held back until more came is passed on, so it isn't lost.
     pub fn release(&mut self, out: &mut Vec<ProviderEvent>) {
-        self.think.finish(out);
+        self.text.release(out);
     }
 
     /// The slot in `pending` a fragment belongs to. A fragment with a name and an id other than its index's call has is
@@ -790,7 +797,7 @@ impl ReplyAssembler {
         }
         let thinking = delta.reasoning.or(delta.reasoning_content).filter(|t| !t.is_empty());
         if thinking.is_some() || delta.reasoning_details.as_ref().is_some_and(|blocks| !blocks.is_empty()) {
-            self.think.off();
+            self.text.reasoned();
         }
         if thinking.is_none() {
             // #96: a model that reasons only in blocks would otherwise get past the degenerate guard.
@@ -812,7 +819,7 @@ impl ReplyAssembler {
         }
         if let Some(text) = delta.content.filter(|t| !t.is_empty()) {
             self.text_received = true;
-            self.think.push(&text, out);
+            self.text.push(&text, out);
         }
         for fragment in delta.tool_calls {
             let index = self.slot(&fragment);
@@ -843,16 +850,19 @@ impl ReplyAssembler {
     /// the usage with how the reply ended (#90), and `Done`. Not complete (no `[DONE]` nor
     /// `finish_reason`): [`Incomplete`], retry.
     pub fn finish(mut self, out: &mut Vec<ProviderEvent>) -> Result<(), Incomplete> {
-        self.release(out);
         if !self.complete {
+            self.release(out);
             return Err(Incomplete);
         }
+        let written = self.text.finish(self.reason.as_deref(), !self.pending.is_empty(), out);
+        let done = if written.is_empty() { self.reason.clone() } else { Some("tool_calls".to_string()) };
         for (index, mut call) in self.pending {
             if call.id.is_empty() {
                 call.id = format!("call_{index}");
             }
             out.push(ProviderEvent::ToolCall(call));
         }
+        out.extend(written.into_iter().map(ProviderEvent::ToolCall));
         if self.reasoning.is_empty() && !self.reasoning_content.is_empty() {
             let block = serde_json::json!({"type": REASONING_CONTENT, "server": self.server, "text": self.reasoning_content});
             self.reasoning.push(block);
@@ -866,10 +876,10 @@ impl ReplyAssembler {
         if let Some(usage) = self.usage {
             out.push(ProviderEvent::Usage(
                 usage,
-                ReplyEnd { finish_reason: self.reason.clone(), raw_response: self.raw.as_ref().map(|raw| raw.join("\n")) },
+                ReplyEnd { finish_reason: self.reason, raw_response: self.raw.as_ref().map(|raw| raw.join("\n")) },
             ));
         }
-        out.push(ProviderEvent::Done { reason: self.reason });
+        out.push(ProviderEvent::Done { reason: done });
         Ok(())
     }
 }
@@ -947,6 +957,12 @@ struct Outgoing {
 }
 
 impl Outgoing {
+    /// What a call written as text is checked against ([`crate::text_calls`]).
+    fn offer(&self) -> Arc<Offer> {
+        let tools = if self.tool_choice == ToolChoice::Auto { self.tools.clone() } else { Vec::new() };
+        Arc::new(Offer::new(tools, self.system.as_deref(), &self.history))
+    }
+
     /// The body of the next attempt (#64: with the kept partial reply and the note, if any). #116: `max_tokens` is
     /// clamped to the room `room` says the prompt leaves (the body is built again only when that changes it). Also
     /// returns the `max_tokens` sent.
@@ -1056,6 +1072,7 @@ async fn run(
     let label = o.label.clone();
     let label = label.as_str();
     let url = format!("{}/chat/completions", o.base_url);
+    let offer = outgoing.offer();
     // #64: the partial reply kept from dropped attempts; the next request continues it.
     let mut kept = String::new();
     // Why the next attempt is a retry (#88: a stall is recorded as one).
@@ -1104,7 +1121,9 @@ async fn run(
         if response.status().is_success() {
             // Stream the SSE body. If the connection drops mid-stream, retry (#64: or continue).
             let mut prompt_tokens = None;
-            let assembler = ReplyAssembler::with_debug(label, debug_raw).from_server(&o.base_url);
+            let assembler = ReplyAssembler::with_debug(label, debug_raw)
+                .from_server(&o.base_url)
+                .with_text(ReplyText::new(offer.clone(), &kept));
             let read = read_reply(response, assembler, o.idle_timeout, &cancel, &emit, &mut prompt_tokens).await;
             // #116: the measured prompt size, so the next request's cap fits beside it.
             if let Some(tokens) = prompt_tokens {

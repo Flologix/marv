@@ -580,3 +580,32 @@ async fn text_held_back_is_kept_when_the_stream_drops() {
     assert_eq!(last_chat(&server)["messages"][1]["content"], "<th<th", "{events:?}");
     assert_eq!(retries(&events), [true, true]);
 }
+
+/// marv-rs: a call the model wrote as text (the formats are in `text_calls`' unit tests).
+#[tokio::test]
+async fn a_tool_call_written_in_the_content_is_a_call_unless_calls_arent_wanted() {
+    let written = "<function=ls>\n<parameter=path>\nsrc\n</parameter>\n</function>\n</tool_call>";
+    let server = FakeServer::start(chat(move |_| {
+        let mut lines: Vec<Value> = written.chars().map(|c| msg(json!({"content": c.to_string()}))).collect();
+        lines.push(end());
+        Reply::ndjson(&lines)
+    }))
+    .await;
+    let options = StreamOptions {
+        tools: vec![ToolSpec { name: "ls".into(), description: "d".into(), parameters: json!({"type": "object"}) }],
+        ..Default::default()
+    };
+    let p = provider(&server.url(), false);
+    let events = collect(p.stream(&hi(), options.clone())).await;
+    let call = ToolCall { id: "call_0".into(), name: "ls".into(), arguments: r#"{"path":"src"}"#.into() };
+    assert!(events.contains(&ProviderEvent::ToolCall(call)), "{events:?}");
+    assert!(!events.iter().any(|e| matches!(e, ProviderEvent::TextDelta(_))), "{events:?}");
+    assert_eq!(events.last(), Some(&ProviderEvent::Done { reason: Some("tool_calls".into()) }));
+
+    let wrap_up = StreamOptions { tool_choice: marv_core::ToolChoice::None, ..options };
+    let events = collect(p.stream(&hi(), wrap_up)).await;
+    let text: String =
+        events.iter().filter_map(|e| if let ProviderEvent::TextDelta(t) = e { Some(t.as_str()) } else { None }).collect();
+    assert_eq!(text, written);
+    assert!(!events.iter().any(|e| matches!(e, ProviderEvent::ToolCall(_))));
+}

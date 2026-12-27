@@ -29,7 +29,8 @@
 //!   provider. Ollama numbers each step's calls from `call_0`: the agent loop de-duplicates ids.
 //! - Without its `done` line the reply is partial (a proxy closed the stream): retry.
 //! - #175: a user turn's images go in the message's `images` (bare base64, Ollama's format); absent without any.
-//! - marv-rs: a `<think>` block in the content is reasoning ([`crate::think`]).
+//! - marv-rs: a `<think>` block in the content is reasoning ([`crate::think`]), and a tool call written as text (a
+//!   model whose template Ollama has no parser for) is a call ([`crate::text_calls`]).
 //! - A base URL with a trailing `/v1` (older configs) is accepted.
 //! - #57: Ollama has no reasoning round-trip to keep; #59: no `tool_choice` (the note alone).
 //! - #64 (marv-rs, not in Marv yet): a drop after text arrived, before any tool call, continues
@@ -43,7 +44,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use futures::StreamExt;
-use marv_core::{ChatTurn, ProviderEvent, ReplyEnd, ToolCall, ToolSpec, Usage};
+use marv_core::{ChatTurn, ProviderEvent, ReplyEnd, ToolCall, ToolChoice, ToolSpec, Usage};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -56,7 +57,7 @@ use crate::openai_compat::{
     null_default, read_error, root_cause, status_wait, until_cancelled, with_continuation,
 };
 use crate::retry::{MAX_ATTEMPTS, RetryTiming, retriable_http_status, sleep_abortable};
-use crate::think::ThinkSplitter;
+use crate::text_calls::{Offer, ReplyText};
 use crate::{EventStream, Provider, StreamOptions};
 
 pub const LABEL: &str = "Ollama";
@@ -315,8 +316,8 @@ pub struct ChatOptions {
 #[derive(Debug, Default)]
 pub struct LineAssembler {
     calls: Vec<ToolCall>,
-    /// Takes a `<think>` block that opens the text out of it.
-    think: ThinkSplitter,
+    /// Takes reasoning and calls written as text out of it.
+    text: ReplyText,
     reason: Option<String>,
     complete: bool,
     /// #90: the raw response lines, when debug recording is on (`with_debug`); sent on the
@@ -336,9 +337,15 @@ impl LineAssembler {
         Self { raw: debug_raw.then(Vec::new), ..Default::default() }
     }
 
+    /// How this reply's text is read: with the tools it may call ([`ReplyText::new`]). Without it, no text is a call.
+    pub fn with_text(mut self, text: ReplyText) -> Self {
+        self.text = text;
+        self
+    }
+
     /// The stream broke off or failed: text held back until more came is passed on, so it isn't lost.
     pub fn release(&mut self, out: &mut Vec<ProviderEvent>) {
-        self.think.finish(out);
+        self.text.release(out);
     }
 
     /// Handles one line. Returns `false` when the stream must stop here (an error event was
@@ -355,11 +362,11 @@ impl LineAssembler {
         }
         if let Some(message) = line.message {
             if let Some(t) = message.thinking.filter(|t| !t.is_empty()) {
-                self.think.off();
+                self.text.reasoned();
                 out.push(ProviderEvent::ThinkingDelta(t));
             }
             if let Some(t) = message.content.filter(|t| !t.is_empty()) {
-                self.think.push(&t, out);
+                self.text.push(&t, out);
             }
             for call in message.tool_calls {
                 let id = call.id.unwrap_or_else(|| format!("call_{}", self.calls.len()));
@@ -373,9 +380,10 @@ impl LineAssembler {
             }
         }
         if line.done {
-            self.release(out);
+            let written = self.text.finish(line.done_reason.as_deref(), !self.calls.is_empty(), out);
             self.complete = true;
-            self.reason = line.done_reason;
+            self.reason = if written.is_empty() { line.done_reason.clone() } else { Some("tool_calls".into()) };
+            self.calls.extend(written);
             self.prompt_eval_count = line.prompt_eval_count;
             out.push(ProviderEvent::Usage(
                 Usage {
@@ -386,7 +394,7 @@ impl LineAssembler {
                     cost: None,
                 },
                 // The done line carries usage and done_reason together (#90); the raw lines join them.
-                ReplyEnd { finish_reason: self.reason.clone(), raw_response: self.raw.take().as_ref().map(|raw| raw.join("\n")) },
+                ReplyEnd { finish_reason: line.done_reason, raw_response: self.raw.take().as_ref().map(|raw| raw.join("\n")) },
             ));
         }
         Ok(true)
@@ -394,7 +402,7 @@ impl LineAssembler {
 
     /// #64: a tool call already arrived (they're sent only with `done`, so a drop now starts over).
     pub fn tool_call_in_progress(&self) -> bool {
-        !self.calls.is_empty()
+        !self.calls.is_empty() || self.text.writing_call()
     }
 
     /// The body ended: the calls and `Done`, or [`Incomplete`] when the `done` line never came (retry).
@@ -499,7 +507,13 @@ impl Provider for OllamaProvider {
 
     fn stream(&self, history: &[ChatTurn], options: StreamOptions) -> EventStream {
         // Copied now, so the caller can append to its history while the reply streams.
-        let outgoing = Outgoing { history: history.to_vec(), system: options.system, tools: options.tools, note: None };
+        let outgoing = Outgoing {
+            history: history.to_vec(),
+            system: options.system,
+            tools: options.tools,
+            tool_choice: options.tool_choice,
+            note: None,
+        };
         let debug_raw = options.debug_raw;
         let (client, shared, adapter, cancel) = (self.client.clone(), self.shared.clone(), self.options.clone(), options.cancel);
         channel_stream(move |emit| run(client, shared, adapter, outgoing, cancel, debug_raw, emit))
@@ -511,6 +525,8 @@ struct Outgoing {
     history: Vec<ChatTurn>,
     system: Option<String>,
     tools: Vec<ToolSpec>,
+    /// Not sent (Ollama has none): a call written as text isn't read as one when calls aren't wanted.
+    tool_choice: ToolChoice,
     /// #96: sent after the history once a reply degenerated.
     note: Option<&'static str>,
 }
@@ -519,7 +535,7 @@ impl Outgoing {
     /// The body of the next attempt and its prompt's size in characters (what [`reply_cap`] and
     /// [`Measured::record`] measure). #64: with the kept partial reply and the note, if any.
     fn body(&mut self, o: &OllamaOptions, measured: Measured, kept: &str) -> (Vec<u8>, usize) {
-        let Self { history, system, tools, note } = self;
+        let Self { history, system, tools, note, .. } = self;
         with_continuation(history, *note, kept, |history| {
             let prompt = Prompt::new(history, system.as_deref(), tools);
             // UTF-16 units, as Marv's `JSON.stringify(prompt).length` counts them.
@@ -555,6 +571,8 @@ async fn run(
     debug_raw: bool,
     emit: Emit,
 ) {
+    let tools = if outgoing.tool_choice == ToolChoice::Auto { outgoing.tools.clone() } else { Vec::new() };
+    let offer = Arc::new(Offer::new(tools, outgoing.system.as_deref(), &outgoing.history));
     let base_url = normalize_base_url(&o.base_url);
     // The trained context length is fetched once, before the first chat request, so num_ctx is right from the start.
     ask_trained(&client, &shared, &base_url, &o.model, &cancel).await;
@@ -595,7 +613,8 @@ async fn run(
         let status = response.status().as_u16();
         if response.status().is_success() {
             // Stream the NDJSON body. If the connection drops mid-stream, retry (#64: or continue).
-            match read_reply(response, &shared, chars, &cancel, debug_raw, &emit).await {
+            let assembler = LineAssembler::with_debug(debug_raw).with_text(ReplyText::new(offer.clone(), &kept));
+            match read_reply(response, assembler, &shared, chars, &cancel, &emit).await {
                 Read::Finished => return,
                 Read::Degenerate { discarded } => {
                     if !after_degenerate(LABEL, discarded, &mut degenerate_retries, &mut kept, &mut outgoing.note, &emit) {
@@ -641,13 +660,12 @@ async fn run(
 /// Parses the NDJSON body, sending events as they come.
 async fn read_reply(
     response: reqwest::Response,
+    mut assembler: LineAssembler,
     shared: &Shared,
     chars: usize,
     cancel: &CancellationToken,
-    debug_raw: bool,
     emit: &Emit,
 ) -> Read {
-    let mut assembler = LineAssembler::with_debug(debug_raw);
     let mut guard = DegenerateGuard::default();
     let mut decoder = NdjsonDecoder::default();
     let mut text = String::new();
