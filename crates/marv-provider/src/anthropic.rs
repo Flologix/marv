@@ -1052,6 +1052,7 @@ async fn run(
         let wait = status_wait(&response, o.timing, attempt);
         let Some((detail, _)) = read_error_body(response, &cancel).await else { return };
         if retriable(status) && attempt < MAX_ATTEMPTS {
+            cause = RetryCause::of_status(status);
             if sleep_abortable(wait, &cancel).await {
                 return;
             }

@@ -761,6 +761,7 @@ async fn run(
             return emit.send(ProviderEvent::Error(message));
         }
         if retriable_http_status(status) && attempt < MAX_ATTEMPTS {
+            cause = RetryCause::of_status(status);
             if sleep_abortable(wait, &cancel).await {
                 return;
             }

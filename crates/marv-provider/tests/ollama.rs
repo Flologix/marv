@@ -329,9 +329,9 @@ async fn resends_the_request_after_an_http_503_succeeding_on_retry() {
         ProviderEvent::Retry {
             attempt: 1,
             max: 2,
-            message: "Ollama: connection lost, retrying (1/2)…".into(),
+            message: "Ollama: the provider is unavailable (503), retrying (1/2)…".into(),
             continued: false,
-            cause: Default::default(),
+            cause: RetryCause::Unavailable { status: 503 },
         }
     );
 }

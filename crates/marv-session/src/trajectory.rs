@@ -68,12 +68,15 @@ impl From<&Usage> for UsageRecord {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RetryRecord {
-    /// How many times the provider retried the request (dropped connections, stalls, degenerate replies).
+    /// How many times the provider retried the request (dropped connections, temporary errors, stalls, degenerate replies).
     #[serde(skip_serializing_if = "is_zero")]
     pub retries: u32,
     /// #88: the stream went silent past the idle timeout at least once.
     #[serde(skip_serializing_if = "is_false")]
     pub stalled: bool,
+    /// marv-rs: the provider answered 429 (too many requests) at least once.
+    #[serde(skip_serializing_if = "is_false")]
+    pub throttled: bool,
     /// #96: the reply degenerated (whitespace, or one short piece over and over) and was thrown away.
     #[serde(skip_serializing_if = "is_false")]
     pub degenerate: bool,
@@ -104,7 +107,8 @@ impl RetryRecord {
     /// What a thrown-away attempt says, retried or not (#96: the second degenerate reply isn't).
     pub fn discard(&mut self, cause: RetryCause) {
         match cause {
-            RetryCause::Dropped => {}
+            RetryCause::Dropped | RetryCause::Unavailable { .. } => {}
+            RetryCause::Throttled => self.throttled = true,
             RetryCause::Stalled => self.stalled = true,
             RetryCause::Degenerate { discarded } => {
                 self.degenerate = true;
@@ -803,6 +807,7 @@ mod tests {
         rec.event(&LoopEvent::ThinkingDelta("\n\n\n".into()));
         rec.event(&retry(false, RetryCause::Degenerate { discarded: 3 }));
         rec.event(&retry(true, RetryCause::Stalled));
+        rec.event(&retry(false, RetryCause::Unavailable { status: 503 }));
         rec.event(&usage());
         rec.event(&usage());
         rec.event(&retry(false, RetryCause::Degenerate { discarded: 70_000 }));
@@ -811,8 +816,9 @@ mod tests {
         assert_eq!(records[0]["type"], "request");
         assert_eq!(
             (&records[0]["retries"], &records[0]["stalled"], &records[0]["degenerate"], &records[0]["discardedBytes"]),
-            (&serde_json::json!(2), &serde_json::json!(true), &serde_json::json!(true), &serde_json::json!(3))
+            (&serde_json::json!(3), &serde_json::json!(true), &serde_json::json!(true), &serde_json::json!(3))
         );
+        assert!(records[0].get("throttled").is_none(), "{}", records[0]);
         // A request that came at the first try says nothing about retries.
         assert_eq!(records[1]["type"], "request");
         assert!(records[1].get("retries").is_none() && records[1].get("stalled").is_none(), "{}", records[1]);
@@ -821,6 +827,10 @@ mod tests {
             (&records[2]["degenerate"], &records[2]["discardedBytes"]),
             (&serde_json::json!(true), &serde_json::json!(70_000))
         );
+        rec.event(&retry(false, RetryCause::Throttled));
+        rec.event(&usage());
+        let throttled = serde_json::to_value(out.lock().unwrap().last().unwrap()).unwrap();
+        assert_eq!((&throttled["retries"], &throttled["throttled"]), (&serde_json::json!(1), &serde_json::json!(true)));
         // The discarded attempt's reasoning isn't recorded as the reply's.
         assert!(!records.iter().any(|r| r["type"] == "assistant"), "{records:?}");
     }

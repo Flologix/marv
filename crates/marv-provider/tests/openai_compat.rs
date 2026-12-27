@@ -770,9 +770,9 @@ async fn resends_the_request_after_an_http_503_succeeding_on_retry() {
         ProviderEvent::Retry {
             attempt: 1,
             max: 2,
-            message: "TestRouter: connection lost, retrying (1/2)…".into(),
+            message: "TestRouter: the provider is unavailable (503), retrying (1/2)…".into(),
             continued: false,
-            cause: Default::default(),
+            cause: RetryCause::Unavailable { status: 503 },
         }
     );
 }
@@ -785,6 +785,29 @@ async fn exhausts_retries_on_repeated_http_503_and_reports_the_error() {
     assert_eq!(retries(&events).len(), 2);
     assert!(!events.iter().any(|e| matches!(e, ProviderEvent::Done { .. })));
     assert!(error_of(&events).contains("is having trouble (503)"));
+}
+
+/// A throttle isn't a network failure: the notice says so, and a drop after it is a drop again.
+#[tokio::test]
+async fn a_429_is_said_to_be_a_rate_limit_not_a_lost_connection() {
+    let server = FakeServer::start(counting(|n| match n {
+        1 => Reply::text(429, "Rate limited"),
+        2 => Reply::sse(&[delta("o")]).ending(End::Drop),
+        _ => Reply::sse(&[delta("k"), stop(), done()]),
+    }))
+    .await;
+    let events = collect(provider(&v1(&server), None).stream(&hi(), StreamOptions::default())).await;
+    let said: Vec<(String, RetryCause)> = events
+        .iter()
+        .filter_map(|e| if let ProviderEvent::Retry { message, cause, .. } = e { Some((message.clone(), *cause)) } else { None })
+        .collect();
+    assert_eq!(
+        said,
+        [
+            ("TestRouter: rate limited (429), retrying (1/2)…".to_string(), RetryCause::Throttled),
+            ("TestRouter: connection lost, retrying (2/2)…".to_string(), RetryCause::Dropped),
+        ]
+    );
 }
 
 #[tokio::test]

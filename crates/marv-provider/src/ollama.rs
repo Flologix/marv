@@ -44,7 +44,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use futures::StreamExt;
-use marv_core::{ChatTurn, ProviderEvent, ReplyEnd, ToolCall, ToolChoice, ToolSpec, Usage};
+use marv_core::{ChatTurn, ProviderEvent, ReplyEnd, RetryCause, ToolCall, ToolChoice, ToolSpec, Usage};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -582,12 +582,13 @@ async fn run(
     let mut conn_retries = 0;
     let mut degenerate_retries = 0;
     let mut announce = false;
+    let mut cause = RetryCause::Dropped;
     for attempt in 1.. {
         if cancel.is_cancelled() {
             return;
         }
         if announce {
-            emit.retry(LABEL, conn_retries, !kept.is_empty(), Default::default());
+            emit.retry(LABEL, conn_retries, !kept.is_empty(), std::mem::take(&mut cause));
             announce = false;
         }
 
@@ -622,7 +623,7 @@ async fn run(
                     }
                     continue;
                 }
-                Read::Dropped { text, tool_call_in_progress, cause } => {
+                Read::Dropped { text, tool_call_in_progress, cause: dropped } => {
                     keep_or_restart(&mut kept, &text, tool_call_in_progress);
                     if conn_retries < MAX_ATTEMPTS - 1 {
                         conn_retries += 1;
@@ -632,7 +633,7 @@ async fn run(
                         }
                         continue;
                     }
-                    emit.send(ProviderEvent::Error(cause.final_message(LABEL)));
+                    emit.send(ProviderEvent::Error(dropped.final_message(LABEL)));
                     return;
                 }
             }
@@ -640,6 +641,7 @@ async fn run(
 
         // HTTP-level error.
         if retriable_http_status(status) && conn_retries < MAX_ATTEMPTS - 1 {
+            cause = RetryCause::of_status(status);
             conn_retries += 1;
             announce = true;
             if sleep_abortable(status_wait(&response, o.timing, conn_retries), &cancel).await {

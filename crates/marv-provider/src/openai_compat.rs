@@ -1164,6 +1164,7 @@ async fn run(
             return;
         }
         if retriable_http_status(status) && attempt < MAX_ATTEMPTS {
+            cause = RetryCause::of_status(status);
             if sleep_abortable(wait, &cancel).await {
                 return;
             }
@@ -1417,9 +1418,12 @@ impl Emit {
     /// The `Retry` event before a new attempt (`retry`/`MAX_ATTEMPTS - 1`), saying why.
     pub(crate) fn retry(&self, label: &str, retry: u32, continued: bool, cause: RetryCause) {
         let max = MAX_ATTEMPTS - 1;
+        // A throttle or an outage isn't the user's network: they'd look for the fault in the wrong place.
         let what = match cause {
-            RetryCause::Stalled => "the stream stalled",
-            _ => "connection lost",
+            RetryCause::Stalled => "the stream stalled".to_string(),
+            RetryCause::Throttled => "rate limited (429)".to_string(),
+            RetryCause::Unavailable { status } => format!("the provider is unavailable ({status})"),
+            RetryCause::Dropped | RetryCause::Degenerate { .. } => "connection lost".to_string(),
         };
         self.send(ProviderEvent::Retry {
             attempt: retry,
