@@ -482,6 +482,9 @@ pub struct SessionAgentHost {
     /// The turn's factory and provider: a type naming another model gets it from the same factory.
     pub factory: Arc<dyn ProviderFactory>,
     pub provider: Arc<dyn Provider>,
+    /// The turn's model's window, when known, and the user's `compactTokens`: when a subagent compacts.
+    pub window: Option<u64>,
+    pub compact_tokens: Option<u64>,
     /// The client's approver (unwrapped); each subagent gets its own scopes ([`AlwaysScopes::for_subagent`]).
     pub approver: Option<Arc<dyn Approver>>,
     pub always: AlwaysScopes,

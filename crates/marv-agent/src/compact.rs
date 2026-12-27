@@ -580,6 +580,99 @@ pub fn fit_for_summary(history: &[ChatTurn], budget: u64, keep: usize, person: O
     normalize(out)
 }
 
+/// Overflow recovery's measures: how much of the window a request's history may take. The budgets are in *estimated*
+/// tokens ([`marv_core::estimate_tokens`], as the history is measured); a refusal that names the prompt's size
+/// calibrates them. Shared by the session's recovery and a subagent's.
+#[derive(Debug, Clone, Copy)]
+pub struct OverflowRoom {
+    /// The model's window, or what the refused request was estimated at.
+    pub window: u64,
+    /// The system prompt and tool definitions, in real tokens.
+    fixed_real: u64,
+    /// Real tokens per estimated one.
+    ratio: f64,
+    window_est: f64,
+    /// The system prompt, the tool definitions and room for the reply.
+    taken_est: f64,
+}
+
+impl OverflowRoom {
+    /// `known`: the model's window, when the provider or the model list says. `error`: the refusal.
+    pub fn measure(history: &[ChatTurn], system: &str, tools: &[ToolSpec], known: Option<u64>, error: &str) -> Self {
+        use marv_core::{estimate_history_tokens, estimate_tokens};
+        // What every retried step sends whatever the history: the system prompt and the tools (kept in recovery: some
+        // upstreams reject a history with tool calls when no tools are defined).
+        let fixed_step = estimate_tokens(system) + estimate_tokens(&serde_json::to_string(tools).unwrap_or_default());
+        // A refusal that says the prompt's size calibrates the estimates (as the adapter's `tokens_per_byte` does).
+        let refusal = marv_provider::errors::overflow_numbers(error);
+        let estimated = estimate_history_tokens(history) + fixed_step;
+        let known = known.filter(|w| *w > 0).or(refusal.map(|r| r.0));
+        // Without numbers, the request was at least the window: the estimate can't have been more than that.
+        let ratio = match (refusal, known) {
+            (Some((_, input)), _) => input as f64 / estimated.max(1) as f64,
+            (None, Some(window)) => (window as f64 / estimated.max(1) as f64).max(1.0),
+            (None, None) => 1.0,
+        }
+        .clamp(0.25, 8.0);
+        let window = known.unwrap_or((estimated as f64 * ratio) as u64);
+        let reserve = 8192.min(window / 8);
+        let est = |real: f64| (real / ratio).max(0.0);
+        Self {
+            window,
+            fixed_real: (fixed_step as f64 * ratio) as u64,
+            ratio,
+            window_est: est(window as f64),
+            taken_est: fixed_step as f64 + est(reserve as f64),
+        }
+    }
+
+    /// The history a summary may be asked over at `level` (0-2, [`V2_OVERFLOW_TARGETS`]), with `instruction` after
+    /// it; `None` when that leaves less than [`MIN_HISTORY_BUDGET`].
+    pub fn summary_budget(&self, level: u32, instruction: &str) -> Option<u64> {
+        let instruction = marv_core::estimate_tokens(instruction) as f64;
+        let budget = V2_OVERFLOW_TARGETS[level as usize] * self.window_est - self.taken_est - instruction;
+        (budget >= MIN_HISTORY_BUDGET as f64).then_some(budget as u64)
+    }
+
+    /// Level 3: the history to drop down to, and whether it's the last attempt (35% leaves no room, so it's the whole
+    /// window). `Err`: no history fits, with why.
+    pub fn drop_budget(&self) -> Result<(u64, bool), String> {
+        let at_35 = V2_OVERFLOW_TARGETS[2] * self.window_est - self.taken_est;
+        if at_35 >= MIN_HISTORY_BUDGET as f64 {
+            return Ok((at_35 as u64, false));
+        }
+        if self.fixed_real >= self.window {
+            return Err(format!(
+                "The system prompt and tool definitions alone (about {} tokens) are larger than this model's context window ({} tokens). Pick a model with a larger window (/model), or turn off MCP servers or tools you don't need (/mcp).",
+                self.fixed_real, self.window
+            ));
+        }
+        if self.left() < MIN_HISTORY_BUDGET as f64 {
+            return Err(self.no_room());
+        }
+        Ok((self.left() as u64, true))
+    }
+
+    /// The estimated tokens a history can have at most.
+    pub fn left(&self) -> f64 {
+        self.window_est - self.taken_est
+    }
+
+    /// Estimated tokens in the model's own.
+    pub fn real(&self, estimated: u64) -> u64 {
+        (estimated as f64 * self.ratio) as u64
+    }
+
+    /// Why nothing more can be done, for the person.
+    pub fn no_room(&self) -> String {
+        let (fixed, window) = (self.fixed_real, self.window);
+        let left = window.saturating_sub(fixed + 8192.min(window / 8));
+        format!(
+            "After the system prompt and tool definitions (about {fixed} tokens) and room for the reply, only about {left} tokens of this model's {window}-token window are left for the conversation, which is too little to go on. Pick a model with a larger window (/model), or turn off MCP servers or tools you don't need (/mcp)."
+        )
+    }
+}
+
 /// #63, level 3: the note that replaces the history dropped to fit the window. No asking: a headless run has no one.
 /// What the level-3 drop's note adds when the conversation is tainted: Marv's fixed words, since what's left may hold
 /// outside text that's no longer fenced where it came (a summary of it, say).

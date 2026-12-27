@@ -2793,6 +2793,8 @@ impl MarvSession {
             web: init.web,
             factory: factory.clone(),
             provider: provider.clone(),
+            window: provider.context_length().or(info.as_ref().and_then(|i| i.context)),
+            compact_tokens: self.state().compact_tokens,
             approver: client.clone(),
             always: always.clone(),
             sink: sink.clone(),
@@ -3814,10 +3816,8 @@ impl MarvSession {
         emit: Option<&Emit>,
     ) -> (marv_agent::agent::OverflowOutcome, CompactResult) {
         use marv_agent::agent::OverflowOutcome;
-        use marv_agent::compact::{
-            DROPPED_NOTE, MIN_HISTORY_BUDGET, V2_OVERFLOW_TARGETS, apply_drop, fit_for_summary, plan_drop, summary_instructions,
-        };
-        use marv_core::{estimate_history_tokens, estimate_tokens, estimate_turn_tokens};
+        use marv_agent::compact::{DROPPED_NOTE, OverflowRoom, apply_drop, fit_for_summary, plan_drop, summary_instructions};
+        use marv_core::{estimate_tokens, estimate_turn_tokens};
         // One notice per recovery for pages that couldn't be saved, however many levels tried.
         let once: Option<Emit> = emit.map(|emit| {
             let (emit, noticed) = (emit.clone(), Arc::new(AtomicBool::new(false)));
@@ -3843,27 +3843,9 @@ impl MarvSession {
         };
         let history = lock(&self.state().conversation.clone()).clone();
         let tools = self.offered().0;
-        // What every retried step sends whatever the history: the system prompt and the tools (kept in recovery: some
-        // upstreams reject a history with tool calls when no tools are defined).
-        let fixed_step = estimate_tokens(&system) + estimate_tokens(&serde_json::to_string(&tools).unwrap_or_default());
-        // A refusal that says the prompt's size calibrates the estimates (as the adapter's `tokens_per_byte` does).
-        let refusal = marv_provider::errors::overflow_numbers(error);
-        let estimated = estimate_history_tokens(&history) + fixed_step;
-        let known = self.context_length().filter(|w| *w > 0).or(refusal.map(|r| r.0));
-        // Without numbers, the request was at least the window: the estimate can't have been more than that.
-        let ratio = match (refusal, known) {
-            (Some((_, input)), _) => input as f64 / estimated.max(1) as f64,
-            (None, Some(window)) => (window as f64 / estimated.max(1) as f64).max(1.0),
-            (None, None) => 1.0,
-        }
-        .clamp(0.25, 8.0);
-        let window = known.unwrap_or((estimated as f64 * ratio) as u64);
-        let reserve = 8192.min(window / 8);
-        // Budgets in estimated tokens (the history is measured by the estimate).
-        let est = |real: f64| (real / ratio).max(0.0);
-        let (window_est, reserve_est, fixed_est) = (est(window as f64), est(reserve as f64), fixed_step as f64);
+        let room = OverflowRoom::measure(&history, &system, &tools, self.context_length(), error);
         let kind = self.summary_kind();
-        let instruction = estimate_tokens(&summary_instructions(kind, None)) as f64;
+        let instruction = summary_instructions(kind, None);
         let keep = self.summary_head(&history);
         // The turn holding the person's latest message: the newest user turn that contains it (Marv's notes may
         // follow it, or be merged into it).
@@ -3882,36 +3864,16 @@ impl MarvSession {
                 },
             )
         };
-        let fixed_real = (fixed_step as f64 * ratio) as u64;
-        let no_room = || {
-            let left = window.saturating_sub(fixed_real + reserve);
-            format!(
-                "After the system prompt and tool definitions (about {fixed_real} tokens) and room for the reply, only about {left} tokens of this model's {window}-token window are left for the conversation, which is too little to go on. Pick a model with a larger window (/model), or turn off MCP servers or tools you don't need (/mcp)."
-            )
-        };
         loop {
             if level > 3 {
                 // Every level was tried in this step: nothing is left.
                 let last = self.state().overflow_last_attempt;
-                return failed(3, if last { no_room() } else { error.to_string() });
+                return failed(3, if last { room.no_room() } else { error.to_string() });
             }
             if level == 3 {
-                let at_35 = 0.35 * window_est - fixed_est - reserve_est;
-                let (budget, last) = if at_35 >= MIN_HISTORY_BUDGET as f64 {
-                    (at_35, false)
-                } else if fixed_real >= window {
-                    return failed(
-                        3,
-                        format!(
-                            "The system prompt and tool definitions alone (about {fixed_real} tokens) are larger than this model's context window ({window} tokens). Pick a model with a larger window (/model), or turn off MCP servers or tools you don't need (/mcp)."
-                        ),
-                    );
-                } else {
-                    let room = window_est - fixed_est - reserve_est;
-                    if room < MIN_HISTORY_BUDGET as f64 {
-                        return failed(3, no_room());
-                    }
-                    (room, true)
+                let (budget, last) = match room.drop_budget() {
+                    Ok(budget) => budget,
+                    Err(why) => return failed(3, why),
                 };
                 // What's kept, then what's dropped: saved first, and listed after the note (the summary message
                 // isn't rewritten at this level).
@@ -3919,20 +3881,21 @@ impl MarvSession {
                 // The note and the page list (capped) are budgeted with the turns kept.
                 let note_tokens =
                     estimate_tokens(DROPPED_NOTE) + marv_tools::swap::MAX_TABLE_CHARS as u64 / marv_core::CHARS_PER_TOKEN;
-                let plan = plan_drop(&history, budget as u64, keep, note_tokens, person);
+                let plan = plan_drop(&history, budget, keep, note_tokens, person);
                 // The person's own message is never dropped; one larger than the whole window can't be sent at all.
                 if let Some(u) = plan.user
                     && plan.user_tokens.is_some()
-                    && estimate_turn_tokens(&history[u]) as f64 > window_est - fixed_est - reserve_est
+                    && estimate_turn_tokens(&history[u]) as f64 > room.left()
                 {
-                    let size = (estimate_turn_tokens(&history[u]) as f64 * ratio) as u64;
+                    let size = room.real(estimate_turn_tokens(&history[u]));
                     // It's left out of the history, so the next message doesn't meet the same wall (the person still
                     // has it in their transcript).
                     self.drop_person_message(&history, u);
                     return failed(
                         3,
                         format!(
-                            "Your message (about {size} tokens) is larger than this model's context window ({window} tokens), so it can't be sent. Shorten it, or pick a model with a larger window (/model)."
+                            "Your message (about {size} tokens) is larger than this model's context window ({} tokens), so it can't be sent. Shorten it, or pick a model with a larger window (/model).",
+                            room.window
                         ),
                     );
                 }
@@ -3991,12 +3954,11 @@ impl MarvSession {
                 level = 3;
                 continue;
             }
-            let budget = V2_OVERFLOW_TARGETS[level as usize] * window_est - fixed_est - instruction - reserve_est;
-            if budget < MIN_HISTORY_BUDGET as f64 {
+            let Some(budget) = room.summary_budget(level, &instruction) else {
                 level += 1;
                 continue;
-            }
-            let request = fit_for_summary(&history, budget as u64, keep, person);
+            };
+            let request = fit_for_summary(&history, budget, keep, person);
             // The tail shrinks from the first level: the full one is what just overflowed.
             let level_tail = match level {
                 0 => tail / 2,

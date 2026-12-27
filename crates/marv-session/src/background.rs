@@ -84,6 +84,8 @@ pub struct Launch {
     pub send_now: SendNow,
     pub cancel: CancellationToken,
     pub taint: Option<Arc<TaintState>>,
+    /// The follow-up this run is for; `None`: its first run.
+    pub message: Option<String>,
 }
 
 /// The answer to a follow-up: it went to a running subagent, or a finished one carries on.
@@ -148,7 +150,7 @@ impl Subagents {
                 background,
                 line: String::new(),
             });
-            Launch { id, label: label.into(), input: input.clone(), history, send_now, cancel, taint: None }
+            Launch { id, label: label.into(), input: input.clone(), history, send_now, cancel, taint: None, message: None }
         };
         self.changed();
         launch
@@ -197,6 +199,7 @@ impl Subagents {
                 send_now,
                 cancel,
                 taint: entry.taint.clone(),
+                message: Some(message.to_string()),
             }
         };
         self.changed();
