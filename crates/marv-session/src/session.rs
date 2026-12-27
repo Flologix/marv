@@ -4290,6 +4290,10 @@ impl MarvSession {
         }
         // Again after that wait.
         self.idle(&self.state())?;
+        // Read again now that it's ours: the Marv that had it may have saved its last messages since the first read, and
+        // this session's next save would have dropped them from the file.
+        let saved = store.load(root, &saved.id).await.unwrap_or(saved);
+        self.idle(&self.state())?;
         // #319: the subagents of the conversation being left go with it (stopped, their reports dropped). Not under
         // the state lock: it tells the UI, which reads the session back.
         self.inner.browser.close();
@@ -8239,6 +8243,39 @@ mod turn_tests {
         assert_eq!(b.id(), id);
         drop(theirs);
         assert!(b.resume(ResumeTarget::Latest).await.unwrap().is_some());
+    }
+
+    // `marv -c` right after closing the Marv it was open in: what that one saved last, while this one waited for its lock,
+    // was missing, and this one's first save dropped it from the file.
+    #[tokio::test]
+    async fn a_resume_that_waited_for_the_lock_has_what_was_saved_meanwhile() {
+        let dirs = Dirs::new();
+        let sessions = Arc::new(SessionStore::new(&dirs.dir));
+        let a = scripted(&dirs, &Scripted::new(vec![say("Noted."), say("43 then.")]), |i| i.sessions = Some(sessions.clone()));
+        collect(go(&a, "remember 42")).await;
+        a.flush().await;
+        let file = sessions.file(&dirs.project, &a.id());
+        let first = std::fs::read(&file).unwrap();
+        collect(go(&a, "no, 43")).await;
+        a.close().await;
+        drop(a);
+        let last = std::fs::read(&file).unwrap();
+        // As it was before the other process's last save, which has it open.
+        std::fs::write(&file, &first).unwrap();
+        let lock = crate::session_lock::lock_file(&file);
+        let _ = std::fs::remove_file(&lock);
+        std::fs::write(&lock, "1").unwrap();
+        let theirs = std::fs::File::open(&lock).unwrap();
+        theirs.lock().unwrap();
+        let closing = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            std::fs::write(&file, &last).unwrap();
+            theirs.unlock().unwrap();
+        });
+        let b = scripted(&dirs, &Scripted::new(vec![]), |i| i.sessions = Some(sessions.clone()));
+        let resumed = b.resume(ResumeTarget::Latest).await.unwrap().unwrap();
+        closing.await.unwrap();
+        assert_eq!(resumed.transcript.last().unwrap().text, "43 then.");
     }
 
     // Each waiting save was written in full, one after the other, on a disk slower than the turn.

@@ -72,3 +72,4 @@
 - A `preToolUse` hook that denies a call can't be walked past by a call with a garbled tool name or its arguments sent as a string.
 - A subagent's change of the same length as the text it replaced, made in the second its worktree was created, could be left out of its commit.
 - `marv serve` refuses to resume a conversation whose session is still closing, instead of opening it twice.
+- A conversation resumed right after closing the Marv it was open in could be missing its last messages, and the next save then dropped them from disk.
