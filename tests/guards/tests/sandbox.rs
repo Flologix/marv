@@ -766,13 +766,20 @@ async fn an_unasked_git_write_commits_but_cant_reach_what_git_runs() {
     .await;
     assert_eq!(out.result.approval, Some(Approval::Auto), "{}", out.result.output);
     assert!(out.result.output.ends_with("[exit code 0]"), "{}", out.result.output);
-    // Past the guess at setup commands (`cd .git` first): the read-only mounts are what stop them.
+    // A setup word that isn't git's subcommand doesn't make a commit ask.
+    let out = run("git -c user.email=a@b -c user.name=n commit -q --allow-empty -m 'Fix config and remote'").await;
+    assert_eq!(out.result.approval, Some(Approval::Auto), "{}", out.result.output);
+    assert!(out.result.output.ends_with("[exit code 0]"), "{}", out.result.output);
+    // Past the guess at setup commands (`cd .git` first, a quoted subcommand): the read-only mounts are what stop them.
     for planted in [
         "cd .git && echo evil > hooks/pre-commit",
         "cd .git && printf '[core]\\n\\tfsmonitor = evil\\n' >> config",
         "cd .git && echo /tmp/evil > commondir",
         "cd .git && echo '[core]' > config.worktree",
         "mv .git .git-old && mkdir .git",
+        "git 'config' core.fsmonitor evil",
+        "git 'remote' add origin https://example.com/r.git",
+        "git 'worktree' add -q ../w",
     ] {
         let out = run(planted).await;
         assert!(!out.result.output.ends_with("[exit code 0]"), "{planted}: {}", out.result.output);
@@ -783,7 +790,7 @@ async fn an_unasked_git_write_commits_but_cant_reach_what_git_runs() {
         assert!(!project.path().join(gone).exists(), "{gone}");
     }
     let log = std::process::Command::new("git").args(["log", "--oneline"]).current_dir(project.path()).output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&log.stdout).lines().count(), 3);
+    assert_eq!(String::from_utf8_lossy(&log.stdout).lines().count(), 4);
     // Changing the repository's setup is asked, as before.
     run("git remote add origin https://example.com/r.git").await;
     assert_eq!(approver.requests().len(), 1);

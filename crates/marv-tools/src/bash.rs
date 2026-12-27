@@ -693,14 +693,35 @@ static GIT_READ_ONLY: LazyLock<regex::Regex> =
 /// config, hooks, modules or worktrees, which stay read-only for one that runs without asking, or make a repository
 /// (`git init`, whose new `.git` would be removed afterwards). Asked as before, so they work. Only a guess at what the
 /// command needs, never the rule: the read-only mounts are.
+///
+/// The word counts only as git's subcommand, with git's own options before it (`git -C sub config`): anywhere after
+/// `git`, it made `git commit -am "Fix config parsing"` and `git add src/config.rs` ask in yolo, and `marv -p` refuse
+/// them.
 static GIT_SETUP: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(concat!(
-        r"\bgit\b[^|;&\n]*\b(config|remote|submodule|worktree|sparse-checkout|init|clone|maintenance|lfs\s+install|flow\s+init)\b",
+        r#"\bgit(\s+(-[cC]|--(git-dir|work-tree|namespace|config-env))\s+("[^"]*"|'[^']*'|[^\s"'|;&])+"#,
+        r#"|\s+--?[A-Za-z-]+(=("[^"]*"|'[^']*'|[^\s"'|;&])*)?)*"#,
+        r"\s+(config|remote|submodule|worktree|sparse-checkout|init|clone|maintenance|lfs\s+install|flow\s+init)\b",
         r"|\bgit\b[^|;&\n]*\bbranch\b[^|;&\n]*(\s-u\b|--set-upstream|--unset-upstream|--track)",
         r"|\b(husky|lefthook|overcommit|pre-commit\s+install)\b|core\.hooksPath|\.git/(config|hooks|info|modules|worktrees|commondir)",
     ))
     .unwrap()
 });
+
+/// `git config` that only reads: a key alone, `get`, `--get…`, `--list`. A commit that took its author from there
+/// (`git -c user.name="$(git config user.name || echo …)" commit`, seen in Nebula) asked every time.
+static GIT_CONFIG_READ: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(concat!(
+        r"\bgit\s+config\s+((--(get|get-all|get-regexp|show-origin|show-scope|global|local|system)|get)\s+)*",
+        r"([A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+|--list|-l|list)[ \t]*(2>\s*/dev/null[ \t]*)?(?<end>\|\||&&|[|;)`\n]|$)",
+    ))
+    .unwrap()
+});
+
+/// Whether a command changes the repository's setup ([`GIT_SETUP`]), its reads of git's config left out.
+fn changes_git_setup(command: &str) -> bool {
+    GIT_SETUP.is_match(&GIT_CONFIG_READ.replace_all(command, " $end"))
+}
 
 /// Whether a `git_write` command can run without asking (yolo, `approveSandboxed`): bubblewrap (Seatbelt keeps asking),
 /// not in the home folder (shown read-only), a plain `.git` folder ([`git_write_supported`]), and not a command that
@@ -708,7 +729,7 @@ static GIT_SETUP: LazyLock<regex::Regex> = LazyLock::new(|| {
 fn git_write_unasked(input: &BashInput, ctx: &ToolContext) -> bool {
     cfg!(target_os = "linux")
         && !marv_sandbox::home_project(&ctx.root, &ctx.sandbox.home)
-        && !GIT_SETUP.is_match(&input.command)
+        && !changes_git_setup(&input.command)
         && git_write_supported(&ctx.root)
 }
 
@@ -2032,14 +2053,38 @@ mod tests {
             ..ToolContext::new(root.path())
         };
         let unasked = |command: &str| Bash.auto_safe(&git_bash(command, true), &ctx);
-        for command in
-            ["git commit -am x", "git checkout -b feature", "git merge feature", "git stash", "git rebase main", "git tag v1"]
-        {
+        for command in [
+            "git commit -am x",
+            "git checkout -b feature",
+            "git merge feature",
+            "git stash",
+            "git rebase main",
+            "git tag v1",
+            // The setup words in a message, a path or a branch name, not as git's subcommand.
+            "git commit -am \"Fix config parsing\"",
+            "git add src/config.rs && git commit -m 'Add remote cache'",
+            "git checkout -b init/worktree",
+            "git --no-pager -c core.autocrlf=false commit -m 'clone the config'",
+            // Reading the config changes nothing.
+            r#"git add . && git -c user.name="$(git config user.name || echo 'Marv (x)')" -c user.email="$(git config user.email)" commit -m x"#,
+            "git config --get remote.origin.url; git commit -am x",
+            "git config --list | grep user && git commit -m y",
+            "git config user.name 2>/dev/null\ngit commit -m y",
+        ] {
             assert_eq!(unasked(command), cfg!(target_os = "linux"), "{command}");
         }
         for command in [
             "git remote add origin x",
             "git config user.name x",
+            "git config --unset user.name",
+            "git config --global user.name x",
+            "git config --edit",
+            "git config user.name; git config user.name x",
+            "git config user.name && git remote add origin x",
+            "git -C sub config user.name x",
+            "git -c user.name='A B' --git-dir .git --no-pager config user.name x",
+            "git -c user.name=\"A B\" remote add origin x",
+            "git commit -m x && git clone y",
             "git branch -u origin/main",
             "git submodule add x",
             "git worktree add ../w",
