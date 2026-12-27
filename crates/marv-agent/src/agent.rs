@@ -102,7 +102,7 @@
 //!   `#` art copied into the reasoning ended the run with 8 minutes left and nothing written). The provider asks once
 //!   more itself, then gives up with a `Discard` (cause `Degenerate`) and an `Error`. The loop treats that pair as
 //!   [`StepOutcome::Degenerate`]: nothing of the reply enters the history, a `Retry` event (cause `Degenerate`) says
-//!   so, and the conversation goes on with [`DEGENERATE_NOTE`], up to [`MAX_DEGENERATE_RECOVERIES`] times a turn (as
+//!   so, and the conversation goes on with [`DEGENERATE_NOTE`], up to [`MAX_DEGENERATE_RECOVERIES`] times in a row (as
 //!   with reasoning-only cut-offs); past that the error ends the run as before.
 //! - **#90 announced next step, no tool call**: a plain answer that ends by announcing what it
 //!   will do next ("Now checking issue #7 before commenting:") is how a turn dies halfway (2 of
@@ -342,7 +342,7 @@ pub fn tool_loop_final_note(repeat_count: usize, name: &str, arguments: &str) ->
     )
 }
 
-/// marv-rs: how many times a turn the loop goes on after the provider gave up on a degenerate reply (#96).
+/// marv-rs: how many times in a row the loop goes on after the provider gave up on a degenerate reply (#96).
 pub const MAX_DEGENERATE_RECOVERIES: u32 = 2;
 
 /// marv-rs: told to the model when the provider gave up on its reply for degenerating twice (#96).
@@ -1281,7 +1281,7 @@ pub struct LoopState {
     empties: u32,
     /// Text loops in a row.
     text_loops: u32,
-    /// Degenerate replies the provider gave up on that this turn went on past (#96).
+    /// Degenerate replies the provider gave up on (#96), since the last step that finished.
     degenerates: u32,
     /// #90: how many announced next steps this turn continued past. Another is continued only after real work since
     /// the last one, up to [`MAX_ANNOUNCED_CONTINUES`]; else it ends the run, still logged as an event.
@@ -1788,7 +1788,7 @@ impl LoopState {
                 self.next_step();
             }
             // The provider gave up on a reply that degenerated twice (#96): it was discarded, so nothing of it reaches
-            // the history. Like a reasoning-only cut-off, the turn goes on with a note, a bounded number of times.
+            // the history. Like a reasoning-only cut-off, the turn goes on with a note, a bounded number of times in a row.
             StepOutcome::Degenerate(message) => {
                 self.degenerates += 1;
                 if self.degenerates > MAX_DEGENERATE_RECOVERIES {
@@ -1843,6 +1843,7 @@ impl LoopState {
                     _ => {
                         self.cut_offs = 0;
                         self.effort_drops = 0;
+                        self.degenerates = 0;
                         self.run_calls(reply, aborted);
                     }
                 }
@@ -5020,6 +5021,17 @@ mod tests {
         assert_eq!(provider.requests().len() as u32, MAX_DEGENERATE_RECOVERIES + 1);
         assert!(events.iter().any(|e| matches!(e, LoopEvent::Error(m) if m.contains("degenerated again"))));
         assert_eq!(end(&events), Some(StopReason::Error));
+    }
+
+    #[tokio::test]
+    async fn degenerate_replies_with_work_between_them_never_end_a_long_run() {
+        // Counted per turn, the third in hours of work ended it with an error.
+        let mut script: Vec<_> =
+            (0..6).flat_map(|i| [degenerated(), use_tools(&[call(&format!("c{i}"), &format!("f{i}.ts"))])]).collect();
+        script.push(say("Done."));
+        let events = collect(options(Arc::new(ScriptedProvider::new(script)), &history(vec![user("go")]), plain())).await;
+        assert_eq!(degenerate_retries(&events), [(1, 2); 6]);
+        assert_eq!(end(&events), Some(StopReason::End));
     }
 
     #[tokio::test]
