@@ -2,9 +2,10 @@
 //!
 //! Ports Marv's `src/tools/glob.ts`.
 //!
-//! - The file list is `files::files_under` (git ls-files, so `.gitignore` applies; the walk outside a repo skips
+//! - The file list is `files::files_to_search` (git ls-files, so `.gitignore` applies; the walk outside a repo skips
 //!   node_modules, dist, …). The pattern matches paths relative to `path` (`**/*.ts`, `src/*.tsx` only directly in
 //!   src). Sorted; at most [`MAX_RESULTS`] = 200, then a "narrow the pattern" note.
+//!   marv-rs: an ignored folder named by `path` is listed too, with a note.
 //! - Matching is `globset` with `literal_separator` (`*` stays within one folder, as in Bun.Glob); `**`, braces,
 //!   classes and dotfiles behave like Bun.Glob's (checked against Bun in [`tests`]). An invalid pattern is an error
 //!   the model can fix (Bun.Glob matched nothing instead).
@@ -13,8 +14,9 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::files::{files_under, git_env_for, is_directory, project_path, resolve_in_project, root_of, shown_under};
+use crate::files::{files_to_search, git_env_for, is_directory, project_path, resolve_in_project, root_of, shown_under};
 use crate::repair::repair_path_field;
+use crate::schema_repair::Alias;
 use crate::types::{Repaired, Tool, ToolContext, ToolError, ToolOutput};
 
 pub const MAX_RESULTS: usize = 200;
@@ -49,6 +51,9 @@ impl Tool for Glob {
             "additionalProperties": false
         })
     }
+    fn aliases(&self) -> &'static [Alias] {
+        &[Alias::Field("directory", "path"), Alias::Field("dir", "path")]
+    }
     fn kind(&self) -> marv_core::ToolKind {
         marv_core::ToolKind::Read
     }
@@ -76,14 +81,16 @@ impl Tool for Glob {
         let root = root_of(ctx, &dir);
         let base = project_path(root, &dir);
         let matcher = glob_matcher(&input.pattern)?;
-        let matches: Vec<String> = files_under(root, &base, &git_env_for(ctx, root))
-            .await?
+        let listing = files_to_search(root, &base, &git_env_for(ctx, root)).await?;
+        let note = listing.note.map(|note| format!("\n\n{note}")).unwrap_or_default();
+        let matches: Vec<String> = listing
+            .files
             .into_iter()
             .filter(|file| matcher.is_match(if base == "." { file.as_str() } else { &file[base.len() + 1..] }))
             .map(|file| shown_under(ctx, root, file))
             .collect();
         if matches.is_empty() {
-            return Ok(ToolOutput::ok("No files match.", "0 files"));
+            return Ok(ToolOutput::ok(format!("No files match.{note}"), "0 files"));
         }
         let shown = matches[..matches.len().min(MAX_RESULTS)].join("\n");
         let more = if matches.len() > MAX_RESULTS {
@@ -92,7 +99,7 @@ impl Tool for Glob {
             String::new()
         };
         let n = matches.len();
-        Ok(ToolOutput::ok(format!("{shown}{more}"), format!("{n} file{}", if n == 1 { "" } else { "s" })))
+        Ok(ToolOutput::ok(format!("{shown}{more}{note}"), format!("{n} file{}", if n == 1 { "" } else { "s" })))
     }
 }
 
@@ -115,6 +122,17 @@ mod tests {
     async fn run(root: &TempDir, args: Value) -> ToolOutcome {
         let call = ToolCall { id: "g".into(), name: "glob".into(), arguments: args.to_string() };
         run_tool(&call, &ToolContext::new(root.path()), builtin_tools()).await
+    }
+
+    #[tokio::test]
+    async fn an_ignored_folder_named_by_path_is_listed_with_a_note() {
+        let root = project("glob-ignored");
+        git(root.path(), &["init", "-q"]);
+        root.write(".gitignore", "node_modules/\n");
+        root.write("node_modules/react/a.js", "x\n");
+        let out = run(&root, json!({"pattern": "*.js", "path": "node_modules/react"})).await.result.output;
+        assert!(out.starts_with("node_modules/react/a.js\n\n(node_modules/react is normally left out"), "{out}");
+        assert_eq!(run(&root, json!({"pattern": "**/a.js"})).await.result.output, "No files match.");
     }
 
     #[test]

@@ -63,8 +63,9 @@ use marv_sandbox::paths::is_inside;
 use marv_sandbox::protected::{ProtectedRule, created_note, nested_git_dirs, protected_snapshot, revert_created, scan_created};
 
 use crate::github::redact::{redact, redacted_note};
-use crate::output::{cut_for_call, cut_for_model};
+use crate::output::{cut_for_call, cut_for_model, plain_terminal};
 use crate::repair::repair_timeout_field;
+use crate::schema_repair::Alias;
 use crate::types::{Door, Preview, Repaired, Scope, Tool, ToolContext, ToolError, ToolOutput};
 
 pub const DEFAULT_TIMEOUT_S: u64 = 120;
@@ -129,6 +130,9 @@ pub struct CommandResult {
     /// (`cd dir && server > log 2>&1 &` backgrounds a subshell that keeps the pipe); the call returned without waiting
     /// for it, and what it prints from then on isn't shown.
     pub held_open: bool,
+    /// After a timeout: the command lines still running when it came ([`marv_sandbox::still_running`]), named in the
+    /// result with [`STILL_RUNNING_NOTE`].
+    pub running: Vec<String>,
 }
 
 /// One command to run.
@@ -342,9 +346,14 @@ pub async fn run_command(
     let swept: std::sync::Mutex<Option<Sweep>> = std::sync::Mutex::new(None);
     // Set by a kill sent before the program's exit was seen (a timeout, a stop, a resend).
     let killed = std::sync::atomic::AtomicBool::new(false);
+    // What still ran at the first kill, looked at just before it.
+    let running: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
     let kill = |child: &mut tokio::process::Child| {
         if !swept.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
             killed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        if let Some(pid) = pid {
+            running.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| marv_sandbox::still_running(pid));
         }
         match pid {
             Some(pid) if !sandboxed => marv_sandbox::kill_group(pid),
@@ -497,7 +506,8 @@ pub async fn run_command(
     if sandboxed && exit_code.is_some_and(|c| c != 0) && output.trim().is_empty() && !errors.trim().is_empty() {
         output = format!("[sandbox failed to start: {}]\n", errors.trim());
     }
-    CommandResult { output, exit_code, timed_out, aborted, timeout: Some(timeout), held_open }
+    let running = running.into_inner().unwrap_or_else(|e| e.into_inner()).filter(|_| timed_out).unwrap_or_default();
+    CommandResult { output, exit_code, timed_out, aborted, timeout: Some(timeout), held_open, running }
 }
 
 /// How long the output pipes are still read after a timeout or a stop killed the command: a process that left its
@@ -692,14 +702,35 @@ static GIT_READ_ONLY: LazyLock<regex::Regex> =
 /// config, hooks, modules or worktrees, which stay read-only for one that runs without asking, or make a repository
 /// (`git init`, whose new `.git` would be removed afterwards). Asked as before, so they work. Only a guess at what the
 /// command needs, never the rule: the read-only mounts are.
+///
+/// The word counts only as git's subcommand, with git's own options before it (`git -C sub config`): anywhere after
+/// `git`, it made `git commit -am "Fix config parsing"` and `git add src/config.rs` ask in yolo, and `marv -p` refuse
+/// them.
 static GIT_SETUP: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(concat!(
-        r"\bgit\b[^|;&\n]*\b(config|remote|submodule|worktree|sparse-checkout|init|clone|maintenance|lfs\s+install|flow\s+init)\b",
+        r#"\bgit(\s+(-[cC]|--(git-dir|work-tree|namespace|config-env))\s+("[^"]*"|'[^']*'|[^\s"'|;&])+"#,
+        r#"|\s+--?[A-Za-z-]+(=("[^"]*"|'[^']*'|[^\s"'|;&])*)?)*"#,
+        r"\s+(config|remote|submodule|worktree|sparse-checkout|init|clone|maintenance|lfs\s+install|flow\s+init)\b",
         r"|\bgit\b[^|;&\n]*\bbranch\b[^|;&\n]*(\s-u\b|--set-upstream|--unset-upstream|--track)",
         r"|\b(husky|lefthook|overcommit|pre-commit\s+install)\b|core\.hooksPath|\.git/(config|hooks|info|modules|worktrees|commondir)",
     ))
     .unwrap()
 });
+
+/// `git config` that only reads: a key alone, `get`, `--get…`, `--list`. A commit that took its author from there
+/// (`git -c user.name="$(git config user.name || echo …)" commit`, seen in Nebula) asked every time.
+static GIT_CONFIG_READ: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(concat!(
+        r"\bgit\s+config\s+((--(get|get-all|get-regexp|show-origin|show-scope|global|local|system)|get)\s+)*",
+        r"([A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+|--list|-l|list)[ \t]*(2>\s*/dev/null[ \t]*)?(?<end>\|\||&&|[|;)`\n]|$)",
+    ))
+    .unwrap()
+});
+
+/// Whether a command changes the repository's setup ([`GIT_SETUP`]), its reads of git's config left out.
+fn changes_git_setup(command: &str) -> bool {
+    GIT_SETUP.is_match(&GIT_CONFIG_READ.replace_all(command, " $end"))
+}
 
 /// Whether a `git_write` command can run without asking (yolo, `approveSandboxed`): bubblewrap (Seatbelt keeps asking),
 /// not in the home folder (shown read-only), a plain `.git` folder ([`git_write_supported`]), and not a command that
@@ -707,7 +738,7 @@ static GIT_SETUP: LazyLock<regex::Regex> = LazyLock::new(|| {
 fn git_write_unasked(input: &BashInput, ctx: &ToolContext) -> bool {
     cfg!(target_os = "linux")
         && !marv_sandbox::home_project(&ctx.root, &ctx.sandbox.home)
-        && !GIT_SETUP.is_match(&input.command)
+        && !changes_git_setup(&input.command)
         && git_write_supported(&ctx.root)
 }
 
@@ -728,6 +759,23 @@ async fn wait_for_git_write(root: &Path, cancel: &tokio_util::sync::Cancellation
     }
 }
 
+/// After a timeout's list of what still ran: the usual cause, a program done with its work that never exits. Seen in
+/// a Nebula simulation (2026-11-08): a script printed "screenshot saved" and then held the command for its whole
+/// 120 s, its socket and server still open, and the model blamed Chromium.
+pub const STILL_RUNNING_NOTE: &str = "A program that has finished its work but keeps a server, socket or timer open never exits: close them or end it yourself (process.exit() in a Node script), so the command ends when the work does.";
+/// A still running program's command line, as the result shows it.
+const MAX_RUNNING_CHARS: usize = 100;
+
+/// Takes the secrets out of the still running programs' command lines (a shell expands `$MARV_SECRET_X` into them),
+/// before [`format_output_with`] cuts them: half a secret isn't recognised any more.
+fn redact_running(result: &mut CommandResult, ctx: &ToolContext) {
+    for line in &mut result.running {
+        ctx.secrets.redact_in(line);
+        ctx.user_secrets.redact_in(line);
+        *line = redact(line).text;
+    }
+}
+
 /// The command's result as the model sees it: output (start and end if long), then how it ended.
 pub fn format_output(result: &CommandResult) -> String {
     format_output_with(result, cut_for_model)
@@ -739,7 +787,17 @@ pub fn format_output_with(result: &CommandResult, cut: impl FnOnce(&str) -> Stri
     let text = if result.output.trim().is_empty() { "(no output)".to_string() } else { cut(trimmed) };
     let ending = if result.timed_out {
         // Math.round(ms / 1000), as Marv.
-        format!("[timed out after {}s]", result.timeout.map_or(0, |t| (t.as_millis() + 500) / 1000))
+        let ending = format!("[timed out after {}s]", result.timeout.map_or(0, |t| (t.as_millis() + 500) / 1000));
+        if result.running.is_empty() {
+            ending
+        } else {
+            let shown = |line: &String| match line.char_indices().nth(MAX_RUNNING_CHARS) {
+                Some((cut, _)) => format!("- {}…", &line[..cut]),
+                None => format!("- {line}"),
+            };
+            let list = result.running.iter().map(shown).collect::<Vec<_>>().join("\n");
+            format!("Marv: still running when the time ran out (now stopped):\n{list}\n{STILL_RUNNING_NOTE}\n\n{ending}")
+        }
     } else if result.aborted {
         "[stopped by the user]".to_string()
     } else {
@@ -853,6 +911,9 @@ impl Tool for Bash {
             "required": ["command"],
             "additionalProperties": false
         })
+    }
+    fn aliases(&self) -> &'static [Alias] {
+        &[Alias::Field("cmd", "command"), Alias::Field("script", "command")]
     }
     fn kind(&self) -> marv_core::ToolKind {
         marv_core::ToolKind::Execute
@@ -1037,8 +1098,9 @@ impl Bash {
             // A second line behind host_env's filter, for GitHub's token shapes only (redact()): other secrets a
             // command prints itself aren't caught, which is why each host command is shown and asked first. Before
             // the cut, so the saved output (#61) is redacted too.
-            let shown = redact(&result.output);
+            let shown = redact(&plain_terminal(&result.output));
             result.output = shown.text;
+            redact_running(&mut result, ctx);
             let note = if shown.count > 0 { format!("\n{}", redacted_note(shown.count)) } else { String::new() };
             let redacted = if shown.count > 0 { format!(" · {} redacted", shown.count) } else { String::new() };
             let summary = format!("{} · on your machine{redacted}", command_summary(&result, timeout));
@@ -1049,7 +1111,9 @@ impl Bash {
             out.provenance = marv_core::Provenance::Network;
             return Ok(out);
         }
-        let (result, source, summary) = run_in_project(input, ctx, timeout).await?;
+        let (mut result, source, summary) = run_in_project(input, ctx, timeout).await?;
+        redact_running(&mut result, ctx);
+        result.output = plain_terminal(&result.output).into_owned();
         let text = format_output_with(&result, |t| cut_for_call(t, ctx, source));
         // A file the model was shown whole (`cat src/a.js`) counts as read, so its first edit isn't refused and retried.
         crate::shown::record_files_shown(ctx, &input.command, &text);
@@ -2012,6 +2076,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_progress_bar_doesnt_push_the_error_out() {
+        let root = TempDir::new("bash-progress");
+        let bar = "for i in $(seq 1000); do printf '\\r%s/1000 [%090d]' $i 0; done";
+        let call = bash(&format!("printf '\\033[31mboom\\033[0m\\n'; {bar}; echo; {bar}; echo; exit 3"));
+        for sandbox in [false, true] {
+            if sandbox && !sandbox_available() {
+                continue;
+            }
+            let out = Bash.run(&call, &tool_ctx(&root, sandbox)).await.unwrap().output;
+            assert!(out.starts_with("boom\n1/1000 [") && out.contains("(998 progress updates left out)"), "{out}");
+            assert!(out.ends_with("[exit code 3]") && out.len() < 1000, "{} {out}", out.len());
+        }
+    }
+
+    /// A Nebula simulation (2026-11-08): a script done with its work that never exited held the command for 120 s,
+    /// and "timed out" alone led the model to blame the wrong process. The timeout names what still ran.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_timeout_names_what_was_still_running() {
+        let root = TempDir::new("bash-still-running");
+        for sandbox in [false, true] {
+            if sandbox && !sandbox_available() {
+                continue;
+            }
+            let options = RunOptions {
+                sandbox,
+                timeout: Duration::from_millis(1000),
+                ..options("echo 'screenshot saved'; sleep 31 & sleep 32; echo never", root.path())
+            };
+            let result = run_command(options, &Sandbox::from_env(true), &CancellationToken::new()).await;
+            assert!(result.timed_out, "{result:?}");
+            assert!(result.running.iter().any(|r| r == "sleep 31"), "sandbox {sandbox}: {result:?}");
+            assert!(result.running.iter().any(|r| r == "sleep 32"), "sandbox {sandbox}: {result:?}");
+            assert!(!result.running.iter().any(|r| r.contains("bwrap") || r.contains("exec 2>&1")), "{result:?}");
+            let shown = format_output(&result);
+            assert!(shown.contains("Marv: still running when the time ran out (now stopped):\n- sleep 3"), "{shown}");
+            assert!(shown.ends_with(&format!("{STILL_RUNNING_NOTE}\n\n[timed out after 1s]")), "{shown}");
+        }
+        // A command that ended by itself names nothing.
+        assert!(run("echo ok", root.path()).await.running.is_empty());
+        let long = CommandResult { timed_out: true, running: vec!["x".repeat(200)], ..Default::default() };
+        assert!(format_output(&long).contains(&format!("\n- {}…\n", "x".repeat(100))));
+    }
+
+    #[tokio::test]
     async fn a_git_write_that_needs_the_config_says_how_to_get_it() {
         require_bwrap!();
         let root = repo("bash-git-write-setup");
@@ -2028,14 +2137,38 @@ mod tests {
             ..ToolContext::new(root.path())
         };
         let unasked = |command: &str| Bash.auto_safe(&git_bash(command, true), &ctx);
-        for command in
-            ["git commit -am x", "git checkout -b feature", "git merge feature", "git stash", "git rebase main", "git tag v1"]
-        {
+        for command in [
+            "git commit -am x",
+            "git checkout -b feature",
+            "git merge feature",
+            "git stash",
+            "git rebase main",
+            "git tag v1",
+            // The setup words in a message, a path or a branch name, not as git's subcommand.
+            "git commit -am \"Fix config parsing\"",
+            "git add src/config.rs && git commit -m 'Add remote cache'",
+            "git checkout -b init/worktree",
+            "git --no-pager -c core.autocrlf=false commit -m 'clone the config'",
+            // Reading the config changes nothing.
+            r#"git add . && git -c user.name="$(git config user.name || echo 'Marv (x)')" -c user.email="$(git config user.email)" commit -m x"#,
+            "git config --get remote.origin.url; git commit -am x",
+            "git config --list | grep user && git commit -m y",
+            "git config user.name 2>/dev/null\ngit commit -m y",
+        ] {
             assert_eq!(unasked(command), cfg!(target_os = "linux"), "{command}");
         }
         for command in [
             "git remote add origin x",
             "git config user.name x",
+            "git config --unset user.name",
+            "git config --global user.name x",
+            "git config --edit",
+            "git config user.name; git config user.name x",
+            "git config user.name && git remote add origin x",
+            "git -C sub config user.name x",
+            "git -c user.name='A B' --git-dir .git --no-pager config user.name x",
+            "git -c user.name=\"A B\" remote add origin x",
+            "git commit -m x && git clone y",
             "git branch -u origin/main",
             "git submodule add x",
             "git worktree add ../w",

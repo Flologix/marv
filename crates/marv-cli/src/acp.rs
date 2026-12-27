@@ -584,7 +584,7 @@ fn updates_for(event: &SessionEvent, link: &Link) -> Vec<Value> {
                 vec![json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": text}})]
             }
             LoopEvent::ToolStart { call, label } => {
-                let arguments: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+                let arguments: Value = marv_tools::arguments_as_read(call, marv_tools::builtin_tools()).unwrap_or(Value::Null);
                 let locations: Vec<Value> =
                     call_path(&arguments, root).map(|p| json!({"path": p.display().to_string()})).into_iter().collect();
                 let update = json!({
@@ -606,7 +606,7 @@ fn updates_for(event: &SessionEvent, link: &Link) -> Vec<Value> {
                     let at = open.iter().position(|c| c.id == call.id);
                     at.map(|i| open.remove(i).arguments)
                 }
-                .unwrap_or_else(|| serde_json::from_str(&call.arguments).unwrap_or(Value::Null));
+                .unwrap_or_else(|| marv_tools::arguments_as_read(call, marv_tools::builtin_tools()).unwrap_or(Value::Null));
                 let display = run.display.as_ref().and_then(|d| d.downcast_ref::<marv_session::ToolDisplay>());
                 let failed = run.result.is_error || run.declined || run.approval == marv_agent::ApprovalRecord::Declined;
                 let diff = display.and_then(|d| d.diff.as_ref()).zip(call_path(&arguments, root));

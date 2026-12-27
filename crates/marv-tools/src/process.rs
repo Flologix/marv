@@ -22,6 +22,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::output::plain_terminal;
 use crate::types::{Preview, ProcessInfo, ProcessState, Scope, Tool, ToolContext, ToolError, ToolOutput};
 
 /// Said when a call has no process door: subagents (their process would outlive their report), or a session without
@@ -32,6 +33,9 @@ pub const SERVE_SENTENCE: &str =
     " serve (with path, and optionally port) serves a project folder such as dist as a static website, no command needed.";
 /// The most lines `logs` returns.
 pub const MAX_LOG_LINES: usize = 400;
+/// The most of one log line `logs` and `start` show: a minified bundle or a data dump on one line was up to the whole
+/// kept log.
+const MAX_LOG_LINE_CHARS: usize = 2_000;
 /// What `logs` returns without `lines`.
 pub const DEFAULT_LOG_LINES: usize = 50;
 
@@ -340,7 +344,7 @@ impl Tool for ProcessTool {
             }
             ProcessAction::Logs => {
                 let lines = input.lines.map_or(DEFAULT_LOG_LINES, |l| l as usize);
-                let text = processes.logs(name, lines)?;
+                let text = shown_log(&processes.logs(name, lines)?, ctx);
                 let info = processes.list().into_iter().find(|p| p.name == name);
                 let shown = if text.is_empty() { 0 } else { text.split('\n').count() };
                 let shown_text = plural(shown, "line", "s");
@@ -366,7 +370,7 @@ impl Tool for ProcessTool {
                 }
                 let folder = serve_folder(input, ctx)?;
                 let started = processes.serve(&folder, input.port.map(|p| p as u16)).await?;
-                Ok(start_output(&started.info, &started.output, processes.one_shot()))
+                Ok(start_output(&started.info, &shown_log(&started.output, ctx), processes.one_shot()))
             }
             ProcessAction::Start => {
                 // Checked again here, so no path to run() skips the door (preview refuses first).
@@ -381,10 +385,23 @@ impl Tool for ProcessTool {
                 } else {
                     processes.start_with_env(command, input.name.as_deref(), network, env).await?
                 };
-                Ok(start_output(&started.info, &started.output, processes.one_shot()))
+                Ok(start_output(&started.info, &shown_log(&started.output, ctx), processes.one_shot()))
             }
         }
     }
+}
+
+/// A process's output as the model sees it: without colour codes and progress redraws, each line at most
+/// [`MAX_LOG_LINE_CHARS`]. The secrets go before the cut, which could leave half of one that isn't recognised later.
+fn shown_log(log: &str, ctx: &ToolContext) -> String {
+    let mut log = plain_terminal(log).into_owned();
+    ctx.secrets.redact_in(&mut log);
+    ctx.user_secrets.redact_in(&mut log);
+    let cut = |line: &str| match line.char_indices().nth(MAX_LOG_LINE_CHARS) {
+        Some((at, _)) => format!("{}… (line truncated: {} characters)", &line[..at], line.chars().count()),
+        None => line.to_string(),
+    };
+    log.split('\n').map(cut).collect::<Vec<_>>().join("\n")
 }
 
 /// In a one-shot run the process dies with Marv, right after the reply: the model may use it, never promise it (#86).
@@ -505,6 +522,17 @@ mod tests {
         let call = ToolCall { id: "c1".into(), name: "process".into(), arguments: args.to_string() };
         let tools: Vec<crate::ToolRef> = vec![Arc::new(ProcessTool)];
         run_tool(&call, ctx, &tools).await.result
+    }
+
+    #[test]
+    fn a_log_is_shown_without_redraws_colours_or_endless_lines() {
+        let ctx = ToolContext::new("/p");
+        assert_eq!(
+            shown_log("\x1b[32mready\x1b[0m\n1%\r2%\r3%\r4%\nend", &ctx),
+            "ready\n1%\n(2 progress updates left out)\n4%\nend"
+        );
+        let long = shown_log(&format!("a\n{}", "x".repeat(50_000)), &ctx);
+        assert_eq!(long, format!("a\n{}… (line truncated: 50000 characters)", "x".repeat(MAX_LOG_LINE_CHARS)));
     }
 
     #[tokio::test]

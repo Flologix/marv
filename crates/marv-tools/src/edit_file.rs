@@ -32,6 +32,7 @@ use crate::file_lock::with_file_lock;
 use crate::files::{is_directory, project_path, refuse_git_in, require_regular_file, resolve_in_project, touches_git};
 use crate::read_file::numbered_line;
 use crate::repair::repair_path_field;
+use crate::schema_repair::Alias;
 use crate::syntax::{broken_by, syntax_note};
 use crate::types::{Preview, Repaired, Scope, Tool, ToolContext, ToolError, ToolOutput};
 
@@ -122,6 +123,9 @@ pub async fn plan(input: &EditFileInput, ctx: &ToolContext) -> Result<Plan, Tool
         EditResult::Ambiguous { count } => Err(ToolError(format!(
             "old_string appears {count} times in {shown}. Include more of the surrounding lines so it matches exactly once, or set replace_all to change all {count}."
         ))),
+        EditResult::UnclearIndentation { line } => Err(ToolError(format!(
+            "Nothing was changed: old_string matches line {line} of {shown} only without part of its indentation, so it isn't clear how far new_string's other lines should be indented. Copy old_string with all of the line's leading whitespace (what follows the → in read_file), and indent every line of new_string as it should be in the file."
+        ))),
         EditResult::NotFound => {
             // #314: read_file shows a notebook as cells, which aren't the file's text.
             let notebook = if absolute.extension().is_some_and(|e| e.eq_ignore_ascii_case("ipynb")) {
@@ -181,6 +185,20 @@ impl Tool for EditFile {
             "required": ["path", "old_string", "new_string"],
             "additionalProperties": false
         })
+    }
+    fn aliases(&self) -> &'static [Alias] {
+        &[
+            Alias::Field("file_path", "path"),
+            Alias::Field("filepath", "path"),
+            Alias::Field("filename", "path"),
+            Alias::Field("file", "path"),
+            Alias::Field("old_str", "old_string"),
+            Alias::Field("old_text", "old_string"),
+            Alias::Field("search", "old_string"),
+            Alias::Field("new_str", "new_string"),
+            Alias::Field("new_text", "new_string"),
+            Alias::Field("replace", "new_string"),
+        ]
     }
     fn kind(&self) -> marv_core::ToolKind {
         marv_core::ToolKind::Write

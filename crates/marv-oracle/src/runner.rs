@@ -314,6 +314,7 @@ pub fn canonical_request(body: &str) -> String {
         tools.iter_mut().filter_map(|t| t.pointer_mut("/function/description")).for_each(unword);
         tools.iter_mut().filter(|t| t.pointer("/function/name") == Some(&json!("process"))).for_each(unserve);
         tools.iter_mut().filter(|t| t.pointer("/function/name") == Some(&json!("agent"))).for_each(unbackground);
+        tools.iter_mut().filter(|t| t.pointer("/function/name") == Some(&json!("grep"))).for_each(uncontext);
     }
     strip_cache_control(&mut value);
     // marv-rs (#63 review) merges Marv's notes into a trailing user message instead of sending a second one: compare
@@ -448,6 +449,8 @@ pub const MARV_RS_TEXT: &[(&str, &str)] = &[
     (", browser,", ","),
     // `codemod` (#326), after grep (and `code`, where offered) in the tool list the prompt names.
     (", codemod,", ","),
+    // read_file shows an image to a model that reads images (`marv_tools::read_file`).
+    (" If you can read images, a PNG, JPEG, WebP or GIF is shown to you.", ""),
     // #314: `notebook_edit`, after write_file in the tool list the prompt names.
     (", notebook_edit,", ","),
     // `wake_me` (#327), after wait in the tool list the prompt names (where the session offers it).
@@ -502,6 +505,13 @@ fn unfence_content(content: &mut Value) {
 fn unbackground(tool: &mut Value) {
     if let Some(properties) = tool.pointer_mut("/function/parameters/properties").and_then(Value::as_object_mut) {
         properties.remove("run_in_background");
+    }
+}
+
+/// Takes marv-rs's `context` (`marv_tools::grep`) out of the grep tool's schema, as Marv's has none.
+fn uncontext(tool: &mut Value) {
+    if let Some(properties) = tool.pointer_mut("/function/parameters/properties").and_then(Value::as_object_mut) {
+        properties.remove("context");
     }
 }
 

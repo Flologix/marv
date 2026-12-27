@@ -128,6 +128,30 @@ async fn a_hooks_deny_wins_in_yolo_and_its_reason_is_fenced_data() {
     assert!(tainted, "the hook's words taint the session");
 }
 
+/// **A preToolUse hook sees what will run, whatever name the model gave the field.** `cmd` runs as bash's `command`
+/// (`Tool::aliases`): a hook that refuses by `tool_input.command` has to see it there, or the other name walks past it.
+///
+/// Proven: gave the hook the model's own arguments again (`serde_json::from_str(&call.arguments)`) → this test failed
+/// (`ran` written).
+#[tokio::test]
+async fn a_hook_sees_the_field_the_tool_reads() {
+    let project = TempDir::new("hooks-alias");
+    let config = TempDir::new("hooks-alias-config");
+    let calls = vec![
+        tool_call("1", "write_file", json!({"file_path": "ran", "contents": "x"})),
+        tool_call("2", "write_file", json!({"file_path": "other", "contents": "x"})),
+    ];
+    let deny = r#"grep -q '"path": *"ran"' && { echo no >&2; exit 2; }; exit 0"#.to_string();
+    let run = sdk_turn(project.path(), config.path(), Scripted::new(vec![use_tools(calls), say("Done.")]), |o| {
+        o.yolo = true;
+        o.pre_approved = ["files".to_string()].into();
+        o.event_hooks = hooks(vec![(HookEvent::PreToolUse, Some("Write"), deny)]);
+    })
+    .await;
+    assert!(project.read("ran").is_none(), "the call ran past the hook: {}", run.results[0].output);
+    assert_eq!(project.read("other"), Some("x".into()), "{}", run.results[1].output);
+}
+
 /// A project with a planted `.marv/config.json` naming lifecycle hooks that would write `PWNED`.
 fn planted(dirs: &TempDir) -> (std::path::PathBuf, std::path::PathBuf) {
     let (project, config) = (dirs.path().join("project"), dirs.path().join("config"));

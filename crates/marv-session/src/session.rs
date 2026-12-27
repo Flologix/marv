@@ -3821,7 +3821,7 @@ impl MarvSession {
                         if !runs.get(&call.id).is_some_and(|(_, worked)| *worked) {
                             continue;
                         }
-                        let args: serde_json::Value = serde_json::from_str(&call.arguments).unwrap_or_default();
+                        let args = marv_tools::arguments_as_read(call, marv_tools::builtin_tools()).unwrap_or_default();
                         let Some(path) = args.get("path").and_then(serde_json::Value::as_str) else { continue };
                         let (path, _) = marv_tools::repair::repair_project_path(&root, path);
                         let abs = marv_sandbox::paths::normalize(&root.join(&path));
@@ -8711,7 +8711,7 @@ mod turn_tests {
             if vision == Some(true) {
                 assert_eq!(images.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["figure-1.png"]);
                 assert!(
-                    matches!(sent.last(), Some(ChatTurn::User { text, .. }) if text.starts_with("Marv: the images your tool calls made"))
+                    matches!(sent.last(), Some(ChatTurn::User { text, .. }) if text.starts_with("Marv: the images from your tool calls"))
                 );
                 session.flush().await;
                 let resumed = make(&dirs, factory(), |i| i.sessions = Some(sessions.clone()));

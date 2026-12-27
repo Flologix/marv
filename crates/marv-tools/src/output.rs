@@ -13,6 +13,8 @@
 //!   ([`crate::files::resolve_readable`]); bash can't see it (the sandbox has its own home), and doesn't need to.
 //! - Call ids aren't unique (Ollama reuses `call_0`, and a subagent's ids are its own): a taken name gets `-1`, `-2`….
 //! - A save that fails only loses the path: the cut is the same, so the call never fails over it.
+//! - [`plain_terminal`] first: colour codes, and every redraw of a progress bar, are for a terminal's screen, not the
+//!   30k budget.
 //! - Trajectories record the model's text, so the path, never the saved content.
 //! - [`clean_tool_output`] runs at a session's first turn (after any resume): sessions' folders older than [`KEEP_DAYS`] go, then the oldest
 //!   until the whole store is under [`MAX_TOTAL_BYTES`].
@@ -24,9 +26,11 @@
 //!   `<call id>.<source>.txt`, and reading it back with `read_file` or `grep` gives it that source again
 //!   ([`saved_provenance`]), so an MCP server's text is fenced and taints when read back as when it first came.
 
+use std::borrow::Cow;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 
 use marv_core::Provenance;
@@ -45,6 +49,45 @@ pub const KEEP_DAYS: u64 = 7;
 pub const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 /// The file a live session holds a shared lock on, in its folder ([`hold`]).
 pub const LIVE_FILE: &str = ".live";
+
+/// `text` as a terminal would leave it for reading: escape sequences (colours, hyperlinks, titles) out, and of a line
+/// redrawn with `\r` three times or more only its first and last state, with how many were left out. tqdm, curl's meter
+/// and ffmpeg redraw into a pipe too, and `FORCE_COLOR` in a package script colours one: a loop's thousand updates
+/// were 90k characters on one "line", and pushed the error before or after them out of the cut. A CRLF, and a line with
+/// one or two `\r`, stay as they are.
+pub fn plain_terminal(text: &str) -> Cow<'_, str> {
+    // CSI, OSC (ended by BEL or ST, on one line: an unended one hides nothing), and the two-character charset choice.
+    static ESCAPES: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b\n]*(\x07|\x1b\\)|[()][0-9A-Za-z])").unwrap());
+    let text = if text.contains('\x1b') { ESCAPES.replace_all(text, "") } else { Cow::Borrowed(text) };
+    if !text.contains('\r') {
+        return text;
+    }
+    let mut lines = Vec::new();
+    let mut changed = false;
+    for line in text.split('\n') {
+        let (body, end) = line.strip_suffix('\r').map_or((line, ""), |body| (body, "\r"));
+        let states: Vec<&str> = body.split('\r').filter(|s| !s.trim().is_empty()).collect();
+        match states.as_slice() {
+            [first, between @ .., last] if !between.is_empty() => {
+                let (n, s) = (between.len(), if between.len() == 1 { "" } else { "s" });
+                lines.push(Cow::Owned(format!(
+                    "{}\n({n} progress update{s} left out)\n{}{end}",
+                    first.trim_end(),
+                    last.trim_end()
+                )));
+                changed = true;
+            }
+            _ => lines.push(Cow::Borrowed(line)),
+        }
+    }
+    if changed {
+        Cow::Owned(lines.join("\n"))
+    } else {
+        drop(lines);
+        text
+    }
+}
 
 /// `text` with its middle cut when longer than `max` characters: `head` characters, a marker, then the last
 /// `max - head`.
@@ -296,6 +339,22 @@ mod tests {
     use super::*;
     use crate::test_support::TempDir;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn colour_codes_and_progress_redraws_are_left_out() {
+        let bar: String = (0..1000).map(|n| format!("\r{n:>4}/1000 |{}| {n}.0it/s", "#".repeat(70))).collect();
+        let text = format!("loading\n{bar}\nTraceback (most recent call last):\nValueError: bad\n");
+        let shown = plain_terminal(&text);
+        assert!(shown.chars().count() < 1000, "{shown}");
+        assert!(shown.starts_with("loading\n   0/1000 |#") && shown.contains("\n(998 progress updates left out)\n 999/1000 |"));
+        assert!(shown.ends_with("\nTraceback (most recent call last):\nValueError: bad\n"), "{shown}");
+        assert_eq!(plain_terminal("\x1b[1;31merror\x1b[0m: \x1b]8;;https://x.y\x1b\\E1\x1b]8;;\x07\x1b(B\n"), "error: E1\n");
+        // Ordinary text as it was: CRLF, a line redrawn once, an escape sequence that never ends.
+        for same in ["a\r\nb\r\n", "a\rb\n", "\r100%\n", "10%\r\r\n", "plain", "", "\x1b]0;title\nnext\n"] {
+            assert_eq!(plain_terminal(same), same);
+        }
+        assert_eq!(plain_terminal("1\r2\r3\r\nx\r\n"), "1\n(1 progress update left out)\n3\r\nx\r\n");
+    }
 
     #[test]
     fn a_calls_saved_outputs_are_found_by_its_exact_name() {

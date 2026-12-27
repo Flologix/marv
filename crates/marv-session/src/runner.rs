@@ -120,6 +120,12 @@ impl Retool {
     }
 }
 
+const READ_FILE: &str = "read_file";
+/// read_file's result for an image the model gets, after the step's results.
+const IMAGE_SHOWN: &str = " It's shown to you after this step's results.";
+/// read_file's result for an image where images don't go to the model.
+const IMAGE_NOT_SHOWN: &str = " Not shown: images can't be shown to you here. Ask the user what it shows, or examine it with a command (its size, colours or text).";
+
 /// The loop's tool runner for one turn (main agent or subagent).
 pub struct SessionToolRunner {
     /// The turn's context: root, approver ([`SessionApprover`]), sandbox, yolo, taint, agent host, before_change.
@@ -135,7 +141,7 @@ pub struct SessionToolRunner {
     pub retool: Option<Arc<Retool>>,
     /// The user's preToolUse and postToolUse hooks (#304), the main agent's and its subagents'. None: none run.
     pub hooks: Option<crate::event_hooks::EventHooks>,
-    /// #321: where the python tool's figures go. None: only named in its results (a subagent, a model that doesn't
+    /// #321: where the python tool's figures (the browser's screenshots, the images read_file read) go. None: only named in its results (a subagent, a model that doesn't
     /// read images).
     pub figures: Option<FigureRoute>,
 }
@@ -158,7 +164,7 @@ impl FigureRoute {
         for path in figures.iter().take(crate::images::MAX_FIGURES) {
             match crate::images::read_figure(path) {
                 Ok(image) => images.push(image),
-                Err(why) => output.push_str(&format!("\nMarv: a figure couldn't be shown to you: {why}")),
+                Err(why) => output.push_str(&format!("\nMarv: an image couldn't be shown to you: {why}")),
             }
         }
         if figures.len() > crate::images::MAX_FIGURES {
@@ -198,7 +204,7 @@ impl SessionToolRunner {
         let Some(hooks) = self.hooks.as_ref().filter(|h| h.has(HookEvent::PreToolUse, Some(&call.name))) else {
             return Ok(marv_tools::HookPermission::None);
         };
-        let input = fields([("tool_name", call.name.clone().into()), ("tool_input", tool_input(&call.arguments))]);
+        let input = fields([("tool_name", call.name.clone().into()), ("tool_input", tool_input(call, &self.tools()))]);
         let outcome = hooks.run(HookEvent::PreToolUse, Some(&call.name), input, cancel).await;
         hooks.tell(&outcome.notes);
         // `ask_user` and `exit_plan` put their question to the person themselves: an approval in front of it (ask), or
@@ -230,7 +236,7 @@ impl SessionToolRunner {
         let response = serde_json::json!({"output": run.result.output, "is_error": run.result.is_error});
         let input = fields([
             ("tool_name", call.name.clone().into()),
-            ("tool_input", tool_input(&call.arguments)),
+            ("tool_input", tool_input(call, &self.tools())),
             ("tool_response", response),
         ]);
         let outcome = hooks.run(HookEvent::PostToolUse, Some(&call.name), input, cancel).await;
@@ -255,7 +261,7 @@ impl SessionToolRunner {
         {
             return None;
         }
-        let args: serde_json::Value = serde_json::from_str(&call.arguments).ok()?;
+        let args = marv_tools::arguments_as_read(call, &self.tools())?;
         let path = args.get("path")?.as_str()?;
         let (path, _) = marv_tools::repair::repair_project_path(&self.ctx.root, path);
         let touched = marv_sandbox::resolve_in_project(&self.ctx.root, &path, &self.ctx.home).ok()?;
@@ -306,8 +312,8 @@ impl ToolRunner for SessionToolRunner {
             ctx.plan_mode = None;
         }
         let mut outcome = marv_tools::run_tool(&call, &ctx, &self.tools()).await;
-        // #321: only the python tool's figures (and #320's browser screenshots), only where they go as images; any other
-        // tool's never become one.
+        // #321: only the python tool's figures, #320's browser screenshots and an image file read_file read, only where
+        // they go as images; any other tool's never become one.
         let figures = std::mem::take(&mut outcome.result.figures);
         let mut note = self.rewritten.lock().unwrap_or_else(|e| e.into_inner()).remove(&call.id);
         if let Some(nested) = self.nested_note(&call, &outcome) {
@@ -317,15 +323,29 @@ impl ToolRunner for SessionToolRunner {
             });
         }
         let mut run = tool_run_from(outcome, note.as_deref());
-        if [marv_tools::python::PYTHON, marv_tools::browser::BROWSER].contains(&call.name.as_str())
+        let image_file = call.name == READ_FILE;
+        if [marv_tools::python::PYTHON, marv_tools::browser::BROWSER, READ_FILE].contains(&call.name.as_str())
             && let Some(route) = &self.figures
             && !figures.is_empty()
         {
             run.images = route.images(&figures, &mut run.result.output);
-            // A figure carries its run's provenance; a screenshot is outside content (the page's pixels): sent, it
-            // taints as an image does (docs/SECURITY.md).
-            if !run.images.is_empty() && run.provenance.taints() {
+            // A figure carries its run's provenance; a screenshot is outside content (the page's pixels), and an image
+            // file in the project can come from anywhere, as the person's attachment can: sent, they taint as an image
+            // does (docs/SECURITY.md).
+            if !run.images.is_empty() && (image_file || run.provenance.taints()) {
                 self.ctx.taint.mark(Provenance::Image);
+            }
+        }
+        // read_file names the image; whether the model gets to see it is known only here.
+        if image_file && !figures.is_empty() {
+            for image in &mut run.images {
+                // Two files of one name in different folders, read in one step.
+                image.name = run.label.clone();
+            }
+            if !run.images.is_empty() {
+                run.result.output.push_str(IMAGE_SHOWN);
+            } else if self.figures.is_none() {
+                run.result.output.push_str(IMAGE_NOT_SHOWN);
             }
         }
         self.post_tool_use(&call, &mut run, &cancel).await;
