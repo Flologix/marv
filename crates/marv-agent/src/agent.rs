@@ -5524,7 +5524,8 @@ mod tests {
         assert_eq!((ran, end(&events)), (8, Some(StopReason::End)));
 
         // Reads between waits are looks at something that may have changed.
-        let mixed = |i: usize| if i % 2 == 0 { wait(i) } else { read_call(&format!("r{i}"), "log", serde_json::json!({})) };
+        let mixed =
+            |i: usize| if i.is_multiple_of(2) { wait(i) } else { read_call(&format!("r{i}"), "log", serde_json::json!({})) };
         let (events, ran) = one_by_one((1..=30).map(mixed).collect(), |n| format!("{}", n % 2)).await;
         assert!(tool_loops(&events).is_empty() && notes(&events, NoteKind::ToolLoop).is_empty());
         assert_eq!((ran, end(&events)), (30, Some(StopReason::End)));
