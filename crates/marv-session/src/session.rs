@@ -1189,6 +1189,75 @@ fn factory_of(
     }
 }
 
+/// Starts what a file change waits for, the checkpoint and the checks' baseline, as soon as the model names the tool: a
+/// file's worth of arguments takes seconds to arrive. Both stay silent until the call really runs.
+struct EarlyStart {
+    /// By name: only reads; takes a checkpoint.
+    tools: HashMap<String, (bool, bool)>,
+    checkpoint: Option<Arc<CheckpointTurn>>,
+    baseline: Option<Arc<dyn marv_tools::BeforeChange>>,
+    /// The calls of the reply being written.
+    seen: std::collections::HashSet<usize>,
+    /// One of them does more than read. What comes after it starts when it runs: this one's changes come first.
+    changing: bool,
+}
+
+impl EarlyStart {
+    fn event(&mut self, event: &LoopEvent) {
+        match event {
+            LoopEvent::ToolCallDelta { index, name, .. } if self.seen.insert(*index) => {
+                let &(reads, checkpoint) = self.tools.get(name).unwrap_or(&(false, false));
+                if reads || std::mem::replace(&mut self.changing, true) {
+                    return;
+                }
+                // These two may only look.
+                if checkpoint
+                    && !matches!(name.as_str(), "codemod" | "code")
+                    && let Some(turn) = &self.checkpoint
+                {
+                    turn.ahead();
+                }
+                if matches!(name.as_str(), "edit_file" | "write_file" | "apply_patch" | "notebook_edit")
+                    && let Some(baseline) = &self.baseline
+                {
+                    baseline.drop_ahead(); // an earlier reply's
+                    baseline.ahead();
+                }
+            }
+            LoopEvent::Assistant { .. } => {
+                self.seen.clear();
+                self.changing = false;
+            }
+            LoopEvent::ToolStart { call, .. } => {
+                self.seen.clear();
+                self.changing = false;
+                let Some(&(reads, checkpoint)) = self.tools.get(&call.name) else { return };
+                if reads {
+                    return;
+                }
+                if !checkpoint && let Some(turn) = &self.checkpoint {
+                    turn.outdated();
+                }
+                if !matches!(call.name.as_str(), "edit_file" | "write_file" | "apply_patch" | "notebook_edit")
+                    && let Some(baseline) = &self.baseline
+                {
+                    baseline.drop_ahead();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// However the turn ends: no edit came.
+impl Drop for EarlyStart {
+    fn drop(&mut self) {
+        if let Some(baseline) = &self.baseline {
+            baseline.drop_ahead();
+        }
+    }
+}
+
 /// The running turn's checkpoint pair, finished by `run_turn` however the turn ends.
 type Pair = Arc<Mutex<Option<Arc<CheckpointTurn>>>>;
 
@@ -2963,6 +3032,16 @@ impl MarvSession {
         if mode == SessionMode::Plan {
             ctx.plan_mode = Some(Arc::new(SessionPlanMode { session: self.clone(), retool: retool.clone() }));
         }
+        let mut early = EarlyStart {
+            tools: tools
+                .iter()
+                .map(|t| (t.name().to_string(), (t.kind() == marv_core::ToolKind::Read, t.checkpoint())))
+                .collect(),
+            checkpoint: lock(pair).clone(),
+            baseline: ctx.before_change.clone(),
+            seen: Default::default(),
+            changing: false,
+        };
         let mut runner = SessionToolRunner::new(ctx, Arc::new(tools));
         runner.retool = Some(retool.clone());
         if init.nested_instructions {
@@ -3101,6 +3180,9 @@ impl MarvSession {
                 }
                 self.state().note_changed(number, &event);
                 self.turn_progress(&event);
+                if !stop.is_cancelled() {
+                    early.event(&event);
+                }
                 // After a call's result, or the mesh inbox read before the turn or between steps: anything but a delta.
                 let check_taint =
                     !matches!(event, LoopEvent::TextDelta(_) | LoopEvent::ThinkingDelta(_) | LoopEvent::ToolCallDelta { .. });
@@ -10770,6 +10852,57 @@ mod turn_tests {
         session.close().await;
         let said = std::fs::read_to_string(&log).unwrap();
         assert_eq!(said.matches("done").count(), 1, "the hook ran once, to its end: {said}");
+    }
+
+    // The first edit or command of a turn waited for the checkpoint after its call was all there, though the tool's name
+    // came seconds before.
+    #[tokio::test]
+    async fn the_checkpoint_is_taken_while_the_call_is_still_being_written() {
+        for (decision, first) in [(Decision::Yes, None), (Decision::No, None), (Decision::Yes, Some("bash"))] {
+            let dirs = Dirs::new();
+            crate::worktree::tests::init_repo(&dirs.project);
+            let (snapshots, early) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+            let (n, saw, asked) = (snapshots.clone(), early.clone(), AtomicBool::new(false));
+            let provider = Hook(move |_: &[ChatTurn], _: &StreamOptions| {
+                if asked.swap(true, Ordering::SeqCst) {
+                    return Box::pin(futures::stream::iter(say("Done."))) as EventStream;
+                }
+                let (n, saw) = (n.clone(), saw.clone());
+                let delta = |index, name: &str| ProviderEvent::ToolCallDelta { index, name: name.into(), text: String::new() };
+                let started = match first {
+                    // It runs before the edit: the checkpoint is its own.
+                    Some(first) => vec![delta(0, "read_file"), delta(1, first), delta(2, "write_file")],
+                    None => vec![delta(0, "read_file"), delta(1, "write_file")],
+                };
+                let rest = futures::stream::once(async move {
+                    saw.store(until(|| n.load(Ordering::SeqCst) == 1).await, Ordering::SeqCst);
+                    let write = serde_json::json!({"path": "b.txt", "content": "bee\n"});
+                    futures::stream::iter(use_tools(vec![call("w1", "write_file", write)]))
+                });
+                Box::pin(futures::stream::iter(started).chain(rest.flatten()))
+            });
+            let asks = decision.clone();
+            let session = make(&dirs, fixed(Arc::new(provider)), |i| {
+                i.approve = Some(answer(asks));
+                i.yolo = false;
+            });
+            let count = snapshots.clone();
+            lock(&session.inner.checkpoints.fake).snapshot = Some(Arc::new(move |kind| {
+                if kind == CheckpointKind::Before {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+                None
+            }));
+            let events = collect(go(&session, "go")).await;
+            assert!(early.load(Ordering::SeqCst), "before the call was all there");
+            assert_eq!(snapshots.load(Ordering::SeqCst), 1, "and only once");
+            let said = events
+                .iter()
+                .any(|e| matches!(e, SessionEvent::CheckpointFailed { .. } | SessionEvent::Status(TurnStatus::Checkpointing)));
+            assert!(!said);
+            let kept = session.inner.checkpoints.chain().await.unwrap().len();
+            assert_eq!(kept, if decision == Decision::Yes { 2 } else { 0 }, "a declined call leaves no checkpoint");
+        }
     }
 
     // Leaving Marv with one at work left its changes uncommitted in ~/.marv/worktrees, on an empty branch, unsaid.

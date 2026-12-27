@@ -1180,9 +1180,10 @@ mod tests {
     #[tokio::test]
     async fn a_folder_that_takes_too_long_to_list_is_too_large() {
         let (plain, own) = (temp("cp-plain"), temp("cp-own"));
-        write(plain.0.join("a.txt"), "a\n");
+        // git opens it and waits for a writer that never comes.
+        assert!(std::process::Command::new("mkfifo").arg(plain.0.join(".gitignore")).status().unwrap().success());
         let s = CheckpointStore::new(StoreOptions {
-            limits: Some(Limits { listing: Duration::ZERO, ..OWN_LIMITS }),
+            limits: Some(Limits { listing: Duration::from_millis(200), ..OWN_LIMITS }),
             ..StoreOptions::new(&plain.0, Some(own.0.clone()), "s1")
         });
         let result = snap(&s, 1, CheckpointKind::Before, "").await;
