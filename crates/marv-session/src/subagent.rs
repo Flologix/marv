@@ -1311,15 +1311,8 @@ mod run_tests {
     #[tokio::test]
     async fn a_message_sent_while_it_runs_survives_dropped_turns_too() {
         let f = Fixture::new();
-        let provider = Scripted::new(vec![
-            read("r1"),
-            big(&f, "r2"),
-            big(&f, "r3"),
-            overflow(),
-            read("x"),
-            read("y"),
-            say("Milk."),
-        ]);
+        let provider =
+            Scripted::new(vec![read("r1"), big(&f, "r2"), big(&f, "r3"), overflow(), read("x"), read("y"), say("Milk.")]);
         let (host, _) = f.host(provider.clone(), vec![general_purpose()], true);
         let subagents = host.subagents.clone();
         let ctx = ctx_with(host, &Asker::yes(), &f.root.0);
@@ -1330,8 +1323,10 @@ mod run_tests {
             }
             assert!(subagents.follow_up("agent-1", "Only count whole milk.", false, &CancellationToken::new()).is_ok());
         };
-        let (out, ()) =
-            tokio::join!(run(agent_call(serde_json::json!({"description": "x", "prompt": "What's in notes.txt?"}), "a1"), &ctx), tell);
+        let (out, ()) = tokio::join!(
+            run(agent_call(serde_json::json!({"description": "x", "prompt": "What's in notes.txt?"}), "a1"), &ctx),
+            tell
+        );
         assert_eq!(without_id(&out.result.output), "Milk.");
         let requests = provider.requests();
         let heard = |history: &[ChatTurn]| format!("{history:?}").contains("Only count whole milk.");
