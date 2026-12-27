@@ -708,8 +708,8 @@ static GIT_READ_ONLY: LazyLock<regex::Regex> =
 /// them.
 static GIT_SETUP: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(concat!(
-        r#"\bgit(\s+(-[cC]|--(git-dir|work-tree|namespace|config-env))\s+("[^"]*"|'[^']*'|[^\s"'|;&])+"#,
-        r#"|\s+--?[A-Za-z-]+(=("[^"]*"|'[^']*'|[^\s"'|;&])*)?)*"#,
+        r#"\bgit(\s+(-[cC]|--(git-dir|work-tree|namespace|config-env))\s+("[^"]*"|'[^']*'|\$\([^()]*\)|\\.|[^\s"'|;&])+"#,
+        r#"|\s+--?[A-Za-z-]+(=("[^"]*"|'[^']*'|\$\([^()]*\)|\\.|[^\s"'|;&])*)?)*"#,
         r"\s+(config|remote|submodule|worktree|sparse-checkout|init|clone|maintenance|lfs\s+install|flow\s+init)\b",
         r"|\bgit\b[^|;&\n]*\bbranch\b[^|;&\n]*(\s-u\b|--set-upstream|--unset-upstream|--track)",
         r"|\b(husky|lefthook|overcommit|pre-commit\s+install)\b|core\.hooksPath|\.git/(config|hooks|info|modules|worktrees|commondir)",
@@ -729,7 +729,9 @@ static GIT_CONFIG_READ: LazyLock<regex::Regex> = LazyLock::new(|| {
 
 /// Whether a command changes the repository's setup ([`GIT_SETUP`]), its reads of git's config left out.
 fn changes_git_setup(command: &str) -> bool {
-    GIT_SETUP.is_match(&GIT_CONFIG_READ.replace_all(command, " $end"))
+    // A command written over two lines is one.
+    let command = command.replace("\\\n", " ");
+    GIT_SETUP.is_match(&GIT_CONFIG_READ.replace_all(&command, " $end"))
 }
 
 /// Whether a `git_write` command can run without asking (yolo, `approveSandboxed`): bubblewrap (Seatbelt keeps asking),
@@ -2210,6 +2212,10 @@ mod tests {
             "git submodule add x",
             "git worktree add ../w",
             "npx husky install",
+            "git -C $(git rev-parse --show-toplevel) config user.name x",
+            "git -C \"$(git rev-parse --show-toplevel)\" config user.name x",
+            r"git -C my\ repo config user.name x",
+            "git \\\n  config user.name x",
             "pre-commit install",
             "git init sub",
             "cp hook .git/hooks/pre-commit",
