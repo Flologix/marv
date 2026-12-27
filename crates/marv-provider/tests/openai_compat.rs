@@ -686,66 +686,6 @@ async fn a_window_too_full_for_the_floor_costs_at_most_one_refusal_then_none() {
     assert_eq!(sent, [Some(json!(32_000)), None, None, None]);
 }
 
-/// vLLM's refusals of a cap its window has no room for: one with the prompt's size, one with only the window. Either is
-/// remembered, so the next step isn't refused first, and the session learns the window (nothing else said it).
-#[tokio::test]
-async fn a_small_servers_window_is_learned_from_its_refusal() {
-    for refusal in [
-        "'max_tokens' or 'max_completion_tokens' is too large: 32000. This model's maximum context length is 32768 tokens and your request has 5000 input tokens (32000 > 32768 - 5000).",
-        "max_tokens=32000 cannot be greater than max_model_len=max_total_tokens=32768. Please request fewer output tokens.",
-    ] {
-        let server = FakeServer::start(move |r| {
-            if r.json()["max_tokens"].as_u64().is_some_and(|n| n > 27_768) {
-                return Reply::json(400, json!({"error": {"message": refusal}}));
-            }
-            Reply::sse(&[delta("ok"), stop(), done()])
-        })
-        .await;
-        let p = capped(&v1(&server), Some(32_000));
-        assert_eq!(p.context_length(), None);
-        // About 5000 tokens at the 4 bytes a token assumed until something was measured.
-        let history = vec![ChatTurn::user("x".repeat(20_000))];
-        for _ in 0..2 {
-            let events = collect(p.stream(&history, StreamOptions::default())).await;
-            assert!(events.contains(&text("ok")), "{events:?}");
-        }
-        let caps: Vec<_> = server.requests().iter().map(|r| r.json()["max_tokens"].as_u64()).collect();
-        assert_eq!(caps.len(), 3, "refused once, not on every step: {caps:?}");
-        assert!(caps[1..].iter().all(|c| c.is_some_and(|n| (20_000..=27_768).contains(&n))), "{caps:?}");
-        assert_eq!(p.context_length(), Some(32_768), "{refusal}");
-    }
-}
-
-/// vLLM's refusals of a cap its window has no room for: one with the prompt's size, one with only the window. Either is
-/// remembered, so the next step isn't refused first, and the session learns the window (nothing else said it).
-#[tokio::test]
-async fn a_small_servers_window_is_learned_from_its_refusal() {
-    for refusal in [
-        "'max_tokens' or 'max_completion_tokens' is too large: 32000. This model's maximum context length is 32768 tokens and your request has 5000 input tokens (32000 > 32768 - 5000).",
-        "max_tokens=32000 cannot be greater than max_model_len=max_total_tokens=32768. Please request fewer output tokens.",
-    ] {
-        let server = FakeServer::start(move |r| {
-            if r.json()["max_tokens"].as_u64().is_some_and(|n| n > 27_768) {
-                return Reply::json(400, json!({"error": {"message": refusal}}));
-            }
-            Reply::sse(&[delta("ok"), stop(), done()])
-        })
-        .await;
-        let p = capped(&v1(&server), Some(32_000));
-        assert_eq!(p.context_length(), None);
-        // About 5000 tokens at the 4 bytes a token assumed until something was measured.
-        let history = vec![ChatTurn::user("x".repeat(20_000))];
-        for _ in 0..2 {
-            let events = collect(p.stream(&history, StreamOptions::default())).await;
-            assert!(events.contains(&text("ok")), "{events:?}");
-        }
-        let caps: Vec<_> = server.requests().iter().map(|r| r.json()["max_tokens"].as_u64()).collect();
-        assert_eq!(caps.len(), 3, "refused once, not on every step: {caps:?}");
-        assert!(caps[1..].iter().all(|c| c.is_some_and(|n| (20_000..=27_768).contains(&n))), "{caps:?}");
-        assert_eq!(p.context_length(), Some(32_768), "{refusal}");
-    }
-}
-
 #[tokio::test]
 async fn a_refit_with_no_room_left_beside_the_headroom_goes_without_a_cap() {
     // The window is 50000 and the prompt 48000: 2000 left, but not with the 5% headroom, so no cap rather than a

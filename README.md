@@ -175,7 +175,6 @@ A company gateway, [LiteLLM](https://docs.litellm.ai/docs/simple_proxy), vLLM, l
 - `key`: `env:NAME` reads it from that environment variable; `command:...` runs a command on your machine once per Marv process and uses the first line it prints (a password manager, `gcloud auth print-access-token`); anything else is the key itself. Leave it out for a server that takes none. It's sent as `Authorization: Bearer …`, only to `baseUrl`. Sandboxed commands never see it, and commands that run outside the sandbox don't get variables whose names look like keys (`…_KEY`, `…_TOKEN`), so give your variable such a name.
 - `headers`, `extraBody`: added to every request.
 - `models`: what `/model` lists. Without it, Marv reads the endpoint's `GET /models`, and you can always type a model id into `/model`.
-- `contextLength`: the model's context window in tokens, which Marv compacts the conversation to fit. Without it, Marv uses what `GET /models` says (vLLM, llama.cpp, LM Studio, LiteLLM and OpenRouter each have a field for it); set it when your server's list doesn't.
 
 As with `hooks`, providers are read only from your own `~/.marv/config.json`. A project's `.marv/config.json` can't add one or point one elsewhere. A LiteLLM proxy for a quick start: `litellm --model anthropic/claude-sonnet-5.5 --alias claude-sonnet`, then the `litellm` entry above.
 
