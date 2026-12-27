@@ -102,7 +102,7 @@
 //!   `#` art copied into the reasoning ended the run with 8 minutes left and nothing written). The provider asks once
 //!   more itself, then gives up with a `Discard` (cause `Degenerate`) and an `Error`. The loop treats that pair as
 //!   [`StepOutcome::Degenerate`]: nothing of the reply enters the history, a `Retry` event (cause `Degenerate`) says
-//!   so, and the conversation goes on with [`DEGENERATE_NOTE`], up to [`MAX_DEGENERATE_RECOVERIES`] times a turn (as
+//!   so, and the conversation goes on with [`DEGENERATE_NOTE`], up to [`MAX_DEGENERATE_RECOVERIES`] times in a row (as
 //!   with reasoning-only cut-offs); past that the error ends the run as before.
 //! - **#90 announced next step, no tool call**: a plain answer that ends by announcing what it
 //!   will do next ("Now checking issue #7 before commenting:") is how a turn dies halfway (2 of
@@ -342,7 +342,7 @@ pub fn tool_loop_final_note(repeat_count: usize, name: &str, arguments: &str) ->
     )
 }
 
-/// marv-rs: how many times a turn the loop goes on after the provider gave up on a degenerate reply (#96).
+/// marv-rs: how many times in a row the loop goes on after the provider gave up on a degenerate reply (#96).
 pub const MAX_DEGENERATE_RECOVERIES: u32 = 2;
 
 /// marv-rs: told to the model when the provider gave up on its reply for degenerating twice (#96).
@@ -1170,6 +1170,8 @@ struct Group {
     ready: VecDeque<GroupEvent>,
     /// Its `ToolStart` was queued: it launches on the next pull, once the consumer has taken it.
     announced: Option<usize>,
+    /// The arguments of the calls that ran with the next page's offset instead of the model's own.
+    read_on: HashMap<usize, String>,
     running: Running,
 }
 
@@ -1183,6 +1185,7 @@ impl Group {
             settled: 0,
             ready: VecDeque::new(),
             announced: None,
+            read_on: HashMap::new(),
             running: FuturesUnordered::new(),
         }
     }
@@ -1278,7 +1281,7 @@ pub struct LoopState {
     empties: u32,
     /// Text loops in a row.
     text_loops: u32,
-    /// Degenerate replies the provider gave up on that this turn went on past (#96).
+    /// Degenerate replies the provider gave up on (#96), since the last step that finished.
     degenerates: u32,
     /// #90: how many announced next steps this turn continued past. Another is continued only after real work since
     /// the last one, up to [`MAX_ANNOUNCED_CONTINUES`]; else it ends the run, still logged as an event.
@@ -1677,6 +1680,11 @@ impl LoopState {
             && !at_step_limit(self.step + 1, self.options.max_steps)
     }
 
+    /// Whether a background subagent is at work: it may change files between two calls.
+    fn others_work(&self) -> bool {
+        self.options.background.as_ref().is_some_and(|b| b.running() > 0)
+    }
+
     /// #289: the once-a-turn nudge to answer, after `answer_checkpoint` calls with no text to the user and no file
     /// changed.
     fn answer_checkpoint(&mut self) {
@@ -1780,7 +1788,7 @@ impl LoopState {
                 self.next_step();
             }
             // The provider gave up on a reply that degenerated twice (#96): it was discarded, so nothing of it reaches
-            // the history. Like a reasoning-only cut-off, the turn goes on with a note, a bounded number of times.
+            // the history. Like a reasoning-only cut-off, the turn goes on with a note, a bounded number of times in a row.
             StepOutcome::Degenerate(message) => {
                 self.degenerates += 1;
                 if self.degenerates > MAX_DEGENERATE_RECOVERIES {
@@ -1835,6 +1843,7 @@ impl LoopState {
                     _ => {
                         self.cut_offs = 0;
                         self.effort_drops = 0;
+                        self.degenerates = 0;
                         self.run_calls(reply, aborted);
                     }
                 }
@@ -1927,7 +1936,9 @@ impl LoopState {
         if waiting {
             self.tool_loop.forget_steps();
         }
-        let hit = !aborted && !calls.is_empty() && !waiting && tool_loop_detected(&mut self.tool_loop, keys.clone());
+        // Nor is reading a file a background subagent may be changing: it runs, and its result is judged.
+        let watching = self.others_work() && calls.iter().all(|call| only_reads(&[&call.name]));
+        let hit = !aborted && !calls.is_empty() && !waiting && !watching && tool_loop_detected(&mut self.tool_loop, keys.clone());
         // The first time every call is answered with the note (showing the call) instead of running; after the
         // warning, with the final-turn note; after that the turn stops, every call answered (the history must be
         // valid) with what happened (Marv: the cut-off text, which misled the model).
@@ -2161,7 +2172,8 @@ impl LoopState {
                 let mut call = call;
                 let read_on = self.read_pages.next(&call.name, &call.arguments).and_then(|offset| {
                     let arguments = with_offset(&call.arguments, offset)?;
-                    call.arguments = arguments;
+                    call.arguments.clone_from(&arguments);
+                    group.read_on.insert(k, arguments);
                     Some(read_on_note(offset))
                 });
                 if let Some(note) = &read_on {
@@ -2201,7 +2213,10 @@ impl LoopState {
                 let ran = run.result.summary.as_deref() != Some("not run") && !run.declined;
                 let unchanged = failed_unchanged(&call.name, run.invalid.is_some(), run.result.is_error, &run.changed);
                 let repeat = if ran {
-                    self.repeats.record(&call.name, &call.arguments, &run.result.output, run.result.is_error, unchanged)
+                    // A read that went on to another page is that page's: a loop over a file's pages returned something
+                    // else than last time at every step, and nothing noticed it.
+                    let arguments = group.read_on.get(&k).unwrap_or(&call.arguments);
+                    self.repeats.record(&call.name, arguments, &run.result.output, run.result.is_error, unchanged)
                 } else {
                     None
                 };
@@ -2325,7 +2340,9 @@ impl LoopState {
         } else {
             // A step that only repeated earlier results. The calls ran (each result says it's the same again), and
             // changed nothing, so it's escalated like a loop of reads.
-            if tools.repeated > 0 && tools.repeated == tools.runs.len() {
+            // Only when nothing new came back since the last such step: else it's a look between other
+            // work, and its result said so already.
+            if tools.repeated > 0 && tools.repeated == tools.runs.len() && !self.repeats.take_news() {
                 let verdict = self.tool_loop.escalate_read_only();
                 self.emit(LoopEvent::ToolLoop { continued: verdict != LoopVerdict::Stop });
                 match verdict {
@@ -5007,6 +5024,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn degenerate_replies_with_work_between_them_never_end_a_long_run() {
+        // Counted per turn, the third in hours of work ended it with an error.
+        let mut script: Vec<_> =
+            (0..6).flat_map(|i| [degenerated(), use_tools(&[call(&format!("c{i}"), &format!("f{i}.ts"))])]).collect();
+        script.push(say("Done."));
+        let events = collect(options(Arc::new(ScriptedProvider::new(script)), &history(vec![user("go")]), plain())).await;
+        assert_eq!(degenerate_retries(&events), [(1, 2); 6]);
+        assert_eq!(end(&events), Some(StopReason::End));
+    }
+
+    #[tokio::test]
     async fn another_provider_error_still_ends_the_run() {
         let provider = Arc::new(ScriptedProvider::new(vec![vec![ProviderEvent::Error("401 unauthorized".into())]]));
         let events = collect(options(provider, &history(vec![user("go")]), plain())).await;
@@ -5583,6 +5611,137 @@ mod tests {
         // The write_file reset, so 4 and 5 are fresh: history stays too short to trigger.
         assert!(tool_loops(&events).is_empty());
         assert_eq!(end(&events), Some(StopReason::End));
+    }
+
+    /// Runs `calls`, one a step, until the script ends; `output` gets the call and how many ran before it.
+    async fn answered(
+        calls: Vec<ToolCall>,
+        background: Option<crate::background::BackgroundReports>,
+        output: impl Fn(&ToolCall, usize) -> String + Send + Sync + 'static,
+    ) -> (Vec<LoopEvent>, Vec<String>) {
+        let ran = Arc::new(AtomicUsize::new(0));
+        let run: RunFn = Arc::new(move |c, _| {
+            let text = output(&c, ran.fetch_add(1, Ordering::SeqCst));
+            Box::pin(async move { Ok(ok(text, c.id.clone())) })
+        });
+        let mut script: Vec<_> = calls.iter().map(|c| use_tools(std::slice::from_ref(c))).collect();
+        script.push(say("Done."));
+        let h = history(vec![user("go")]);
+        let runner = FakeRunner { run, parallel: |_| false };
+        let options = AgentOptions { background, ..options(Arc::new(ScriptedProvider::new(script)), &h, runner) };
+        let events = collect(options).await;
+        assert!(answer_problems(&h.lock().unwrap()).is_empty());
+        (events, tool_texts(&h))
+    }
+
+    #[tokio::test]
+    async fn a_look_repeated_between_steps_that_find_something_new_never_ends_the_run() {
+        // `git status` before each file of a review: the 10th ended the run, though every other step read a new file.
+        let review = |i: usize| match i % 2 {
+            0 => bash_call(&format!("s{i}"), "git status"),
+            _ => read_call(&format!("r{i}"), &format!("f{i}"), serde_json::json!({})),
+        };
+        let (events, _) = answered((0..80).map(review).collect(), None, |c, _| format!("{}\n\n[exit code 0]", c.name)).await;
+        assert_eq!(end(&events), Some(StopReason::End));
+        assert!(tool_loops(&events).len() <= 1, "{:?}", tool_loops(&events));
+
+        // A build watched with a sleep and a look a step: the 26th sleep ended the run, though the log grew each time.
+        for look in ["bash", "process"] {
+            let watch = |i: usize| match (i % 2, look) {
+                (0, _) => bash_call(&format!("s{i}"), "sleep 60"),
+                (_, "bash") => bash_call(&format!("l{i}"), "tail -3 build.log"),
+                _ => tool_call(i, "process", serde_json::json!({"action": "logs", "name": "build"})),
+            };
+            let log = |c: &ToolCall, n: usize| {
+                if c.id.starts_with('s') { "(no output)\n\n[exit code 0]".into() } else { format!("[{n}/300]\n\n[exit code 0]") }
+            };
+            let (events, _) = answered((0..80).map(watch).collect(), None, log).await;
+            assert_eq!(end(&events), Some(StopReason::End), "{look}");
+            // A log that doesn't grow still ends it.
+            let stuck = |_: &ToolCall, _: usize| "(no output)\n\n[exit code 0]".into();
+            let (events, _) = answered((0..80).map(watch).collect(), None, stuck).await;
+            assert_eq!(end(&events), Some(StopReason::Loop), "{look}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_check_that_fails_until_its_done_can_be_polled_with_a_sleep() {
+        // `gh pr checks` exits 8 while checks are pending: the third look was refused, the fifth ended the run.
+        const PENDING: &str = "build\tpending\t0\thttps://github.com/x/y/runs/1\n\n[exit code 8]";
+        let apart = |i: usize| bash_call(&format!("c{i}"), if i.is_multiple_of(2) { "sleep 60" } else { "gh pr checks 12" });
+        let joined = |i: usize| bash_call(&format!("c{i}"), "sleep 60 && gh pr checks 12");
+        for calls in [(0..24).map(apart).collect::<Vec<_>>(), (0..12).map(joined).collect()] {
+            let last = calls.len() - 1;
+            let checks = move |c: &ToolCall, n: usize| match n {
+                _ if !c.arguments.contains("gh") => "(no output)\n\n[exit code 0]".into(),
+                n if n == last => "build\tpass\n\n[exit code 0]".into(),
+                _ => PENDING.into(),
+            };
+            let (events, texts) = answered(calls, None, checks).await;
+            assert!(tool_loops(&events).is_empty());
+            assert_eq!(texts.last().map(String::as_str), Some("build\tpass\n\n[exit code 0]"));
+        }
+        // One that never passes ends, and without a wait in between it's refused as before.
+        let (events, _) = answered((0..60).map(joined).collect(), None, |_, _| PENDING.into()).await;
+        assert_eq!(end(&events), Some(StopReason::Loop));
+        let quick = |i: usize| bash_call(&format!("c{i}"), "gh pr checks 12");
+        let (events, _) = answered((0..60).map(quick).collect(), None, |_, _| PENDING.into()).await;
+        assert_eq!((tool_loops(&events), end(&events)), (vec![true, true, false], Some(StopReason::Loop)));
+    }
+
+    #[tokio::test]
+    async fn a_failing_test_runs_again_after_a_command_that_edited_and_then_failed() {
+        // The same test still fails after each fix, and each fix was made in the shell, in a command that failed too.
+        let fix = |i: usize| match i % 2 {
+            0 => bash_call(&format!("t{i}"), "cargo test"),
+            _ => bash_call(&format!("e{i}"), &format!("sed -i 's/{i}/x/' src/a.rs && cargo clippy")),
+        };
+        let (events, texts) =
+            answered((0..20).map(fix).collect(), None, |_, _| "test a::b ... FAILED\n\n[exit code 101]".into()).await;
+        assert!(tool_loops(&events).is_empty());
+        assert!(!texts.iter().any(|t| t.contains("not run")));
+        // The same failing edit and test over and over is a loop.
+        let same = |i: usize| bash_call(&format!("c{i}"), ["cargo test", "sed -i s/a/b/ gone.rs"][i % 2]);
+        let (events, _) = answered((0..40).map(same).collect(), None, |_, _| "error: no\n\n[exit code 1]".into()).await;
+        assert_eq!(end(&events), Some(StopReason::Loop));
+    }
+
+    #[tokio::test]
+    async fn a_warning_about_reads_is_not_a_warning_about_a_failing_command() {
+        // The first refusal of the test run said "you were warned and sent it again, so this is your final turn".
+        let script = |i: usize| bash_call(&format!("c{i}"), if i < 4 { "git status" } else { "cargo test" });
+        let output = |c: &ToolCall, _: usize| format!("x\n\n[exit code {}]", if c.arguments.contains("git") { 0 } else { 101 });
+        let (events, texts) = answered((0..8).map(script).collect(), None, output).await;
+        assert_eq!(tool_loops(&events), [true, true, true]);
+        assert!(texts[6].starts_with("Marv: not run.") && !texts[6].contains("final turn"), "{}", texts[6]);
+        assert!(texts[7].contains("final turn"));
+    }
+
+    #[tokio::test]
+    async fn a_loop_over_the_pages_of_one_file_is_noticed() {
+        // The same call reads on page by page and then starts over: three pages were a loop no guard saw.
+        let read = |i: usize| read_call(&format!("c{i}"), "big.rs", serde_json::json!({}));
+        let page = |c: &ToolCall, _: usize| match arg(c, "offset").as_u64().unwrap_or(1) {
+            801 => "  801→z\n\n(Showing lines 801-900 of 900.)".into(),
+            n => format!("  {n}→x\n\n(Showing lines {n}-{} of 900. Use offset={} to read more.)", n + 399, n + 400),
+        };
+        let (events, _) = answered((0..60).map(read).collect(), None, page).await;
+        assert_eq!(tool_loops(&events), [true, true, true, true, true, true, false]);
+        assert_eq!(end(&events), Some(StopReason::Loop));
+    }
+
+    #[tokio::test]
+    async fn a_file_a_background_agent_may_be_changing_is_read_again() {
+        // The 4th read was refused, and every one after it, so the model never saw the change.
+        let working = crate::background::BackgroundReports::default();
+        working.started();
+        let read = |i: usize| read_call(&format!("c{i}"), "status.md", serde_json::json!({}));
+        let status = |_: &ToolCall, n: usize| if n < 5 { "working".into() } else { "done".into() };
+        let (events, texts) = answered((0..6).map(read).collect(), Some(working.clone()), status).await;
+        assert_eq!((texts[5].as_str(), end(&events)), ("done", Some(StopReason::End)));
+        // One that never changes still ends the run.
+        let (events, _) = answered((0..20).map(read).collect(), Some(working), |_, _| "working".into()).await;
+        assert_eq!(end(&events), Some(StopReason::Loop));
     }
 
     // Issue #81: a clone that can't work without network, re-sent with another tail each time.

@@ -52,20 +52,27 @@
 //!   the last call that may have changed things. From the [`RESULT_REPEATS`]th (4th) time its result ends with
 //!   [`same_result_note`]; a step whose calls are all repeats goes through [`ToolLoopState::escalate_read_only`]. It
 //!   judges results, so the call is always run: one that returns something new is never held up. Only the last
-//!   [`REPEAT_WINDOW`] calls count, so a file read again now and then over a long exploration isn't a loop.
+//!   [`REPEAT_WINDOW`] calls count, so a file read again now and then over a long exploration isn't a loop. After the
+//!   first such step, a step of repeats counts only if nothing new was returned since the last one
+//!   ([`RepeatState::take_news`]): `git status` before each new file, or a `sleep 60` before each look at a log that
+//!   grows, got five warnings and ended a run that was working.
 //! - **Failing edits and repeated read-only commands** (marv-rs): the tools in [`WRITE_TOOLS`] reset the cycle check
 //!   because a re-read after a change is legitimate, but the reset never asked whether anything changed. The same
 //!   `edit_file` whose `old_string` isn't there, or the same `cat`, could be sent for good, and a failing edit between
 //!   two failing test runs also reset #81's count. Now an edit that failed and changed nothing resets neither
 //!   [`FailureLoopState`] nor [`RepeatState`], and [`RepeatState`] counts it: the same call failing the same way
 //!   [`EDIT_FAILURE_REPEATS`] (3) times gets [`same_failure_note`]. It still runs (an edit refused as "not read yet"
-//!   works after a read). A read-only command counts like a read, unless it waits ([`waits`]).
+//!   works after a read). A read-only command counts like a read, unless it waits ([`waits`]). The other way round, a
+//!   command that failed after editing a file (`sed -i … && cargo clippy`) forgets the other commands' failures: a test
+//!   that still failed after two fixes made that way was refused, "with nothing changed in between".
 //! - **Waiting isn't looping** (marv-rs): a `wait` that times out, or `process` logs of a quiet build, returns the same
 //!   text again because nothing happened yet, and the cycle check refused the 4th and ended the run on the 6th: a
 //!   25-minute build awaited with the default 300 s waits. A step with a call that waits or looks at something that
 //!   changes by itself ([`waits`]) is left out of the cycle check, always runs, and is judged by its result: from the
 //!   [`POLL_HINT_AT`]th identical look the model is pointed to the wait tool, and only [`WAIT_REPEATS`] (20) identical
-//!   results in a row are escalated, like a loop of reads.
+//!   results in a row are escalated, like a loop of reads. A command that fails until something is done (`gh pr checks`
+//!   exits 8 while they're pending), tried again after a `sleep`, was refused on its 3rd try: with a wait between the
+//!   tries [`FailureLoopState`] allows [`WAIT_REPEATS`] too.
 //! - **Counts in the notes are real** (marv-rs): [`ToolLoopState::times`] counts one call's own repeats; the length of
 //!   the history (which the note used) also counted the other steps in it.
 //!
@@ -216,7 +223,8 @@ pub enum LoopVerdict {
 pub struct ToolLoopState {
     /// Recent steps' calls (at most [`TOOL_HISTORY`]).
     pub history: Vec<Vec<ToolCallKey>>,
-    /// Whether the model was already warned about a loop (since its last progress).
+    /// Whether the model was already warned about a loop (since its last progress). Not set by the warnings about reads
+    /// until they're used up: a failing command refused after one got "you were warned, this is your final turn".
     pub warned: bool,
     /// Whether the model was given its final turn after looping past the warning.
     pub final_chance: bool,
@@ -251,10 +259,10 @@ impl ToolLoopState {
     pub fn escalate_read_only(&mut self) -> LoopVerdict {
         if self.read_only_warnings < MAX_READ_ONLY_LOOP_WARNINGS && !self.final_chance {
             self.progress.clear();
-            self.warned = true;
             self.read_only_warnings += 1;
             return LoopVerdict::Warn;
         }
+        self.warned = true;
         self.escalate()
     }
 
@@ -266,7 +274,7 @@ impl ToolLoopState {
 
     /// A call ran and succeeded. After a warning, [`TOOL_LOOP_PROGRESS`] distinct ones forget it (and the final turn).
     pub fn progressed(&mut self, key: ToolCallKey) {
-        if !self.warned {
+        if !self.warned && self.read_only_warnings == 0 {
             return;
         }
         self.progress.insert(key);
@@ -473,6 +481,17 @@ pub fn command_only_reads(arguments: &str) -> bool {
     command_of(arguments).is_some_and(|c| marv_core::command::is_read_only_command(&c))
 }
 
+/// Whether a command has a part that edits files in place, however it ended (`sed -i … && cargo clippy`, a patch, a
+/// here-document's script). A guess from its words: a miss only means that its failure counts as no change.
+fn edits_files(command: &str) -> bool {
+    let words: Vec<&str> = command.split(|c: char| c.is_whitespace() || ";&|()".contains(c)).filter(|w| !w.is_empty()).collect();
+    command.contains("<<")
+        || words.contains(&"patch")
+        || words.windows(2).any(|w| w[0] == "git" && matches!(w[1], "apply" | "checkout" | "restore" | "stash" | "revert"))
+        || (words.iter().any(|w| matches!(*w, "sed" | "perl"))
+            && words.iter().any(|w| w.starts_with("-i") || w.starts_with("-pi") || w.starts_with("--in-place")))
+}
+
 /// A bash call's command.
 fn command_of(arguments: &str) -> Option<String> {
     serde_json::from_str::<Value>(arguments).ok()?.get("command")?.as_str().map(str::to_string)
@@ -496,6 +515,8 @@ struct Failures {
     signature: String,
     shown: String,
     count: usize,
+    /// Those since something last waited.
+    quick: usize,
 }
 
 /// Failing bash commands since the last call that may have changed things (see the module notes).
@@ -520,6 +541,10 @@ impl FailureLoopState {
         if result.lines().map(str::trim).all(|l| l.is_empty() || l.starts_with("Marv:")) {
             return;
         }
+        // Time passed: what failed may be ready now (`gh pr checks` until they're done, `curl` of a server that starts).
+        if waits(name, arguments) {
+            self.failures.values_mut().for_each(|f| f.quick = 0);
+        }
         match failure_signature(result) {
             // A success that may have changed things (`npm install`) gives every command a fresh start; a probe
             // that only reads (`echo test`, `whoami`) changes nothing.
@@ -530,17 +555,26 @@ impl FailureLoopState {
                 self.failures.remove(&key);
             }
             Some((signature, shown)) => {
-                let count = self.failures.get(&key).filter(|f| f.signature == signature).map_or(0, |f| f.count);
-                self.failures.insert(key, Failures { signature, shown, count: count + 1 });
+                let before = self.failures.get(&key).filter(|f| f.signature == signature);
+                let (count, quick) = before.map_or((1, 1), |f| (f.count + 1, f.quick + 1));
+                // It failed, but after editing a file: the others may fare differently now. Its own count stays.
+                if command_of(arguments).is_some_and(|c| edits_files(&c)) {
+                    self.failures.retain(|other, _| *other == key);
+                }
+                self.failures.insert(key, Failures { signature, shown, count, quick });
             }
         }
     }
 
     /// For a call that would be another try of a command that already failed the same way [`FAILURE_REPEATS`]
-    /// times: how many times, and the line its failure showed.
+    /// times: how many times, and the line its failure showed. With a wait before each try it's a poll: a loop only
+    /// after [`WAIT_REPEATS`].
     pub fn repeated(&self, name: &str, arguments: &str) -> Option<(usize, String)> {
         let key = command_call_key(name, arguments)?;
-        self.failures.get(&key).filter(|f| f.count >= FAILURE_REPEATS).map(|f| (f.count, f.shown.clone()))
+        self.failures
+            .get(&key)
+            .filter(|f| f.quick >= FAILURE_REPEATS || f.count >= WAIT_REPEATS)
+            .map(|f| (f.count, f.shown.clone()))
     }
 }
 
@@ -639,6 +673,10 @@ struct Seen {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RepeatState {
     calls: u32,
+    /// A call returned something new since the last step that only repeated ([`Self::take_news`]).
+    news: bool,
+    /// There was such a step.
+    repeated: bool,
     seen: std::collections::HashMap<ToolCallKey, Seen>,
 }
 
@@ -654,7 +692,11 @@ impl RepeatState {
             let times = self.count(name, arguments, output, u32::MAX);
             // Time passed for everything else: a log file read again after each wait isn't a loop of reads.
             if !is_error {
-                self.seen.retain(|key, _| waits(&key.name, &key.args));
+                for (key, seen) in &mut self.seen {
+                    if !waits(&key.name, &key.args) {
+                        seen.at.clear();
+                    }
+                }
             }
             return match name {
                 _ if is_error => Repeat::at(times, RESULT_REPEATS, same_result_note),
@@ -685,13 +727,27 @@ impl RepeatState {
     fn count(&mut self, name: &str, arguments: &str, output: &str, window: u32) -> usize {
         let result = crate::agent::result_hash(output);
         let now = self.calls;
-        let seen = self.seen.entry(make_tool_key(name, arguments)).or_insert(Seen { result, at: Vec::new() });
-        if seen.result != result {
-            *seen = Seen { result, at: Vec::new() };
+        let key = make_tool_key(name, arguments);
+        // The first look at something, or a result it didn't have before. Not of a wait, nor a list of processes: those
+        // name the time they took.
+        if self.seen.get(&key).is_none_or(|seen| seen.result != result) {
+            self.news |= matches!(name, "read_file" | "glob" | "grep" | "web_fetch" | "web_search" | "bash")
+                || (name == "process" && waits(name, arguments) && !arguments.contains("\"list\""));
+            self.seen.insert(key.clone(), Seen { result, at: Vec::new() });
         }
+        let seen = self.seen.get_mut(&key).expect("just inserted");
         seen.at.retain(|at| now - at < window);
         seen.at.push(now);
         seen.at.len()
+    }
+
+    /// For a step of repeats: whether a call returned something new since the last such step (the first one can't
+    /// tell: false). A step of repeats with new results before it
+    /// is a look between other work (`git status` before each file read, `sleep 60` before each look at a log that
+    /// grows), not a loop.
+    pub fn take_news(&mut self) -> bool {
+        let news = std::mem::take(&mut self.news);
+        std::mem::replace(&mut self.repeated, true) && news
     }
 
     /// The history no longer holds the results (a compaction), or something outside the calls changed.
