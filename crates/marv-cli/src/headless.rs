@@ -919,7 +919,7 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
             printable(name),
             session.styles().iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")
         );
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), session.close()).await;
+        session.close_on_exit(quit.signal().is_some()).await;
         drop(mesh);
         return ExitCode::Error;
     }
@@ -935,7 +935,7 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
     }
     if quit.signal().is_some() {
         // No turn after a signal: the session closes, and main sets the exit code.
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), session.close()).await;
+        session.close_on_exit(quit.signal().is_some()).await;
         drop(mesh);
         return ExitCode::Error;
     }
@@ -972,7 +972,7 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
     {
         eprintln!("marv: {}", printable(&e));
     }
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), session.close()).await;
+    session.close_on_exit(quit.signal().is_some()).await;
     drop(mesh);
     code
 }

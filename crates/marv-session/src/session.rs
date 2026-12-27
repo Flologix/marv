@@ -211,6 +211,9 @@ impl CompactFailure {
     }
 }
 
+/// How long a client on its way out waits for `close()` (`close_on_exit`), the user's sessionEnd hooks aside.
+const CLOSE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// marv-rs #144: after a failed automatic summary, the next one waits until the context (last prompt + completion) has
 /// grown this much past the size at which it failed.
 pub const COMPACT_RETRY_GROWTH: f64 = 1.25;
@@ -967,7 +970,9 @@ struct State {
     hook_task: Option<tokio::task::JoinHandle<()>>,
     /// Notification hooks still running (#304): `close()` waits for them, briefly.
     notifications: Vec<tokio::task::JoinHandle<()>>,
-    /// The first turn's checkpoint prune (a `git gc` in Marv's own git dir, at most once a day): close() waits for it,
+    /// `close()`'s work, from its first call: cancelled when it's done.
+    closing: Option<CancellationToken>,
+    /// The first turn's checkpoint prune (a `git gc` in Marv's own git dir, at most once a day): close() ends it,
     /// so nothing still writes in the config folder once the session is closed.
     prune_task: Option<tokio::task::JoinHandle<()>>,
     /// This conversation offers `radio_tx` (#124): it started with the radio on. Fixed until `clear()`.
@@ -1616,6 +1621,7 @@ impl MarvSession {
             hook_stop: None,
             hook_task: None,
             notifications: Vec::new(),
+            closing: None,
             prune_task: None,
             radio_offered: init.radio == Some(true) && init.mesh.is_some(),
             added: init.added.clone(),
@@ -4686,21 +4692,49 @@ impl MarvSession {
     }
 
     /// Stops what's running, waits for it to wind down, flushes, and closes the MCP servers the session started.
-    /// After it, `send()`, `compact()`, `clear()` and `resume()` fail; calling it again is fine.
+    /// After it, `send()`, `compact()`, `clear()` and `resume()` fail; calling it again waits for the same close.
+    ///
+    /// The work is its own task: every client waits for this only so long, and one that stops waiting used to drop it
+    /// halfway, with a subagent still running (and spending) in a session nobody could reach.
     pub async fn close(&self) {
-        // #304: the conversation ends (once: a second close() finds the session closed).
-        if !self.state().closed {
-            self.run_quiet_hooks(HookEvent::SessionEnd, crate::event_hooks::fields([("reason", "other".into())])).await;
-        }
-        let working = {
+        let done = {
             let mut s = self.state();
             s.closed = true;
+            match &s.closing {
+                Some(done) => done.clone(),
+                None => {
+                    let done = CancellationToken::new();
+                    s.closing = Some(done.clone());
+                    let (session, ended) = (self.clone(), done.clone().drop_guard());
+                    tokio::spawn(async move {
+                        let _ended = ended;
+                        session.close_all().await;
+                    });
+                    done
+                }
+            }
+        };
+        done.cancelled().await;
+    }
+
+    /// [`Self::close`] for a client that exits after it: waits at most [`CLOSE_LIMIT`], and without `hurry` (a signal)
+    /// as long again as the user's sessionEnd hooks may take. What isn't done by then ends with the process.
+    pub async fn close_on_exit(&self, hurry: bool) {
+        let hooks = self.inner.init.event_hooks.on(HookEvent::SessionEnd).iter().map(|h| h.hook.timeout).sum();
+        let limit = CLOSE_LIMIT + if hurry { std::time::Duration::ZERO } else { hooks };
+        let _ = tokio::time::timeout(limit, self.close()).await;
+    }
+
+    /// What must not be lost or left running comes first; the user's hooks, which may take a minute, last.
+    async fn close_all(&self) {
+        let (working, hook_stop, hook_task, prune_task) = {
+            let mut s = self.state();
             if let Some(stop) = &s.current {
                 stop.cancel();
             }
             (s.working.take(), s.hook_stop.take(), s.hook_task.take(), s.prune_task.take())
         };
-        let (working, hook_stop, hook_task, prune_task) = working;
+        self.inner.subagents.stop_all();
         // The checkers' warm-ups belong to the session (#187).
         for (_, checker) in &self.inner.diagnostics {
             checker.stop();
@@ -4709,42 +4743,60 @@ impl MarvSession {
         if let Some(stop) = hook_stop {
             stop.cancel();
         }
-        // A backstop: the commands are bounded already (killed, then a short grace for their pipes).
-        if let Some(task) = hook_task {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
-        }
-        // Notification hooks (#304) still running get a moment to finish: a turn's last one may have just started.
-        let notifications = std::mem::take(&mut self.state().notifications);
-        for task in notifications {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
-        }
-        // A turn's end saves its conversation (and arms a save timer): waiting for it means that save is part of
-        // this flush, rather than one that lands after close() returned.
-        if let Some(done) = working {
-            done.cancelled().await;
-        }
-        // The checkpoint prune may be in a `git gc` (bounded at 120 s): one that outlived close() kept writing in the
-        // config folder after the caller had removed it (CI's leftover-folder check on the herdr guards, #142).
-        if let Some(task) = prune_task {
-            let _ = task.await;
-        }
-        self.flush().await;
-        if self.inner.init.owns_mcp
-            && let Some(mcp) = &self.inner.init.mcp
-        {
-            mcp.close().await;
-        }
-        if let Some(processes) = &self.inner.processes {
-            processes.close_all().await;
-        }
-        self.inner.lsp.shutdown_all().await;
-        // #324: a notification on its way (the last turn's end) gets a moment to arrive.
-        if let Some(notifier) = &self.inner.init.notify {
-            notifier.settle(std::time::Duration::from_millis(1500)).await;
-        }
-        self.inner.subagents.stop_all();
         self.inner.browser.close();
-        self.inner.python.close().await;
+        let backstop = std::time::Duration::from_secs(5);
+        let turn = async {
+            // Saved as it stands first: the turn may take longer to wind down than the caller waits.
+            if let Some(done) = working {
+                self.flush().await;
+                done.cancelled().await;
+            }
+            // A turn's end saves its conversation (and arms a save timer): waiting for it means that save is part of
+            // this flush, rather than one that lands after close() returned.
+            self.flush().await;
+        };
+        // A backstop: the commands are bounded already (killed, then a short grace for their pipes).
+        let start_hooks = async {
+            if let Some(task) = hook_task {
+                let _ = tokio::time::timeout(backstop, task).await;
+            }
+        };
+        // The checkpoint prune may be in a `git gc` (bounded at 120 s): one that outlived close() kept writing in the
+        // config folder after the caller had removed it (CI's leftover-folder check on the herdr guards, #142). So it's
+        // stopped (its git dies with it) when it isn't done soon.
+        let prune = async {
+            if let Some(mut task) = prune_task
+                && tokio::time::timeout(backstop, &mut task).await.is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
+        };
+        let mcp = async {
+            if self.inner.init.owns_mcp
+                && let Some(mcp) = &self.inner.init.mcp
+            {
+                mcp.close().await;
+            }
+        };
+        let processes = async {
+            if let Some(processes) = &self.inner.processes {
+                processes.close_all().await;
+            }
+        };
+        tokio::join!(turn, start_hooks, prune, mcp, processes, self.inner.lsp.shutdown_all(), self.inner.python.close());
+        // Notification hooks (#304) still running get a moment to finish: a turn's last one may have just started.
+        let running = std::mem::take(&mut self.state().notifications);
+        let notifications = tokio::time::timeout(backstop, futures::future::join_all(running));
+        // #324: a notification on its way (the last turn's end) gets a moment to arrive.
+        let settled = async {
+            if let Some(notifier) = &self.inner.init.notify {
+                notifier.settle(std::time::Duration::from_millis(1500)).await;
+            }
+        };
+        // #304: the conversation ended: it's saved, so the file the hooks are given has all of it.
+        let ended = self.run_quiet_hooks(HookEvent::SessionEnd, crate::event_hooks::fields([("reason", "other".into())]));
+        let _ = tokio::join!(notifications, settled, ended);
     }
 
     /// #321: where the python tool's figures go this turn: to the session's model as images when it reads them and
@@ -9527,6 +9579,15 @@ mod turn_tests {
         })))
     }
 
+    /// [`routed`], with a subagent that works until it's stopped.
+    fn with_a_hanging_subagent(parent: &Scripted) -> TestFactory {
+        let (p, s) = (parent.clone(), Hanging::default());
+        fixed(Arc::new(Hook(move |history: &[ChatTurn], options: &StreamOptions| {
+            let is_sub = history.iter().any(|t| matches!(t, ChatTurn::User { text, .. } if text.contains("sub-task")));
+            if is_sub { s.stream(history, options.clone()) } else { p.stream(history, options.clone()) }
+        })))
+    }
+
     fn background_call(id: &str) -> ToolCall {
         call(
             id,
@@ -10568,6 +10629,31 @@ mod turn_tests {
         // close() again runs nothing more.
         session.close().await;
         assert_eq!(std::fs::read_to_string(&log).unwrap().lines().filter(|l| l.contains("SessionEnd")).count(), 1);
+    }
+
+    // Every client gives up on close() after a few seconds. A slow sessionEnd hook came first and took all of them:
+    // nothing was stopped or saved, and a deleted `marv serve` session kept a subagent working (and spending) unseen.
+    #[tokio::test]
+    async fn a_slow_session_end_hook_doesnt_keep_close_from_stopping_and_saving() {
+        let dirs = Dirs::new();
+        let store = SessionStore::new(&dirs.dir);
+        let parent = Scripted::new(vec![use_tools(vec![background_call("a1")]), say("Started it.")]);
+        let log = dirs.dir.join("hook");
+        let session = make(&dirs, with_a_hanging_subagent(&parent), |i| {
+            i.sessions = Some(Arc::new(store.clone()));
+            let slow = format!("sleep 3; echo done >> '{}'", log.display());
+            i.event_hooks = lifecycle(vec![(HookEvent::SessionEnd, None, slow)]);
+        });
+        collect(go(&session, "go")).await;
+        assert!(session.subagents()[0].running);
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(2), session.close()).await;
+        assert!(waited.is_err(), "the hook takes longer");
+        assert!(!session.subagents()[0].running, "the background subagent was stopped");
+        assert!(store.load(&dirs.project, &session.id()).await.is_some(), "saved");
+        // It wasn't dropped with the caller's patience: a second close() waits for the same one, hook and all.
+        session.close().await;
+        let said = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(said.matches("done").count(), 1, "the hook ran once, to its end: {said}");
     }
 
     #[tokio::test]

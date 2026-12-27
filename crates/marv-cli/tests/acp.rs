@@ -56,9 +56,14 @@ struct Editor {
 impl Editor {
     /// `marv acp` in `dirs`, its model `server`; with yolo off every edit asks.
     fn start(dirs: &Dirs, server: &FakeServer) -> Self {
+        Self::start_with(dirs, server, json!({}))
+    }
+
+    fn start_with(dirs: &Dirs, server: &FakeServer, hooks: Value) -> Self {
         let mut settings = marv_oracle::runner::default_config(&server.base_url());
         settings.insert("yolo".into(), json!(false));
         settings.insert("checkpoints".into(), json!(false));
+        settings.insert("hooks".into(), hooks);
         std::fs::write(dirs.path().join("config/config.json"), Value::Object(settings).to_string()).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_marv"))
             .arg("acp")
@@ -223,4 +228,20 @@ fn no_stops_the_edit_and_a_cancel_during_a_question_answers_cancelled() {
         });
     assert_eq!(result["stopReason"], "cancelled");
     assert!(!proj.join("two.txt").exists());
+}
+
+// SIGTERM used to leave `marv acp` waiting for its editor until the deadline cut it off, its sessions never closed.
+#[test]
+fn a_sigterm_closes_the_sessions() {
+    let dirs = Dirs::new("term");
+    let server = FakeServer::start(vec![], Vec::new()).unwrap();
+    let ended = dirs.path().join("ended");
+    let hooks = json!({"sessionEnd": [format!("touch '{}'", ended.display())]});
+    let mut editor = Editor::start_with(&dirs, &server, hooks);
+    editor.new_session(&dirs.path().join("proj"));
+    let asked = std::time::Instant::now();
+    assert!(Command::new("kill").arg(editor.child.id().to_string()).status().unwrap().success());
+    editor.child.wait().unwrap();
+    assert!(ended.exists(), "the session was closed: its sessionEnd hook ran");
+    assert!(asked.elapsed() < Duration::from_secs(8), "{:?}", asked.elapsed());
 }
