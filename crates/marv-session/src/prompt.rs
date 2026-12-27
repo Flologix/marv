@@ -275,7 +275,11 @@ pub const FIXING_BUGS: &str = "\n\n# Fixing bugs\n\n- Find the root cause before
 /// use, or a change that fails its lint. Commits: yolo no longer asks before a git_write command (0.20.0), so the
 /// prompt says it. Scope, why-only comments and answering before changing: Claude Code 2.1's "Doing tasks". The oracle
 /// strips the section (`MARV_RS_SECTIONS`).
-pub const WORKING_IN_THE_CODE: &str = "\n\n# Working in the code\n\n- Send independent tool calls together in one reply: reads, greps and globs sent together run at the same time, and each call sent alone costs a round trip.\n- Follow the project's conventions. Before using a library, check that the project already depends on it (package.json, Cargo.toml, requirements and the like); before writing new code, look at a neighbouring file and match its style, naming and structure.\n- When a change is done, run the project's own checks (its lint, typecheck and tests, as its instructions, README or scripts name them) and fix what they report.\n- Never commit, push or open a pull request unless the user asked for it.\n- Never put a secret (a key, token or password) in code, a log line or a commit.\n- Do what was asked, all of it, and no more: no extra features, no error handling for cases that can't happen, no compatibility shims, and no unused code left behind.\n- Comments say why (a constraint, a bug it avoids, a choice that isn't obvious), in a line or two, never what the code plainly does.\n- When the user asks how or whether to do something, answer that first and change files only once they want the change. Once working on a change, finish it rather than stopping partway to report.";
+pub const WORKING_IN_THE_CODE: &str = "\n\n# Working in the code\n\n- Send independent tool calls together in one reply: reads, greps and globs sent together run at the same time, and each call sent alone costs a round trip.\n- Follow the project's conventions. Before using a library, check that the project already depends on it (package.json, Cargo.toml, requirements and the like); before writing new code, look at a neighbouring file and match its style, naming and structure.\n- When a change is done, run the project's own checks (its lint, typecheck and tests, as its instructions, README or scripts name them) and fix what they report.\n- Never put a secret (a key, token or password) in code, a log line or a commit.\n- Do what was asked, all of it, and no more: no extra features, no error handling for cases that can't happen, no compatibility shims, and no unused code left behind.\n- Comments say why (a constraint, a bug it avoids, a choice that isn't obvious), in a line or two, never what the code plainly does.\n- When the user asks how or whether to do something, answer that first and change files only once they want the change. Once working on a change, finish it rather than stopping partway to report.\n- Never commit, push or open a pull request unless the user asked for it.";
+/// Ends [`WORKING_IN_THE_CODE`] where there are agents: `# Agents` tells the model to use worktree agents unasked and to
+/// "review and merge their branches", which the bare rule forbids. In yolo nothing else asks before the commit, so the
+/// user's own unfinished work still takes a question.
+pub const AGENT_BRANCHES: &str = " The one exception: merging the branch of a worktree agent you started is part of the task. If such an agent would need the user's uncommitted changes, ask before committing them, or do that part yourself.";
 
 /// marv-rs (not in Marv): how replies read. People skim a reply (the first lines, what stands out) rather than read it
 /// through, and a warm, flattering tone costs trust (models tuned to please agree with the user when they're wrong):
@@ -553,6 +557,7 @@ pub fn system_prompt(input: &PromptInput) -> String {
         if input.tools.iter().any(|t| t == "bash") && !input.doors.process && !input.unsandboxed { SANDBOX_LIMITS } else { "" };
     let edits = coding && input.tools.iter().any(|t| t == "edit_file");
     let (working, fixing) = if edits { (WORKING_IN_THE_CODE, FIXING_BUGS) } else { ("", "") };
+    let branches = if edits && !input.agents.is_empty() { AGENT_BRANCHES } else { "" };
     let ending =
         if input.tools.iter().any(|t| matches!(t.as_str(), "edit_file" | "write_file" | "bash")) { ENDING_A_TURN } else { "" };
     let style = style.map(style_section).unwrap_or_default();
@@ -566,7 +571,7 @@ pub fn system_prompt(input: &PromptInput) -> String {
         input.doors.herdr.then_some(input.doors.herdr_runs),
     );
     format!(
-        "{base}{working}{fixing}{limits}{git}{outside}{situation}{REPLIES}{ending}{style}{added}{remembered}{}{agents}{web}{web_search}{MCP_SETUP}{}{}",
+        "{base}{working}{branches}{fixing}{limits}{git}{outside}{situation}{REPLIES}{ending}{style}{added}{remembered}{}{agents}{web}{web_search}{MCP_SETUP}{}{}",
         skills_section(&input.skills),
         if input.mcp { MCP_TOOLS } else { "" },
         project_section(input.instructions.as_deref())
@@ -1296,7 +1301,7 @@ mod tests {
     #[test]
     fn working_in_the_code_comes_before_fixing_bugs_only_where_files_can_change() {
         let p = system_prompt(&full_input());
-        assert!(p.contains(&format!("{WORKING_IN_THE_CODE}{FIXING_BUGS}")), "{p}");
+        assert!(p.contains(&format!("{WORKING_IN_THE_CODE}{AGENT_BRANCHES}{FIXING_BUGS}")), "{p}");
         for habit in [
             "in one reply",
             "already depends on it",
@@ -1311,6 +1316,19 @@ mod tests {
         }
         let read_only = system_prompt(&PromptInput { tools: vec!["read_file".into(), "grep".into()], ..input() });
         assert!(!read_only.contains("# Working in the code"), "{read_only}");
+    }
+
+    /// `# Agents` says to merge worktree agents' branches, unasked: the commit rule says so too, in the same bullet.
+    #[test]
+    fn the_commit_rule_makes_an_exception_for_the_agents_branches() {
+        let rule = "- Never commit, push or open a pull request unless the user asked for it.";
+        let p = system_prompt(&full_input());
+        assert!(p.contains("then review and merge their branches with git"));
+        assert!(p.contains(&format!("{rule} The one exception: merging the branch of a worktree agent you started")), "{p}");
+        assert!(p.contains("ask before committing them"));
+        // Without agents there's nothing to except.
+        let alone = system_prompt(&PromptInput { agents: Vec::new(), ..full_input() });
+        assert!(alone.contains(&format!("{rule}\n\n# Fixing bugs")), "{alone}");
     }
 
     #[test]
@@ -1353,7 +1371,7 @@ mod tests {
         if cfg!(target_os = "linux") {
             assert_eq!(
                 marv_tools::skill::content_hash(&none),
-                "e1f1107aa6dca12835356dd30fcea372e9c0c12d521a9483a6ed54fb33e3297b",
+                "382009069d97434829f3edb32dcbc8246cca97a552e4f70dc71811bab8fae829",
                 "the default system prompt changed:\n{none}"
             );
         }
