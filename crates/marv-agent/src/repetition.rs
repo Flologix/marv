@@ -62,7 +62,9 @@
 //!   two failing test runs also reset #81's count. Now an edit that failed and changed nothing resets neither
 //!   [`FailureLoopState`] nor [`RepeatState`], and [`RepeatState`] counts it: the same call failing the same way
 //!   [`EDIT_FAILURE_REPEATS`] (3) times gets [`same_failure_note`]. It still runs (an edit refused as "not read yet"
-//!   works after a read). A read-only command counts like a read, unless it waits ([`waits`]).
+//!   works after a read). A read-only command counts like a read, unless it waits ([`waits`]). The other way round, a
+//!   command that failed after editing a file (`sed -i … && cargo clippy`) forgets the other commands' failures: a test
+//!   that still failed after two fixes made that way was refused, "with nothing changed in between".
 //! - **Waiting isn't looping** (marv-rs): a `wait` that times out, or `process` logs of a quiet build, returns the same
 //!   text again because nothing happened yet, and the cycle check refused the 4th and ended the run on the 6th: a
 //!   25-minute build awaited with the default 300 s waits. A step with a call that waits or looks at something that
@@ -478,6 +480,17 @@ pub fn command_only_reads(arguments: &str) -> bool {
     command_of(arguments).is_some_and(|c| marv_core::command::is_read_only_command(&c))
 }
 
+/// Whether a command has a part that edits files in place, however it ended (`sed -i … && cargo clippy`, a patch, a
+/// here-document's script). A guess from its words: a miss only means that its failure counts as no change.
+fn edits_files(command: &str) -> bool {
+    let words: Vec<&str> = command.split(|c: char| c.is_whitespace() || ";&|()".contains(c)).filter(|w| !w.is_empty()).collect();
+    command.contains("<<")
+        || words.contains(&"patch")
+        || words.windows(2).any(|w| w[0] == "git" && matches!(w[1], "apply" | "checkout" | "restore" | "stash" | "revert"))
+        || (words.iter().any(|w| matches!(*w, "sed" | "perl"))
+            && words.iter().any(|w| w.starts_with("-i") || w.starts_with("-pi") || w.starts_with("--in-place")))
+}
+
 /// A bash call's command.
 fn command_of(arguments: &str) -> Option<String> {
     serde_json::from_str::<Value>(arguments).ok()?.get("command")?.as_str().map(str::to_string)
@@ -543,6 +556,10 @@ impl FailureLoopState {
             Some((signature, shown)) => {
                 let before = self.failures.get(&key).filter(|f| f.signature == signature);
                 let (count, quick) = before.map_or((1, 1), |f| (f.count + 1, f.quick + 1));
+                // It failed, but after editing a file: the others may fare differently now. Its own count stays.
+                if command_of(arguments).is_some_and(|c| edits_files(&c)) {
+                    self.failures.retain(|other, _| *other == key);
+                }
                 self.failures.insert(key, Failures { signature, shown, count, quick });
             }
         }

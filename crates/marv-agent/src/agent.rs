@@ -5663,6 +5663,23 @@ mod tests {
         assert_eq!((tool_loops(&events), end(&events)), (vec![true, true, false], Some(StopReason::Loop)));
     }
 
+    #[tokio::test]
+    async fn a_failing_test_runs_again_after_a_command_that_edited_and_then_failed() {
+        // The same test still fails after each fix, and each fix was made in the shell, in a command that failed too.
+        let fix = |i: usize| match i % 2 {
+            0 => bash_call(&format!("t{i}"), "cargo test"),
+            _ => bash_call(&format!("e{i}"), &format!("sed -i 's/{i}/x/' src/a.rs && cargo clippy")),
+        };
+        let (events, texts) =
+            answered((0..20).map(fix).collect(), None, |_, _| "test a::b ... FAILED\n\n[exit code 101]".into()).await;
+        assert!(tool_loops(&events).is_empty());
+        assert!(!texts.iter().any(|t| t.contains("not run")));
+        // The same failing edit and test over and over is a loop.
+        let same = |i: usize| bash_call(&format!("c{i}"), ["cargo test", "sed -i s/a/b/ gone.rs"][i % 2]);
+        let (events, _) = answered((0..40).map(same).collect(), None, |_, _| "error: no\n\n[exit code 1]".into()).await;
+        assert_eq!(end(&events), Some(StopReason::Loop));
+    }
+
     // Issue #81: a clone that can't work without network, re-sent with another tail each time.
     fn bash_call(id: &str, command: &str) -> ToolCall {
         ToolCall { id: id.into(), name: "bash".into(), arguments: serde_json::json!({ "command": command }).to_string() }
