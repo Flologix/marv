@@ -2325,7 +2325,9 @@ impl LoopState {
         } else {
             // A step that only repeated earlier results. The calls ran (each result says it's the same again), and
             // changed nothing, so it's escalated like a loop of reads.
-            if tools.repeated > 0 && tools.repeated == tools.runs.len() {
+            // Only when nothing new came back since the last such step: else it's a look between other
+            // work, and its result said so already.
+            if tools.repeated > 0 && tools.repeated == tools.runs.len() && !self.repeats.take_news() {
                 let verdict = self.tool_loop.escalate_read_only();
                 self.emit(LoopEvent::ToolLoop { continued: verdict != LoopVerdict::Stop });
                 match verdict {
@@ -5583,6 +5585,57 @@ mod tests {
         // The write_file reset, so 4 and 5 are fresh: history stays too short to trigger.
         assert!(tool_loops(&events).is_empty());
         assert_eq!(end(&events), Some(StopReason::End));
+    }
+
+    /// Runs `calls`, one a step, until the script ends; `output` gets the call and how many ran before it.
+    async fn answered(
+        calls: Vec<ToolCall>,
+        background: Option<crate::background::BackgroundReports>,
+        output: impl Fn(&ToolCall, usize) -> String + Send + Sync + 'static,
+    ) -> (Vec<LoopEvent>, Vec<String>) {
+        let ran = Arc::new(AtomicUsize::new(0));
+        let run: RunFn = Arc::new(move |c, _| {
+            let text = output(&c, ran.fetch_add(1, Ordering::SeqCst));
+            Box::pin(async move { Ok(ok(text, c.id.clone())) })
+        });
+        let mut script: Vec<_> = calls.iter().map(|c| use_tools(std::slice::from_ref(c))).collect();
+        script.push(say("Done."));
+        let h = history(vec![user("go")]);
+        let runner = FakeRunner { run, parallel: |_| false };
+        let options = AgentOptions { background, ..options(Arc::new(ScriptedProvider::new(script)), &h, runner) };
+        let events = collect(options).await;
+        assert!(answer_problems(&h.lock().unwrap()).is_empty());
+        (events, tool_texts(&h))
+    }
+
+    #[tokio::test]
+    async fn a_look_repeated_between_steps_that_find_something_new_never_ends_the_run() {
+        // `git status` before each file of a review: the 10th ended the run, though every other step read a new file.
+        let review = |i: usize| match i % 2 {
+            0 => bash_call(&format!("s{i}"), "git status"),
+            _ => read_call(&format!("r{i}"), &format!("f{i}"), serde_json::json!({})),
+        };
+        let (events, _) = answered((0..80).map(review).collect(), None, |c, _| format!("{}\n\n[exit code 0]", c.name)).await;
+        assert_eq!(end(&events), Some(StopReason::End));
+        assert!(tool_loops(&events).len() <= 1, "{:?}", tool_loops(&events));
+
+        // A build watched with a sleep and a look a step: the 26th sleep ended the run, though the log grew each time.
+        for look in ["bash", "process"] {
+            let watch = |i: usize| match (i % 2, look) {
+                (0, _) => bash_call(&format!("s{i}"), "sleep 60"),
+                (_, "bash") => bash_call(&format!("l{i}"), "tail -3 build.log"),
+                _ => tool_call(i, "process", serde_json::json!({"action": "logs", "name": "build"})),
+            };
+            let log = |c: &ToolCall, n: usize| {
+                if c.id.starts_with('s') { "(no output)\n\n[exit code 0]".into() } else { format!("[{n}/300]\n\n[exit code 0]") }
+            };
+            let (events, _) = answered((0..80).map(watch).collect(), None, log).await;
+            assert_eq!(end(&events), Some(StopReason::End), "{look}");
+            // A log that doesn't grow still ends it.
+            let stuck = |_: &ToolCall, _: usize| "(no output)\n\n[exit code 0]".into();
+            let (events, _) = answered((0..80).map(watch).collect(), None, stuck).await;
+            assert_eq!(end(&events), Some(StopReason::Loop), "{look}");
+        }
     }
 
     // Issue #81: a clone that can't work without network, re-sent with another tail each time.

@@ -52,7 +52,10 @@
 //!   the last call that may have changed things. From the [`RESULT_REPEATS`]th (4th) time its result ends with
 //!   [`same_result_note`]; a step whose calls are all repeats goes through [`ToolLoopState::escalate_read_only`]. It
 //!   judges results, so the call is always run: one that returns something new is never held up. Only the last
-//!   [`REPEAT_WINDOW`] calls count, so a file read again now and then over a long exploration isn't a loop.
+//!   [`REPEAT_WINDOW`] calls count, so a file read again now and then over a long exploration isn't a loop. After the
+//!   first such step, a step of repeats counts only if nothing new was returned since the last one
+//!   ([`RepeatState::take_news`]): `git status` before each new file, or a `sleep 60` before each look at a log that
+//!   grows, got five warnings and ended a run that was working.
 //! - **Failing edits and repeated read-only commands** (marv-rs): the tools in [`WRITE_TOOLS`] reset the cycle check
 //!   because a re-read after a change is legitimate, but the reset never asked whether anything changed. The same
 //!   `edit_file` whose `old_string` isn't there, or the same `cat`, could be sent for good, and a failing edit between
@@ -639,6 +642,10 @@ struct Seen {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RepeatState {
     calls: u32,
+    /// A call returned something new since the last step that only repeated ([`Self::take_news`]).
+    news: bool,
+    /// There was such a step.
+    repeated: bool,
     seen: std::collections::HashMap<ToolCallKey, Seen>,
 }
 
@@ -654,7 +661,11 @@ impl RepeatState {
             let times = self.count(name, arguments, output, u32::MAX);
             // Time passed for everything else: a log file read again after each wait isn't a loop of reads.
             if !is_error {
-                self.seen.retain(|key, _| waits(&key.name, &key.args));
+                for (key, seen) in &mut self.seen {
+                    if !waits(&key.name, &key.args) {
+                        seen.at.clear();
+                    }
+                }
             }
             return match name {
                 _ if is_error => Repeat::at(times, RESULT_REPEATS, same_result_note),
@@ -685,13 +696,27 @@ impl RepeatState {
     fn count(&mut self, name: &str, arguments: &str, output: &str, window: u32) -> usize {
         let result = crate::agent::result_hash(output);
         let now = self.calls;
-        let seen = self.seen.entry(make_tool_key(name, arguments)).or_insert(Seen { result, at: Vec::new() });
-        if seen.result != result {
-            *seen = Seen { result, at: Vec::new() };
+        let key = make_tool_key(name, arguments);
+        // The first look at something, or a result it didn't have before. Not of a wait, nor a list of processes: those
+        // name the time they took.
+        if self.seen.get(&key).is_none_or(|seen| seen.result != result) {
+            self.news |= matches!(name, "read_file" | "glob" | "grep" | "web_fetch" | "web_search" | "bash")
+                || (name == "process" && waits(name, arguments) && !arguments.contains("\"list\""));
+            self.seen.insert(key.clone(), Seen { result, at: Vec::new() });
         }
+        let seen = self.seen.get_mut(&key).expect("just inserted");
         seen.at.retain(|at| now - at < window);
         seen.at.push(now);
         seen.at.len()
+    }
+
+    /// For a step of repeats: whether a call returned something new since the last such step (the first one can't
+    /// tell: false). A step of repeats with new results before it
+    /// is a look between other work (`git status` before each file read, `sleep 60` before each look at a log that
+    /// grows), not a loop.
+    pub fn take_news(&mut self) -> bool {
+        let news = std::mem::take(&mut self.news);
+        std::mem::replace(&mut self.repeated, true) && news
     }
 
     /// The history no longer holds the results (a compaction), or something outside the calls changed.
