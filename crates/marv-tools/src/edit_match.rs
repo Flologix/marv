@@ -8,7 +8,8 @@
 //! - indentation changed: spaces for the file's tabs, or the block copied without its outer indentation. The
 //!   replacement is re-indented by the one column shift (tabs 4, 2 or 8 wide) that explains every matched line, in
 //!   the file's tabs or spaces, so the file keeps its own style. An unindented first line is `old_string` starting at
-//!   the code: it isn't counted, and `new_string`'s first line gets the file's indentation there.
+//!   the code: it isn't counted, and `new_string`'s first line gets the file's indentation there. marv-rs: an exact
+//!   match that starts partway into a line's indentation is re-indented the same way ([`reindented_exact`]).
 //! - marv-rs (Marv #60): before those two, a tier for typographic look-alikes. Models rewrite `"` as `“ ”`, `'` as
 //!   `’`, `-` as `–`/`—`, `...` as `…`, or type a non-breaking space, and then `old_string` misses a file that has
 //!   the ASCII forms (or the other way round). Both sides are folded to ASCII ([`fold_unicode`]) and compared; the
@@ -121,6 +122,40 @@ fn line_matches(file_lines: &[&str], old_lines: &[&str], same: LineEq) -> Vec<us
     found
 }
 
+/// marv-rs: an exact match that starts partway into its line's indentation (`  foo()` in `    foo()`): `old_string` has
+/// the right code with too little indentation, and written as given, `new_string`'s further lines land too far left (a
+/// `bar()` added after `foo()` sat at column 2: invalid Python, or other nesting). The same mistake over two lines
+/// misses the exact tier and is re-indented; this does it for the lines the exact match found. None where that isn't
+/// what happened, and the exact replacement stands: `new_string` has one line, `old_string` starts at the code (a
+/// second line at column 0 can be meant), a match isn't whole lines, or no single shift explains a match's lines.
+fn reindented_exact(text: &str, old: &str, replacement: &str, eol: &str) -> Option<String> {
+    let old_body = old.strip_suffix(eol).unwrap_or(old);
+    if !old.starts_with([' ', '\t']) || old_body.trim().is_empty() {
+        return None;
+    }
+    if !replacement.strip_suffix(eol).unwrap_or(replacement).contains(eol) {
+        return None;
+    }
+    let old_lines: Vec<&str> = old_body.split(eol).collect();
+    let (mut out, mut at, mut partway) = (String::with_capacity(text.len()), 0, false);
+    for (start, _) in text.match_indices(old) {
+        let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+        let end = start + old_body.len();
+        let before = &text[line_start..start];
+        if !before.trim().is_empty() || !(text[end..].is_empty() || text[end..].starts_with(eol)) {
+            return None;
+        }
+        partway |= !before.is_empty();
+        let block: Vec<&str> = text[line_start..end].split(eol).collect();
+        let reindent = reindenter(&block, &old_lines)?;
+        out.push_str(&text[at..line_start]);
+        out.push_str(&replacement.split(eol).enumerate().map(|(i, l)| reindent(l, i)).collect::<Vec<_>>().join(eol));
+        at = start + old.len();
+    }
+    out.push_str(&text[at..]);
+    partway.then_some(out)
+}
+
 /// `old_string` replaced by `new_string` in `text` (exactly, then forgivingly), or why it couldn't be.
 pub fn apply_edit(text: &str, old_string: &str, new_string: &str, replace_all: bool) -> EditResult {
     let eol = line_ending(text);
@@ -135,6 +170,9 @@ pub fn apply_edit(text: &str, old_string: &str, new_string: &str, replace_all: b
         return EditResult::Ambiguous { count: exact };
     }
     if exact > 0 {
+        if let Some(text) = reindented_exact(text, &old, &replacement, eol) {
+            return EditResult::Applied { text, count: exact, fuzzy: Some(Fuzzy::Indentation) };
+        }
         // `$` in new_string is literal (Rust's replace has no patterns; Marv needed a function replacer for this).
         let text = if replace_all { text.replace(&old, &replacement) } else { text.replacen(&old, &replacement, 1) };
         return EditResult::Applied { text, count: exact, fuzzy: None };
@@ -457,6 +495,43 @@ mod tests {
         let (text, _, fuzzy) = applied(edit(file, "m() {\n    return 1;\n}", "m() {\n    return 2;\n}"));
         assert_eq!(text, "class A {\n    m() {\n        return 2;\n    }\n}\n");
         assert_eq!(fuzzy, Some(Fuzzy::Indentation));
+    }
+
+    #[test]
+    fn an_exact_match_partway_into_the_indentation_is_reindented() {
+        let file = "def f():\n    foo()\n    return 1\n";
+        let (text, count, fuzzy) = applied(edit(file, "  foo()", "  foo()\n  bar()"));
+        assert_eq!(text, "def f():\n    foo()\n    bar()\n    return 1\n");
+        assert_eq!((count, fuzzy), (1, Some(Fuzzy::Indentation)));
+        // With the line break in both, and in a CRLF file.
+        let crlf = "def f():\r\n    foo()\r\n    return 1\r\n";
+        assert_eq!(
+            applied(edit(crlf, "  foo()\n", "  foo()\n  if x:\n    bar()\n")).0,
+            "def f():\r\n    foo()\r\n    if x:\r\n      bar()\r\n    return 1\r\n"
+        );
+        // Tabs: one of two, and spaces for them.
+        let tabs = "{\n\t{\n\t\tfoo();\n\t}\n}\n";
+        assert_eq!(applied(edit(tabs, "\tfoo();", "\tfoo();\n\tbar();")).0, "{\n\t{\n\t\tfoo();\n\t\tbar();\n\t}\n}\n");
+        assert_eq!(applied(edit("\tfoo();\n", "  foo();", "  foo();\n  bar();")).0, "\tfoo();\n\tbar();\n");
+        // replace_all: each match by its own depth.
+        assert_eq!(applied(apply_edit("  a()\n    a()\n", "  a()", "  a()\n  b()", true)).0, "  a()\n  b()\n    a()\n    b()\n");
+    }
+
+    #[test]
+    fn an_exact_match_is_written_as_given_where_the_indentation_isnt_short() {
+        let file = "def f():\n    foo()\n    return 1\n";
+        // One line: nothing lands at the wrong column.
+        assert_eq!(applied(edit(file, "  foo()", "  bar()")), ("def f():\n    bar()\n    return 1\n".into(), 1, None));
+        // Starting at the code, a second line at column 0 can be meant.
+        assert_eq!(applied(edit(file, "foo()", "foo()\nbar()")), ("def f():\n    foo()\nbar()\n    return 1\n".into(), 1, None));
+        // The full indentation, and part of a line.
+        assert_eq!(applied(edit(file, "    foo()", "    foo()\n  bar()")).2, None);
+        assert_eq!(applied(edit(file, "  foo(", "  foo(\n  1")).2, None);
+        // The first line short, the next one right: the rest is as the file has it.
+        assert_eq!(
+            applied(edit(file, "  foo()\n    return 1", "  foo()\n    bar()\n    return 1")),
+            ("def f():\n    foo()\n    bar()\n    return 1\n".into(), 1, None)
+        );
     }
 
     #[test]
