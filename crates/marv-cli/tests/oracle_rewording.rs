@@ -70,6 +70,18 @@ fn the_oracles_reworded_text_matches_what_marv_rs_sends() {
     let images = MARV_RS_TEXT.iter().find(|(ours, _)| ours.starts_with(" If you can read images")).expect("read_file's pair");
     let read_file = marv_tools::tool_specs().iter().find(|s| s.name == "read_file").unwrap();
     assert!(read_file.description.ends_with(images.0) && images.1.is_empty(), "{}", read_file.description);
+    // The sandbox once, the tests by the test tool, and no "commit first": Marv's sentences are back, as recorded.
+    let recorded = include_str!("../../../tests/oracle/scenarios/text-loop/expect/requests.jsonl");
+    for (start, prompt) in [
+        ("Commands run in a sandbox (", &asks),
+        ("run shell commands with bash.", &asks),
+        ("rendered as Markdown", &asks),
+        (" A worktree starts", &agents),
+    ] {
+        let (ours, marvs) = MARV_RS_TEXT.iter().find(|(ours, _)| ours.starts_with(start)).expect(start);
+        assert!(prompt.contains(ours) || cfg!(target_os = "macos"), "MARV_RS_TEXT's \"{start}\" isn't the prompt's:\n{prompt}");
+        assert!(recorded.contains(marvs), "{start}: not Marv's text");
+    }
     // #314: notebook_edit, named after write_file.
     let notebook = MARV_RS_TEXT.iter().find(|(ours, _)| *ours == ", notebook_edit,").expect("notebook_edit's pair");
     assert!(asks.contains(", write_file, notebook_edit, test, bash,") && asks.contains(notebook.0), "{asks}");
