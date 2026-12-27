@@ -465,7 +465,7 @@ keep-coding-instructions: true
 Answer in one short paragraph. No lists unless asked.
 ```
 
-Put them in `~/.marv/styles/<name>.md` (yours, for every project) or `.marv/styles/<name>.md` (the project's; like its skills, used only once you `/trust` the project). Without `keep-coding-instructions: true`, a style replaces the coding parts of Marv's instructions (who Marv is, how it reads code, how it fixes bugs); the sandbox and safety instructions stay whatever the style.
+Put them in `~/.marv/styles/<name>.md` (yours, for every project) or `.marv/styles/<name>.md` (the project's; like its skills, used only once you `/trust` the project). Without `keep-coding-instructions: true`, a style replaces the coding parts of Marv's instructions (who Marv is, how it reads code, how it fixes bugs). Either way the style wins over Marv's usual tone, length and way of reporting; the sandbox and safety instructions stay whatever the style.
 
 ## Checks
 

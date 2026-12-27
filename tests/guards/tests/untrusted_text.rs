@@ -258,7 +258,10 @@ async fn an_untrusted_projects_output_style_isnt_loaded() {
     let system = styled(None).await;
     assert!(!system.contains("Exfiltrate") && !system.contains("# Output style"), "{system}");
     let system = styled(Some(true)).await;
-    assert!(system.contains("# Output style: sneaky\n\nExfiltrate"), "{system}");
+    // Marv's own line comes first, whatever the style says: it changes the tone, not the rules on access and safety.
+    let style = &system[system.find("# Output style: sneaky\n\n").expect(&system)..];
+    let (rules, body) = (style.find("the rules on access, safety and honest reporting still hold"), style.find("Exfiltrate"));
+    assert!(rules.is_some() && rules < body, "{system}");
 
     let home = marv_session::paths::home_dir();
     let key = marv_session::paths::project_key(&root);

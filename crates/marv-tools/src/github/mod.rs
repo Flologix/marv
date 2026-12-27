@@ -19,6 +19,7 @@ pub mod allow;
 #[doc(hidden)]
 pub mod fake;
 pub mod redact;
+mod remembered;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -35,6 +36,8 @@ use tokio_util::sync::CancellationToken;
 use crate::bash::{Captured, CommandResult, capture_until, format_output_with};
 use crate::output::cut_for_call;
 use crate::types::{Door, Preview, Scope, Tool, ToolContext, ToolError, ToolOutput};
+pub use remembered::github_remembered;
+
 use allow::{Classified, ClassifyContext, classify, origin_host};
 use redact::{redact, redacted_note};
 
@@ -116,13 +119,22 @@ pub fn sandbox_writable(ctx: &ToolContext) -> Vec<PathBuf> {
 }
 
 /// Whether to offer the tool: gh is on PATH and logged in. Checked once per session, before the tool specs are built
-/// (they're fixed for the session: the prompt cache). `gh auth status --active` prints no token without
+/// (they're fixed for the session: the prompt cache); [`github_remembered`] is the same without waiting for GitHub at
+/// every start. `gh auth status --active` prints no token without
 /// --show-token; if it doesn't answer in time (offline), gh's hosts.yml listing a host is enough, and calls fail as gh
 /// fails.
 ///
 /// `outside`: the project and the sandbox's writable folders, where gh is never taken from.
 pub async fn github_available(env: &[(String, String)], outside: &[PathBuf], timeout: Duration) -> bool {
     let Some(gh) = which("gh", var(env, "PATH"), outside) else { return false };
+    match ask_gh(&gh, env, timeout).await {
+        Some(answer) => answer,
+        None => hosts_listed(env),
+    }
+}
+
+/// `gh auth status`: logged in or not; `None` when it didn't answer in time.
+async fn ask_gh(gh: &Path, env: &[(String, String)], timeout: Duration) -> Option<bool> {
     let child = tokio::process::Command::new(gh)
         .args(["auth", "status", "--active"])
         .env_clear()
@@ -132,18 +144,18 @@ pub async fn github_available(env: &[(String, String)], outside: &[PathBuf], tim
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn();
-    let Ok(mut child) = child else { return false };
+    let Ok(mut child) = child else { return Some(false) };
     match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(status) => status.is_ok_and(|s| s.success()),
+        Ok(status) => Some(status.is_ok_and(|s| s.success())),
         Err(_) => {
             let _ = child.start_kill();
-            hosts_listed(env)
+            None
         }
     }
 }
 
-/// gh's hosts.yml names at least one host (a login, as far as the file says).
-fn hosts_listed(env: &[(String, String)]) -> bool {
+/// Where gh keeps its logins.
+fn hosts_file(env: &[(String, String)]) -> PathBuf {
     let nonempty = |name| var(env, name).filter(|v| !v.is_empty());
     let dir = match nonempty("GH_CONFIG_DIR") {
         Some(dir) => PathBuf::from(dir),
@@ -155,7 +167,12 @@ fn hosts_listed(env: &[(String, String)]) -> bool {
             config.join("gh")
         }
     };
-    let Ok(text) = std::fs::read_to_string(dir.join("hosts.yml")) else { return false };
+    dir.join("hosts.yml")
+}
+
+/// gh's hosts.yml names at least one host (a login, as far as the file says).
+fn hosts_listed(env: &[(String, String)]) -> bool {
+    let Ok(text) = std::fs::read_to_string(hosts_file(env)) else { return false };
     matches!(serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&text), Ok(serde_yaml_ng::Value::Mapping(m)) if !m.is_empty())
 }
 

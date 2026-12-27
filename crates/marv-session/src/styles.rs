@@ -9,9 +9,10 @@
 //!
 //! YAML frontmatter (`name`, `description`, `keep-coding-instructions`), then the style's instructions. The format is
 //! Claude Code's output styles, so its files work unchanged: a `name` with capitals or spaces ("My Style") is matched as
-//! `my-style`. `keep-coding-instructions: true` keeps the coding prompt and adds the style after it; without it, the
-//! coding-only parts (who Marv is, how to read code, `# Fixing bugs`) give way to the style. The sandbox, tool and
-//! safety text stays whatever the style.
+//! `my-style`. `keep-coding-instructions: true` keeps the coding prompt; without it, the coding-only parts (who Marv is,
+//! how to read code, `# Fixing bugs`) are left out. Either way the style comes after `# Replies` and `# Ending a turn`
+//! and says it wins over them on tone, length and reporting (`crate::prompt::STYLE_WINS`). The sandbox, tool and safety
+//! text stays whatever the style.
 //!
 //! Built-ins: `default` (the coding prompt, byte for byte as without styles), `general` and `explain`. A file with a
 //! built-in's name replaces it, except `default`, which always means Marv's own prompt.

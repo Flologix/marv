@@ -242,8 +242,8 @@ pub enum Command {
         /// A web page allowed to call the server from a browser, e.g. http://localhost:5173 (repeatable).
         #[arg(long = "allow-origin", value_name = "ORIGIN")]
         allow_origin: Vec<String>,
-        /// Refuse an approval or question nobody answered within this many seconds (default: wait until answered or
-        /// interrupted).
+        /// Refuse an approval or question nobody answered within this many seconds (0: wait until answered or
+        /// interrupted; default: 10 minutes with no client connected).
         #[arg(long, value_name = "SECONDS")]
         approval_timeout: Option<u64>,
     },

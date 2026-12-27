@@ -396,7 +396,7 @@ pub const MARV_RS_TOOLS: &[&str] = &[
 /// oracle drops them from both sides before comparing, so the rest of the prompt is still checked byte for byte. The
 /// raw requests (the prefix rule) keep them.
 pub const MARV_RS_SECTIONS: &[&str] =
-    &["# Your situation", "# Working in the code", "# Fixing bugs", "# Replies", "# Ending a turn"];
+    &["# Your situation", "# Working in the code", "# Fixing bugs", "# Working with the user", "# Replies", "# Ending a turn"];
 
 /// Blocks marv-rs adds without a heading of their own, by their first line: each is dropped from the blank line
 /// before it to the next blank line. #268's access facts (`marv_session::prompt::ACCESS_HEADING`: keep them in step),
@@ -451,6 +451,10 @@ pub const MARV_RS_TEXT: &[(&str, &str)] = &[
     (", codemod,", ","),
     // read_file shows an image to a model that reads images (`marv_tools::read_file`).
     (" If you can read images, a PNG, JPEG, WebP or GIF is shown to you.", ""),
+    // A subagent's batching and how-you-checked-it sentences (`marv_session::prompt`'s `SUBAGENT_BATCHING` and
+    // `SUBAGENT_CHECKED`), which Marv doesn't have.
+    (" Send independent calls together in one reply: reads, greps and globs sent together run at the same time.", ""),
+    (" If you changed something, say how you checked it (the command and what it showed), or plainly that you didn't.", ""),
     // #314: `notebook_edit`, after write_file in the tool list the prompt names.
     (", notebook_edit,", ","),
     // `wake_me` (#327), after wait in the tool list the prompt names (where the session offers it).

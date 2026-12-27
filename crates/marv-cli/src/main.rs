@@ -33,6 +33,7 @@ mod plan;
 mod plugin_cmd;
 mod schedule_cmd;
 mod serve;
+mod session_setup;
 mod signals;
 mod tui;
 mod update;

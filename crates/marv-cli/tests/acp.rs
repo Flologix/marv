@@ -245,3 +245,42 @@ fn a_sigterm_closes_the_sessions() {
     assert!(ended.exists(), "the session was closed: its sessionEnd hook ran");
     assert!(asked.elapsed() < Duration::from_secs(8), "{:?}", asked.elapsed());
 }
+
+/// A background subagent that finishes after its turn: the editor is told, or its report would wait unseen for the next
+/// message.
+#[test]
+fn a_background_subagent_that_finishes_between_turns_is_announced() {
+    let dirs = Dirs::new("background");
+    let fetch =
+        |id: &str| reply(json!({"tool_calls": [{"id": id, "name": "web_fetch", "arguments": {"url": "https://example.com/"}}]}));
+    let agent =
+        json!({"type": "general-purpose", "description": "read the page", "prompt": "read it", "run_in_background": true});
+    let start_agent = reply(json!({"tool_calls": [{"id": "c1", "name": "agent", "arguments": agent}]}));
+    let server = FakeServer::start(vec![start_agent, fetch("c2"), fetch("c3")], Vec::new()).unwrap();
+    let mut editor = Editor::start(&dirs, &server);
+    let session = editor.new_session(&dirs.path().join("proj"));
+    let prompt = json!({"sessionId": session, "prompt": [{"type": "text", "text": "go"}]});
+    editor.send(json!({"jsonrpc": "2.0", "id": 99, "method": "session/prompt", "params": prompt}));
+    // The main agent's fetch is refused, which ends its turn; the subagent's question waits until then.
+    let no = |id: &Value| json!({"jsonrpc": "2.0", "id": id, "result": selected("no")});
+    let (mut ended, mut subagents) = (false, None);
+    while !ended || subagents.is_none() {
+        let message = editor.next();
+        if message["method"] == "session/request_permission" {
+            match message["params"]["toolCall"]["title"].as_str().unwrap().starts_with("general-purpose") {
+                true => subagents = Some(message["id"].clone()),
+                false => editor.send(no(&message["id"])),
+            }
+        }
+        ended |= message["id"] == 99 && message.get("result").is_some();
+    }
+    editor.send(no(&subagents.unwrap()));
+    loop {
+        let message = editor.next();
+        assert_eq!(message["params"]["sessionId"], json!(session));
+        let text = message["params"]["update"]["content"]["text"].as_str().unwrap_or_default();
+        if text.contains("agent-1") && text.contains("finished") {
+            break;
+        }
+    }
+}

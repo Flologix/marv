@@ -104,6 +104,10 @@ pub struct SessionOptions {
     /// every time (the request has `door: Host` and `once`; an "always" counts as one yes). Default false: such calls
     /// are refused before your approver is asked (Marv #52).
     pub host_commands: bool,
+    /// `approveSandboxed`: a sandboxed command without network runs without asking your approver, `yolo` or not
+    /// (`SessionInit::approve_sandboxed`). For a session a person sits at (`marv acp`, `marv serve`). Default false:
+    /// with `yolo(false)`, your approver hears of every command.
+    pub approve_sandboxed: bool,
     /// Offer the github tool (gh with the user's login, outside the sandbox) when gh is on PATH and logged in,
     /// checked once here. Reads run without asking; writes and sensitive API reads go to your approver (`door:
     /// Github`, scope `github:<command>`); what can never run (auth, config, extensions, --web, another host…) is
@@ -133,6 +137,12 @@ pub struct SessionOptions {
     /// Where Marv keeps its files (default `~/.marv`, or `MARV_CONFIG_DIR` from the real environment).
     pub config_dir: Option<PathBuf>,
     pub on_warning: Option<Warn>,
+    /// What the person should hear of between turns, when no turn's events can carry it: a background subagent
+    /// finished, and its report goes with their next message (#319). Default none.
+    pub on_notice: Option<Warn>,
+    /// Something a client shows changed outside a turn's events: a subagent started, moved on or ended (ask
+    /// `session.subagents()`), a process, the model's context window. Called often; keep it cheap. Default none.
+    pub on_change: Option<crate::session::Notify>,
     /// The process's switchboard (marv-rs mesh; `crate::mesh::start`), and who grants its wires.
     pub mesh: Option<crate::mesh::MeshHandle>,
     pub wire_approver: Option<Arc<dyn crate::mesh::WireApprover>>,
@@ -218,6 +228,7 @@ impl SessionBuilder {
                 mcp_tools: McpToolsSetting::Auto,
                 sandbox: true,
                 host_commands: false,
+                approve_sandboxed: false,
                 github: false,
                 github_known: None,
                 web: true,
@@ -233,6 +244,8 @@ impl SessionBuilder {
                 resume: None,
                 config_dir: None,
                 on_warning: None,
+                on_notice: None,
+                on_change: None,
                 mesh: None,
                 wire_approver: None,
                 processes: true,
@@ -477,6 +490,7 @@ pub async fn create_session(options: SessionOptions) -> Result<MarvSession, Sess
     init.mcp_tools = options.mcp_tools;
     init.sandbox = options.sandbox;
     init.host_commands = options.host_commands;
+    init.approve_sandboxed = options.approve_sandboxed;
     init.github = github;
     init.web = options.web;
     init.yolo = options.yolo;
@@ -489,6 +503,8 @@ pub async fn create_session(options: SessionOptions) -> Result<MarvSession, Sess
     init.file_locks_dir = Some(config_dir.join(marv_tools::file_lock::LOCK_FOLDER));
     init.transcript = options.transcript;
     init.on_warning = options.on_warning.clone();
+    init.on_notice = options.on_notice;
+    init.on_change = options.on_change;
     init.problems = problems;
     init.processes = options.processes;
     init.pre_approved = options.pre_approved;
