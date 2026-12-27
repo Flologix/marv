@@ -39,6 +39,15 @@
 //!   that may have changed the file, is run with that offset ([`with_offset`], for the runner only: the call in the
 //!   history stays as the model sent it) and its result says so ([`read_on_note`]). A call that may change things
 //!   (any tool not in [`READ_ONLY_TOOLS`], bash unless its command only reads) and a compaction forget the pages.
+//! - **The same results again, in any shape** (marv-rs): the cycle check above sees periods 1 and 2 with the same number
+//!   of calls a step, so `a, b, c, a, b, c, …` and `[a, b], [c], [a, b], [c], …` ran on for good (there's no step limit
+//!   since 0.20.0). [`RepeatState`] counts, for each call that only reads, how often it returned the *same result* since
+//!   the last call that may have changed things. From the [`RESULT_REPEATS`]th (4th) time its result ends with
+//!   [`same_result_note`]; a step whose calls are all repeats goes through [`ToolLoopState::escalate_read_only`]. It
+//!   judges results, so the call is always run: one that returns something new is never held up. Only the last
+//!   [`REPEAT_WINDOW`] calls count, so a file read again now and then over a long exploration isn't a loop.
+//! - **Counts in the notes are real** (marv-rs): [`ToolLoopState::times`] counts one call's own repeats; the length of
+//!   the history (which the note used) also counted the other steps in it.
 //!
 //! Port note: Marv measures lengths in UTF-16 units; here the text thresholds count `char`s.
 
@@ -162,6 +171,8 @@ pub struct ToolLoopState {
     pub progress: std::collections::HashSet<ToolCallKey>,
     /// Warnings given in a row to loops of read-only calls (since the last progress).
     pub read_only_warnings: u32,
+    /// How often each call (its last result in the key) was sent since the history was last reset by a change.
+    sent: std::collections::HashMap<ToolCallKey, u32>,
 }
 
 impl ToolLoopState {
@@ -190,6 +201,12 @@ impl ToolLoopState {
             return LoopVerdict::Warn;
         }
         self.escalate()
+    }
+
+    /// How many times a call that is part of a loop was made: the times it was sent knowing its result, and the one
+    /// that got that result first.
+    pub fn times(&self, key: &ToolCallKey) -> usize {
+        self.sent.get(key).map_or(1, |&n| n as usize + 1)
     }
 
     /// A call ran and succeeded. After a warning, [`TOOL_LOOP_PROGRESS`] distinct ones forget it (and the final turn).
@@ -270,8 +287,12 @@ fn cycle_detected(history: &[Vec<ToolCallKey>]) -> bool {
 pub fn tool_loop_detected(state: &mut ToolLoopState, calls: Vec<ToolCallKey>) -> bool {
     // A write tool resets the entire history: re-reading a file after editing it is legitimate.
     if calls.iter().any(|c| WRITE_TOOLS.contains(&c.name.as_str())) {
+        state.sent.clear();
         state.history = vec![calls];
         return false;
+    }
+    for call in &calls {
+        *state.sent.entry(call.clone()).or_default() += 1;
     }
     // Only steps with the same number of calls are comparable.
     if state.history.last().is_some_and(|prev| prev.len() != calls.len()) {
@@ -434,6 +455,79 @@ impl FailureLoopState {
 /// Whether every call of a step only reads ([`READ_ONLY_TOOLS`]): a loop of them is escalated more gently.
 pub fn only_reads(names: &[&str]) -> bool {
     !names.is_empty() && names.iter().all(|name| READ_ONLY_TOOLS.contains(name))
+}
+
+/// A call that returned the same result this many times, with nothing changed in between, is repeating itself.
+pub const RESULT_REPEATS: usize = 4;
+/// Only repeats within this many calls count, so a cycle of up to 21 calls is seen and a file read again now and then
+/// over a long exploration isn't one.
+pub const REPEAT_WINDOW: u32 = 64;
+
+/// What the result of a repeating call ends with.
+pub fn same_result_note(times: usize) -> String {
+    format!(
+        "Marv: this is the {times}th time this exact call returned this same result, with nothing changed in between. Sending it again won't show anything new: use what it returned, or do something else."
+    )
+}
+
+/// One call's results: what it returned last, and when (in calls) it returned that.
+#[derive(Debug, Clone, PartialEq)]
+struct Seen {
+    result: u64,
+    at: Vec<u32>,
+}
+
+/// How often each call returned the same result since the last call that may have changed things (see the module notes).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RepeatState {
+    calls: u32,
+    seen: std::collections::HashMap<ToolCallKey, Seen>,
+}
+
+impl RepeatState {
+    /// Notes a call that ran and its result (the tool's own text). The note for the model when it's repeating itself.
+    pub fn record(&mut self, name: &str, arguments: &str, output: &str) -> Option<String> {
+        self.calls += 1;
+        if !READ_ONLY_TOOLS.contains(&name) {
+            if may_have_changed(name, arguments, output) {
+                self.seen.clear();
+            }
+            return None;
+        }
+        let times = self.count(name, arguments, output);
+        (times >= RESULT_REPEATS).then(|| same_result_note(times))
+    }
+
+    fn count(&mut self, name: &str, arguments: &str, output: &str) -> usize {
+        let result = crate::agent::result_hash(output);
+        let now = self.calls;
+        let seen = self.seen.entry(make_tool_key(name, arguments)).or_insert(Seen { result, at: Vec::new() });
+        if seen.result != result {
+            *seen = Seen { result, at: Vec::new() };
+        }
+        seen.at.retain(|at| now - at < REPEAT_WINDOW);
+        seen.at.push(now);
+        seen.at.len()
+    }
+
+    /// The history no longer holds the results (a compaction), or something outside the calls changed.
+    pub fn clear(&mut self) {
+        self.seen.clear();
+    }
+}
+
+/// Whether a call that ran, none of [`READ_ONLY_TOOLS`], may have changed what a read returns. Not a command that only
+/// reads or that failed, nor the `test` tool: calling those a change would hide a loop with one of them in it, and if
+/// one did change something, the next read's result differs and its count starts over anyway.
+fn may_have_changed(name: &str, arguments: &str, output: &str) -> bool {
+    match name {
+        "bash" => {
+            failure_signature(output).is_none()
+                && !command_of(arguments).is_some_and(|c| marv_core::command::is_read_only_command(&c))
+        }
+        "test" => false,
+        _ => true,
+    }
 }
 
 /// How `read_file`'s page ends when the file goes on (Marv's `read-file.ts`, byte for byte: `(Showing lines 1-400 of
@@ -868,6 +962,35 @@ mod tests {
         let mut failed = twice();
         failed.record("bash", &bash("npm install"), "npm ERR! network\n\n[exit code 1]");
         assert!(failed.repeated("bash", &test).is_some());
+    }
+
+    #[test]
+    fn the_same_result_a_fourth_time_is_a_repeat_whatever_ran_between_unless_something_changed() {
+        let mut state = RepeatState::default();
+        let (a, b) = (r#"{"path": "a"}"#, r#"{"path": "b"}"#);
+        for _ in 0..3 {
+            assert_eq!(state.record("read_file", a, "A"), None);
+            assert_eq!(state.record("read_file", b, "B"), None);
+            // Neither a command that only reads nor one that failed hides it.
+            assert_eq!(state.record("bash", &bash("ls"), "a b\n\n[exit code 0]"), None);
+            assert_eq!(state.record("bash", &bash("make"), "error: x\n\n[exit code 2]"), None);
+        }
+        assert_eq!(state.record("read_file", a, "A"), Some(same_result_note(4)));
+        // Another result starts over; so does a change.
+        assert_eq!(state.record("read_file", a, "A2"), None);
+        assert_eq!(state.record("edit_file", a, "Edited a"), None);
+        assert_eq!(state.record("read_file", b, "B"), None);
+    }
+
+    #[test]
+    fn a_file_read_again_now_and_then_over_a_long_exploration_is_not_a_repeat() {
+        let mut state = RepeatState::default();
+        for i in 0..200 {
+            assert_eq!(state.record("read_file", &format!(r#"{{"path": "f{i}"}}"#), "text"), None);
+            if i % 25 == 0 {
+                assert_eq!(state.record("read_file", r#"{"path": "README.md"}"#, "readme"), None);
+            }
+        }
     }
 
     // marv-rs: read-only loops and repeated truncated reads (TB 2026-11-06 schemelike-metacircular-eval).
