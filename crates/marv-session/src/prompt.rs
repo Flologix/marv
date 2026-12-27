@@ -225,9 +225,14 @@ pub struct PromptDoors {
 const STYLED_IDENTITY: &str = "You are Marv, a general-purpose agent running in the user's terminal.";
 const STYLED_TOOLS_TEXT: &str = "Look at the actual files before answering questions about them, and don't guess what a file contains. Start narrow: find the file, then read the relevant part rather than whole large files. Paths are relative to the working directory.";
 
-/// A style's section (#310), right after the coding prompt (or what replaced it).
+/// Opens a style's section. It used to come before `# Your situation` and `# Replies`, whose "keep replies short" and
+/// "no emoji" then had the last word over the style the person picked. Only how Marv sounds and reports gives way: a
+/// style is a file, so what it may reach or claim stays as above.
+pub const STYLE_WINS: &str = "The user chose this style. Where it differs from the text above on tone, length or how to report, follow the style; the rules on access, safety and honest reporting still hold.";
+
+/// A style's section (#310), after the fixed sections on how to work and reply, so that it wins over them.
 fn style_section(style: &crate::styles::OutputStyle) -> String {
-    format!("\n\n# Output style: {}\n\n{}", style.name, style.body)
+    format!("\n\n# Output style: {}\n\n{STYLE_WINS}\n\n{}", style.name, style.body)
 }
 
 const BASE_TOOLS_TEXT: &str = "Look at the actual code before answering questions about it, and don't guess what a file contains. Start narrow: grep for a name or glob for a file pattern, then read the relevant part of a file rather than whole large files. Paths are relative to the project root.";
@@ -544,7 +549,7 @@ pub fn system_prompt(input: &PromptInput) -> String {
         input.doors.herdr.then_some(input.doors.herdr_runs),
     );
     format!(
-        "{base}{working}{fixing}{style}{limits}{git}{outside}{situation}{REPLIES}{ending}{added}{remembered}{}{agents}{web}{web_search}{MCP_SETUP}{}{}",
+        "{base}{working}{fixing}{limits}{git}{outside}{situation}{REPLIES}{ending}{style}{added}{remembered}{}{agents}{web}{web_search}{MCP_SETUP}{}{}",
         skills_section(&input.skills),
         if input.mcp { MCP_TOOLS } else { "" },
         project_section(input.instructions.as_deref())
@@ -1321,7 +1326,10 @@ mod tests {
                 && !general.contains("# Working in the code")
                 && !general.contains(BASE_TOOLS_TEXT)
         );
-        assert!(general.contains("\n\n# Output style: general\n\nThe user may ask for anything"), "{general}");
+        assert!(
+            general.contains(&format!("\n\n# Output style: general\n\n{STYLE_WINS}\n\nThe user may ask for anything")),
+            "{general}"
+        );
         // What keeps the model safe and informed stays, whatever the style.
         for kept in [ACCESS_HEADING, SITUATION_HEADING, "# Outside the sandbox", "# Web", "# Skills", "# Agents", "Use tabs."] {
             assert!(coding.contains(kept) && general.contains(kept), "{kept}");
@@ -1336,7 +1344,9 @@ mod tests {
         let at = explain.find("\n\n# Output style: explain\n\n").expect(&explain);
         let section = style_section(crate::styles::find_style(&crate::styles::builtin_styles(), "explain").unwrap());
         assert_eq!(explain.replacen(&section, "", 1), coding, "only the style's section is added");
-        assert!(explain[..at].ends_with(FIXING_BUGS));
+        // After everything it may override: read last, it wins where they differ, on a small model too.
+        assert!(explain[..at].ends_with(ENDING_A_TURN));
+        assert!(explain[at..].starts_with(&format!("\n\n# Output style: explain\n\n{STYLE_WINS}\n\nTeach as you work")));
     }
 
     #[test]
