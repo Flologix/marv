@@ -64,6 +64,8 @@ struct Entry {
 struct Running {
     cancel: CancellationToken,
     send_now: SendNow,
+    /// Its taint while it runs ([`Subagents::runs_with`]).
+    taint: Option<Arc<TaintState>>,
 }
 
 #[derive(Default)]
@@ -148,7 +150,7 @@ impl Subagents {
                 input: input.clone(),
                 history: history.clone(),
                 taint: None,
-                running: Some(Running { cancel: cancel.clone(), send_now: send_now.clone() }),
+                running: Some(Running { cancel: cancel.clone(), send_now: send_now.clone(), taint: None }),
                 background,
                 line: String::new(),
             });
@@ -156,6 +158,22 @@ impl Subagents {
         };
         self.changed();
         launch
+    }
+
+    /// The run of `id` carries `taint` (its tool context's own).
+    pub fn runs_with(&self, id: &str, taint: Arc<TaintState>) {
+        if let Some(running) = self.kept().entries.iter_mut().find(|e| e.id == id).and_then(|e| e.running.as_mut()) {
+            running.taint = Some(taint);
+        }
+    }
+
+    /// A message for the running subagent `id` comes from a conversation tainted as `from`: so is the subagent, from
+    /// before it can read it. Nothing for one that isn't running.
+    pub fn taint_running(&self, id: &str, from: &TaintState) {
+        let taint = self.kept().entries.iter().find(|e| e.id == id).and_then(|e| e.running.as_ref()?.taint.clone());
+        if let Some(taint) = taint {
+            taint.absorb(from);
+        }
     }
 
     /// How many background subagents run now.
@@ -190,7 +208,7 @@ impl Subagents {
             marv_agent::compact::push_user(&mut entry.history.lock().unwrap_or_else(|e| e.into_inner()), message);
             let cancel = parent.child_token();
             let send_now = SendNow::new();
-            entry.running = Some(Running { cancel: cancel.clone(), send_now: send_now.clone() });
+            entry.running = Some(Running { cancel: cancel.clone(), send_now: send_now.clone(), taint: None });
             entry.background = background;
             entry.line.clear();
             Launch {

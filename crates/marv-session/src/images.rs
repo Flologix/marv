@@ -343,7 +343,7 @@ pub async fn describe(
         match event {
             ProviderEvent::TextDelta(delta) => text.push_str(&delta),
             ProviderEvent::Usage(u, _) => usage = Some(u),
-            ProviderEvent::Discard { .. } => text.clear(),
+            ProviderEvent::Retry { continued: false, .. } | ProviderEvent::Discard { .. } => text.clear(),
             ProviderEvent::Error(e) => return Err(e),
             ProviderEvent::Done { .. } => break,
             _ => {}
@@ -372,6 +372,41 @@ pub fn described_note(images: &[ImagePart], description: &str) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A reader whose first reply is thrown away and asked for again (a degenerate one, Marv #96).
+    struct Restarts;
+    impl Provider for Restarts {
+        fn name(&self) -> &str {
+            "restarts"
+        }
+        fn context_length(&self) -> Option<u64> {
+            None
+        }
+        fn stream(&self, _: &[ChatTurn], _: StreamOptions) -> marv_provider::EventStream {
+            let retry = |continued| ProviderEvent::Retry {
+                attempt: 1,
+                max: 3,
+                message: "retrying".into(),
+                continued,
+                cause: Default::default(),
+            };
+            Box::pin(futures::stream::iter([
+                ProviderEvent::TextDelta("la la la ".into()),
+                retry(false),
+                ProviderEvent::TextDelta("A red ".into()),
+                // A dropped reply that's continued keeps what it had (#64).
+                retry(true),
+                ProviderEvent::TextDelta("square.".into()),
+                ProviderEvent::Done { reason: Some("stop".into()) },
+            ]))
+        }
+    }
+
+    // The thrown-away reply stayed in front of the new one.
+    #[tokio::test]
+    async fn a_description_asked_for_again_starts_over() {
+        assert_eq!(describe(&Restarts, &[], CancellationToken::new()).await.unwrap().0, "A red square.");
+    }
 
     /// A PNG of `w`×`h` with a text chunk (metadata that must not survive).
     pub fn png_with_text(w: u32, h: u32) -> Vec<u8> {

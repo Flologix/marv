@@ -73,3 +73,6 @@
 - A subagent's change of the same length as the text it replaced, made in the second its worktree was created, could be left out of its commit.
 - `marv serve` refuses to resume a conversation whose session is still closing, instead of opening it twice.
 - A conversation resumed right after closing the Marv it was open in could be missing its last messages, and the next save then dropped them from disk.
+- A message to a running subagent now brings the main agent's taint with it: after the main agent read a web page and passed its words on, the subagent still counted as clean.
+- A tool call shown on a page with characters that don't show in it, quoted by the model without them, stays text.
+- An image description the provider threw away and wrote again no longer keeps the thrown-away text.

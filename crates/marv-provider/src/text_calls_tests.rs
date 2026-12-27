@@ -359,6 +359,8 @@ fn a_reflowed_or_unescaped_copy_is_text() {
         json.replace('<', "\\u003c").replace('>', "\\u003E").replace('é', "\\u00e9").replace('🙂', "\\ud83d\\ude42"),
         compact.replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;"),
         compact.replace('<', "&amp;lt;").replace('>', "&#62;").replace('"', "&#x22;"),
+        compact.replace("write_file", "write\u{200b}_file").replace("path", "pa\u{ad}th"),
+        compact.replace("write_file", "write&#8203;_file"),
     ] {
         let tool = ChatTurn::Tool { call_id: "c".into(), name: "bash".into(), text: format!("x\n{given}\ny") };
         let offer = Arc::new(Offer::new(tools(), None, &[tool]));

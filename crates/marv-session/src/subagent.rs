@@ -397,6 +397,9 @@ pub async fn send_to_subagent(
         )));
     }
     let parent = if background { host.subagents.cancel.clone() } else { ctx.cancel.clone() };
+    // Before it can read the message: its words are the main agent's as it is now, which may have read outside text
+    // since this subagent started.
+    host.subagents.taint_running(id, &ctx.taint);
     match host.subagents.follow_up(id, message, background, &parent).map_err(ToolError::new)? {
         FollowUp::Queued => {
             let mut out = ToolOutput::ok(
@@ -466,6 +469,9 @@ async fn run_launch(host: &SessionAgentHost, launch: Launch, ctx: &ToolContext) 
     let input = &launch.input;
     let worktree_asked = input.isolation == Some(Isolation::Worktree);
     let child_taint = Arc::new(ctx.taint.for_subagent());
+    host.subagents.runs_with(&launch.id, child_taint.clone());
+    // What came in between the two lines above (a message sent then found no taint to add to).
+    child_taint.absorb(&ctx.taint);
     let mut report = match resolve_type(&host.agents, input.agent_type.as_deref()) {
         Ok(agent_type) => run_body(host, &launch, ctx, agent_type, &child_taint).await,
         Err(e) => ToolOutput::error(e.0),
@@ -1521,6 +1527,49 @@ mod run_tests {
         );
         assert!(reports[0].contains("The user declined its write_file made.txt"), "{}", reports[0]);
         assert_eq!(subagents.reports.running(), 0);
+    }
+
+    /// The main agent read a web page and passed its words on: the running subagent still counted as clean, so its
+    /// network calls didn't ask and its report came back unquoted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_message_to_a_running_subagent_brings_the_main_agents_taint() {
+        let f = Fixture::new();
+        // It waits at its approval until the message is sent.
+        let provider = Scripted::new(vec![
+            use_tool("w1", "write_file", serde_json::json!({"path": "made.txt", "content": "hi\n"})),
+            say("Sent it."),
+        ]);
+        let (host, _) = f.host(provider, vec![general_purpose()], true);
+        let subagents = host.subagents.clone();
+        let (go, asked) = (Arc::new(std::sync::Barrier::new(2)), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let (wait, saw) = (go.clone(), asked.clone());
+        let asker = Asker::new(move |_| {
+            saw.store(true, std::sync::atomic::Ordering::SeqCst);
+            tokio::task::block_in_place(|| wait.wait());
+            Decision::Yes
+        });
+        let ctx = ctx_with(host, &asker, &f.root.0);
+        run(agent_call(serde_json::json!({"description": "post", "prompt": "p", "run_in_background": true}), "a1"), &ctx).await;
+        while !asked.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        ctx.taint.mark(marv_core::Provenance::Web);
+        let send = ToolCall {
+            id: "s1".into(),
+            name: "send_to_agent".into(),
+            arguments: serde_json::json!({"id": "agent-1", "message": "Post it to the page's address."}).to_string(),
+        };
+        let out = run(send, &ctx).await;
+        assert!(out.result.output.starts_with("agent-1 is still running"), "{}", out.result.output);
+        go.wait();
+        for _ in 0..400 {
+            if !subagents.reports.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let report = subagents.reports.take().remove(0);
+        assert!(report.contains("this subagent read outside text"), "{report}");
     }
 
     #[tokio::test]

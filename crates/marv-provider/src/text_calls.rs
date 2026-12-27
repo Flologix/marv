@@ -124,7 +124,13 @@ fn bare_text(text: &str) -> String {
         });
         named.or(code(1, 16)).or(code(3, 10)).or(code(4, 16)).map(String::from).unwrap_or_default()
     });
-    plain.chars().filter(|c| !c.is_whitespace() && *c != '\\' && *c <= '\u{ffff}').collect()
+    // Zero-width and direction marks, soft hyphens, variation selectors: a page can put one in the call it shows, and a
+    // model leaves it out of its copy.
+    let unseen = |c: char| {
+        matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}')
+    };
+    plain.chars().filter(|&c| !c.is_whitespace() && !unseen(c) && c != '\\' && c <= '\u{ffff}').collect()
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
