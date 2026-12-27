@@ -123,6 +123,9 @@ pub async fn plan(input: &EditFileInput, ctx: &ToolContext) -> Result<Plan, Tool
         EditResult::Ambiguous { count } => Err(ToolError(format!(
             "old_string appears {count} times in {shown}. Include more of the surrounding lines so it matches exactly once, or set replace_all to change all {count}."
         ))),
+        EditResult::UnclearIndentation { line } => Err(ToolError(format!(
+            "Nothing was changed: old_string matches line {line} of {shown} only without part of its indentation, so it isn't clear how far new_string's other lines should be indented. Copy old_string with all of the line's leading whitespace (what follows the → in read_file), and indent every line of new_string as it should be in the file."
+        ))),
         EditResult::NotFound => {
             // #314: read_file shows a notebook as cells, which aren't the file's text.
             let notebook = if absolute.extension().is_some_and(|e| e.eq_ignore_ascii_case("ipynb")) {

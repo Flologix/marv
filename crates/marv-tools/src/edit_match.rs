@@ -37,9 +37,20 @@ pub enum Fuzzy {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditResult {
-    Applied { text: String, count: usize, fuzzy: Option<Fuzzy> },
+    Applied {
+        text: String,
+        count: usize,
+        fuzzy: Option<Fuzzy>,
+    },
     NotFound,
-    Ambiguous { count: usize },
+    Ambiguous {
+        count: usize,
+    },
+    /// `old_string` matched partway into a line's indentation, and `new_string`'s further lines may already have the
+    /// file's: where they belong can't be told ([`reindented_exact`]). `line`: the match's, from 1.
+    UnclearIndentation {
+        line: usize,
+    },
 }
 
 /// `"\r\n"` when every line break in the text is one; otherwise `"\n"` (a mixed file is left as it is).
@@ -128,7 +139,10 @@ fn line_matches(file_lines: &[&str], old_lines: &[&str], same: LineEq) -> Vec<us
 /// misses the exact tier and is re-indented; this does it for the lines the exact match found. None where that isn't
 /// what happened, and the exact replacement stands: `new_string` has one line, `old_string` starts at the code (a
 /// second line at column 0 can be meant), a match isn't whole lines, or no single shift explains a match's lines.
-fn reindented_exact(text: &str, old: &str, replacement: &str, eol: &str) -> Option<String> {
+///
+/// Refused where both readings make sense: every further line is at least as deep as the file's own line. `  if x:` with
+/// `    y()` after it, for a file's `    if x:`, is a body two deeper, or a line copied with the indentation it has.
+fn reindented_exact(text: &str, old: &str, replacement: &str, eol: &str) -> Option<EditResult> {
     let old_body = old.strip_suffix(eol).unwrap_or(old);
     if !old.starts_with([' ', '\t']) || old_body.trim().is_empty() {
         return None;
@@ -137,6 +151,8 @@ fn reindented_exact(text: &str, old: &str, replacement: &str, eol: &str) -> Opti
         return None;
     }
     let old_lines: Vec<&str> = old_body.split(eol).collect();
+    let further = replacement.split(eol).skip(1).filter(|l| !l.trim().is_empty()).map(|l| columns(leading(l), 4)).min();
+    let (mut count, mut unclear) = (0, None);
     let (mut out, mut at, mut partway) = (String::with_capacity(text.len()), 0, false);
     for (start, _) in text.match_indices(old) {
         let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
@@ -146,6 +162,11 @@ fn reindented_exact(text: &str, old: &str, replacement: &str, eol: &str) -> Opti
             return None;
         }
         partway |= !before.is_empty();
+        count += 1;
+        let own = columns(leading(&text[line_start..]), 4);
+        if !before.is_empty() && further.is_some_and(|f| f >= own) {
+            unclear = unclear.or(Some(text[..start].matches('\n').count() + 1));
+        }
         let block: Vec<&str> = text[line_start..end].split(eol).collect();
         let reindent = reindenter(&block, &old_lines)?;
         out.push_str(&text[at..line_start]);
@@ -153,7 +174,10 @@ fn reindented_exact(text: &str, old: &str, replacement: &str, eol: &str) -> Opti
         at = start + old.len();
     }
     out.push_str(&text[at..]);
-    partway.then_some(out)
+    if let Some(line) = unclear {
+        return Some(EditResult::UnclearIndentation { line });
+    }
+    partway.then_some(EditResult::Applied { text: out, count, fuzzy: Some(Fuzzy::Indentation) })
 }
 
 /// `old_string` replaced by `new_string` in `text` (exactly, then forgivingly), or why it couldn't be.
@@ -170,8 +194,8 @@ pub fn apply_edit(text: &str, old_string: &str, new_string: &str, replace_all: b
         return EditResult::Ambiguous { count: exact };
     }
     if exact > 0 {
-        if let Some(text) = reindented_exact(text, &old, &replacement, eol) {
-            return EditResult::Applied { text, count: exact, fuzzy: Some(Fuzzy::Indentation) };
+        if let Some(result) = reindented_exact(text, &old, &replacement, eol) {
+            return result;
         }
         // `$` in new_string is literal (Rust's replace has no patterns; Marv needed a function replacer for this).
         let text = if replace_all { text.replace(&old, &replacement) } else { text.replacen(&old, &replacement, 1) };
@@ -515,6 +539,19 @@ mod tests {
         assert_eq!(applied(edit("\tfoo();\n", "  foo();", "  foo();\n  bar();")).0, "\tfoo();\n\tbar();\n");
         // replace_all: each match by its own depth.
         assert_eq!(applied(apply_edit("  a()\n    a()\n", "  a()", "  a()\n  b()", true)).0, "  a()\n  b()\n    a()\n    b()\n");
+    }
+
+    #[test]
+    fn a_partway_match_whose_new_lines_may_have_the_files_indentation_is_refused() {
+        let file = "def f():\n    if x:\n        z()\n";
+        // A body two deeper than old_string's line, or a line with the file's own four columns?
+        assert_eq!(edit(file, "  if x:", "  if x:\n    y()"), EditResult::UnclearIndentation { line: 2 });
+        assert_eq!(edit(file, "  if x:", "  if x:\n        y()"), EditResult::UnclearIndentation { line: 2 });
+        // One further line as shallow as old_string's says which.
+        assert_eq!(
+            applied(edit(file, "  if x:", "  a()\n  if x:\n    y()")).0,
+            "def f():\n    a()\n    if x:\n      y()\n        z()\n"
+        );
     }
 
     #[test]
