@@ -220,14 +220,14 @@ pub fn record(wt: &Worktree, description: &str) -> std::io::Result<File> {
     Ok(file)
 }
 
-/// Finishes the worktrees in `base_dir` whose Marv is gone ([`finish_worktree`], as interrupted). Returns a line for each
-/// that had changes. `root`: the project, whose repository they're of.
+/// Finishes the worktrees in `base_dir` whose Marv is gone ([`finish_worktree`], as interrupted). `tell` gets a line for
+/// each that had changes, as soon as it's done: this may be stopped before the next. `root`: the project, whose repository
+/// they're of.
 ///
 /// A record is only trusted for the commit's message and where the branch started: the branch is the folder's name, and
 /// git's folders come from the project itself (never from the worktree's `.git`, which its subagent could write).
-pub async fn recover(root: &Path, base_dir: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(base_dir) else { return Vec::new() };
-    let mut lines = Vec::new();
+pub async fn recover(root: &Path, base_dir: &Path, tell: &(dyn Fn(String) + Send + Sync)) {
+    let Ok(entries) = std::fs::read_dir(base_dir) else { return };
     for file in entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "json")) {
         let opened = std::fs::OpenOptions::new().read(true).custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits()).open(&file);
         let Ok(held) = opened else { continue };
@@ -248,7 +248,7 @@ pub async fn recover(root: &Path, base_dir: &Path) -> Vec<String> {
             continue;
         }
         let (ok, common) = git(root, &["rev-parse", "--git-common-dir"], &[]).await;
-        let Some(git_dir) = ok.then(|| root.join(common)).and_then(|dir| dir.canonicalize().ok()) else { return lines };
+        let Some(git_dir) = ok.then(|| root.join(common)).and_then(|dir| dir.canonicalize().ok()) else { return };
         let wt = Worktree {
             branch: format!("marv/{name}"),
             base: record.base,
@@ -263,10 +263,9 @@ pub async fn recover(root: &Path, base_dir: &Path) -> Vec<String> {
         if !line.starts_with("No changes") {
             // The model wrote the description.
             let what = marv_core::printable(&record.description);
-            lines.push(format!("Marv ended while a subagent was working ({what}). {line}"));
+            tell(format!("Marv ended while a subagent was working ({what}). {line}"));
         }
     }
-    lines
 }
 
 /// Commits everything in the worktree to its branch, unless it holds another repository ([`nested_repo`]). Returns
@@ -558,8 +557,10 @@ pub(crate) mod tests {
         drop(record(&wt, "Late").unwrap());
         write(wt.dir.join("b.txt"), "bee\n");
         assert_eq!(commit_changes(&wt, "marv: Late (interrupted)").await, None);
-        let lines = recover(&repo.0, &trees.0).await;
-        assert!(lines[0].contains("1 commit on"), "{lines:?}");
+        let said = std::sync::Mutex::new(String::new());
+        recover(&repo.0, &trees.0, &|line| said.lock().unwrap().push_str(&line)).await;
+        let said = said.into_inner().unwrap();
+        assert!(said.contains("1 commit on"), "{said}");
         assert!(!wt.dir.exists());
         assert_eq!(sh_git(&repo.0, &["show", &format!("{}:b.txt", wt.branch)]), "bee");
     }
