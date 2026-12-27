@@ -223,7 +223,8 @@ pub enum LoopVerdict {
 pub struct ToolLoopState {
     /// Recent steps' calls (at most [`TOOL_HISTORY`]).
     pub history: Vec<Vec<ToolCallKey>>,
-    /// Whether the model was already warned about a loop (since its last progress).
+    /// Whether the model was already warned about a loop (since its last progress). Not set by the warnings about reads
+    /// until they're used up: a failing command refused after one got "you were warned, this is your final turn".
     pub warned: bool,
     /// Whether the model was given its final turn after looping past the warning.
     pub final_chance: bool,
@@ -258,10 +259,10 @@ impl ToolLoopState {
     pub fn escalate_read_only(&mut self) -> LoopVerdict {
         if self.read_only_warnings < MAX_READ_ONLY_LOOP_WARNINGS && !self.final_chance {
             self.progress.clear();
-            self.warned = true;
             self.read_only_warnings += 1;
             return LoopVerdict::Warn;
         }
+        self.warned = true;
         self.escalate()
     }
 
@@ -273,7 +274,7 @@ impl ToolLoopState {
 
     /// A call ran and succeeded. After a warning, [`TOOL_LOOP_PROGRESS`] distinct ones forget it (and the final turn).
     pub fn progressed(&mut self, key: ToolCallKey) {
-        if !self.warned {
+        if !self.warned && self.read_only_warnings == 0 {
             return;
         }
         self.progress.insert(key);

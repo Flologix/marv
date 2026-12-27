@@ -5680,6 +5680,17 @@ mod tests {
         assert_eq!(end(&events), Some(StopReason::Loop));
     }
 
+    #[tokio::test]
+    async fn a_warning_about_reads_is_not_a_warning_about_a_failing_command() {
+        // The first refusal of the test run said "you were warned and sent it again, so this is your final turn".
+        let script = |i: usize| bash_call(&format!("c{i}"), if i < 4 { "git status" } else { "cargo test" });
+        let output = |c: &ToolCall, _: usize| format!("x\n\n[exit code {}]", if c.arguments.contains("git") { 0 } else { 101 });
+        let (events, texts) = answered((0..8).map(script).collect(), None, output).await;
+        assert_eq!(tool_loops(&events), [true, true, true]);
+        assert!(texts[6].starts_with("Marv: not run.") && !texts[6].contains("final turn"), "{}", texts[6]);
+        assert!(texts[7].contains("final turn"));
+    }
+
     // Issue #81: a clone that can't work without network, re-sent with another tail each time.
     fn bash_call(id: &str, command: &str) -> ToolCall {
         ToolCall { id: id.into(), name: "bash".into(), arguments: serde_json::json!({ "command": command }).to_string() }
