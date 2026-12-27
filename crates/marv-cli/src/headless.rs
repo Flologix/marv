@@ -661,7 +661,6 @@ fn headless_refusal(kind: marv_provider::ProviderKind) -> Option<&'static str> {
 }
 
 pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) -> ExitCode {
-    use marv_session::config::{ConfigStore, Env, default_config_dir, migrate_legacy_config, resolve_config};
     let (approve, mesh_grants) = match build_approver(&options.approve, options.must_ask) {
         Ok(a) => a,
         Err(e) => {
@@ -690,60 +689,19 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
         },
         None => HeadlessAsker::default(),
     };
-    // The real environment only (docs/SECURITY.md): never a project's .env.
-    let mut env: Env = std::env::vars().collect();
-    let home = marv_session::paths::home_dir();
-    let config_dir = default_config_dir(&env, &home);
-    if !env.contains_key("MARV_CONFIG_DIR") {
-        let _ = migrate_legacy_config(&home);
-    }
-    let file = match ConfigStore::new(&config_dir).load() {
-        Ok(f) => f,
+    let overrides = [("MARV_MODEL", options.model.as_ref()), ("MARV_LOCAL_MODEL", options.local_model.as_ref())];
+    let loaded = match crate::session_setup::load(&overrides) {
+        Ok(loaded) => loaded,
         Err(e) => {
-            eprintln!("{e}\n\nFix the file, or delete it to run setup again.");
+            eprintln!("{}", printable(&e));
             return ExitCode::Error;
         }
     };
-    if let Some(model) = &options.model {
-        env.insert("MARV_MODEL".into(), model.clone());
-    }
-    if let Some(model) = &options.local_model {
-        env.insert("MARV_LOCAL_MODEL".into(), model.clone());
-    }
-    let config = resolve_config(file.as_ref(), &env);
+    let crate::session_setup::Loaded { env, home, config_dir, config, .. } = &loaded;
     if let Some(why) = headless_refusal(config.provider) {
         eprintln!("{why}");
         return ExitCode::Error;
     }
-    // The config's pre-approved scopes (#98) seed the session's "always" layer (never the headless approver, so a
-    // subagent doesn't inherit them, as the guards require), and its writable folders (#98) are bound read-write
-    // into every sandbox. Both go on stderr with the rest of the startup notice (stdout stays the reply).
-    let mut seed_problems = Vec::new();
-    let seeds = config
-        .approve
-        .iter()
-        .filter(|name| match marv_session::approvals::parse_approvals(std::slice::from_ref(name)) {
-            Ok(_) => true,
-            Err(problem) => {
-                seed_problems.push(problem);
-                false
-            }
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    for problem in &seed_problems {
-        eprintln!("{problem}");
-    }
-    if !seeds.is_empty() {
-        eprintln!("Pre-approved for this session (config): {}", seeds.join(", "));
-    }
-    let provider = match provider_option(&config) {
-        Ok(p) => p,
-        Err(why) => {
-            eprintln!("{why}");
-            return ExitCode::Error;
-        }
-    };
     let root = match std::env::current_dir() {
         Ok(r) => r,
         Err(e) => {
@@ -751,22 +709,6 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
             return ExitCode::Error;
         }
     };
-    // The config's extra writable folders (#98), resolved once here (refused ones are problems on stderr, not
-    // mounts), and bound read-write into every sandbox.
-    let (writable, writable_problems) = marv_sandbox::resolve_writable(
-        &config.writable,
-        &home,
-        &root,
-        &marv_sandbox::runtime_paths(&marv_sandbox::runtime_env()),
-        Some(&config_dir),
-    );
-    for problem in &writable_problems {
-        eprintln!("{problem}");
-    }
-    if !writable.is_empty() {
-        let shown: Vec<String> = writable.iter().map(|d| marv_session::paths::shorten_home(d, &home)).collect();
-        eprintln!("Writable in the sandbox besides the project (config): {}", shown.join(", "));
-    }
     // `--add-dir` (#307): checked like /add-dir; a refused one stops the run (it was asked for by name).
     let here = marv_sandbox::roots::HereRules::new(&root);
     let (added, added_problems) = marv_session::added_dirs::restore(&[], &options.add_dir, &root, &here.rules());
@@ -776,23 +718,37 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
         }
         return ExitCode::Error;
     }
-    if let Some(line) = marv_session::added_dirs::startup_line(&added, &home) {
+    if let Some(line) = marv_session::added_dirs::startup_line(&added, home) {
         eprintln!("{line}");
     }
-    // Where a door's program (gh, herdr) is never taken from: the project and the sandbox's writable folders.
-    let door_outside: Vec<std::path::PathBuf> =
-        std::iter::once(root.clone()).chain(writable.iter().cloned()).chain(added.iter().cloned()).collect();
-    let mut builder = marv_session::SessionBuilder::new(root.clone(), provider)
-        .sources(&[marv_session::sources::Source::User, marv_session::sources::Source::Project])
-        .max_steps(options.max_steps.unwrap_or(config.max_steps))
-        .yolo(config.yolo)
-        // Marv exits after the reply and stops its background processes (main.rs): the process tool says so (#86).
-        .one_shot(true)
-        .persist(marv_session::sdk::Store::Default)
-        .trajectories(if config.trajectories { marv_session::sdk::Store::Default } else { marv_session::sdk::Store::Off })
-        .pre_approve(&seeds)
-        .writable(writable)
-        .added(added);
+    // What the config says, as acp and serve take it. Asks gh whether it's signed in, so it comes before the mesh
+    // starts: another Marv lists this one once its main agent's plug is bound, and that can take up to 2 s.
+    use crate::session_setup::{Attended, Setup, builder, to_stderr};
+    let Setup { mut builder, problems, outside: door_outside } = match builder(&loaded, &root, added, Attended::No).await {
+        Ok(setup) => setup,
+        Err(why) => {
+            eprintln!("{why}");
+            return ExitCode::Error;
+        }
+    };
+    // Said on stderr, so stdout stays the reply.
+    let warn = to_stderr("marv");
+    for problem in problems {
+        warn(problem);
+    }
+    let seeds = builder.options.pre_approved.clone();
+    if !seeds.is_empty() {
+        eprintln!("Pre-approved for this session (config): {}", seeds.join(", "));
+    }
+    if !builder.options.writable.is_empty() {
+        let shown: Vec<String> = builder.options.writable.iter().map(|d| marv_session::paths::shorten_home(d, home)).collect();
+        eprintln!("Writable in the sandbox besides the project (config): {}", shown.join(", "));
+    }
+    // Marv exits after the reply and stops its background processes (main.rs): the process tool says so (#86).
+    builder = builder.one_shot(true);
+    if let Some(steps) = options.max_steps {
+        builder = builder.max_steps(steps);
+    }
     if let Some(approve) = approve {
         builder = builder.approve(approve);
     }
@@ -801,30 +757,16 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
     if options.plan {
         builder.options.mode = marv_session::session::SessionMode::Plan;
     }
-    // gh with the user's login, when it's there (MARV_GITHUB=off hides it): reads run, writes need --approve github.
-    // Asked here, before the mesh starts: another Marv lists this one once its main agent's plug is bound, and gh
-    // auth status can take up to 2 s. No host_commands: nobody approves each command here (#52).
-    let github = marv_tools::github::github_wanted(env.get("MARV_GITHUB").map(String::as_str)) && {
-        let pairs: Vec<(String, String)> = env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        marv_tools::github::github_available(&pairs, &door_outside, marv_tools::github::AUTH_CHECK).await
-    };
-    (builder.options.github, builder.options.github_known) = (github, Some(github));
     // web_fetch only where a fetch can be approved: every call is asked, and with no `web` scope (`--approve web` or
     // the config's "approve") marv -p refuses it, so offering it only invites wasted steps. Fixed for the session.
     builder.options.web = offers_web(&options.approve, &seeds);
     // In a Herdr pane, the herdr tool reads panes (#74); without host_commands its commands and spawns are refused
     // before anything is asked, whatever --approve says.
-    builder.options.herdr = marv_session::herdr_door::setup_from_env(&env, config.herdr_peers, &door_outside);
-    // A worker the Herdr door spawned from a tainted conversation starts tainted (MARV_TAINTED=1: only adds taint).
-    builder.options.tainted_at_start = marv_session::config::tainted_at_start(&env);
+    builder.options.herdr = marv_session::herdr_door::setup_from_env(env, config.herdr_peers, &door_outside);
     // A project's instructions count as the person's only where they trusted exactly these files, or with
     // --trust-project for this run (nothing is stored): a CI run on a cloned repository doesn't take its AGENTS.md as
     // its owner's words by default.
     builder.options.trust_project = options.trust_project.then_some(true);
-    builder.options.compact_tokens = config.compact_tokens;
-    // #324: the user's own notification sinks. Nobody is at a terminal: every event goes out (no bell), and the
-    // model is offered notify (rate-limited; harmless) for a long run's milestones.
-    builder.options.notify = config.notify.clone().map(|settings| marv_session::notify::Notifier::new(settings, false));
     // #317, #327: a scheduled task's or a wake-up's run says which in its notifications (Marv's words and the id).
     if let Some(notifier) = &builder.options.notify {
         match (&options.schedule, &options.wakeup) {
@@ -833,14 +775,13 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
             _ => {}
         }
     }
-    (builder.options.compaction, builder.options.compact_tail_tokens) = (config.compaction, config.compact_tail_tokens);
     // The mesh, when asked for (`--approve mesh:<r>` or `MARV_MESH_NAME`): otherwise a one-off `marv -p` isn't on it
     // and its model isn't offered the mesh tools. Wires are granted only for the listed receptacles, from this run's
     // own agents or from another Marv (its door).
     let wants_mesh = !mesh_grants.is_empty() || env.get("MARV_MESH_NAME").is_some_and(|n| !n.is_empty());
     let mut mesh = None;
     if wants_mesh {
-        match crate::mesh_cmd::start(&env, &root, &door_outside) {
+        match crate::mesh_cmd::start(env, &root, &door_outside) {
             Ok(Some(mut started)) => {
                 let wires: Arc<dyn marv_session::mesh::WireApprover> = Arc::new(marv_session::mesh::HeadlessWires(mesh_grants));
                 if let Err(e) = started.open_door(wires.clone()) {
@@ -852,7 +793,7 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
             }
             Ok(None) => {
                 eprintln!("marv: the mesh needs {}; running without it.", marv_sandbox::RUNTIME_DIR_RULE);
-                if let Some(why) = marv_sandbox::override_refusal_for(&env, Some(&root)) {
+                if let Some(why) = marv_sandbox::override_refusal_for(env, Some(&root)) {
                     eprintln!("marv: {}", printable(&why));
                 }
             }
@@ -866,11 +807,8 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
     }
     // #327: wake_me only where something will carry the wake-up out: Marv's OS timer (`marv schedule install`).
     // Without it a wake-up set here would never fire, so the model isn't offered one.
-    builder.options.wakeups = crate::schedule_cmd::timer_installed(&home, &env);
-    let user_config = ConfigStore::new(&config_dir).path;
+    builder.options.wakeups = crate::schedule_cmd::timer_installed(home, env);
     let o = &mut builder.options;
-    (o.sandbox, o.thinking, o.diagnostics, o.checks, o.mcp_tools, o.config_dir) =
-        (config.sandbox, config.thinking, config.diagnostics, config.checks, config.mcp_tools, Some(config_dir.clone()));
     if options.must_ask.unsandboxed {
         eprintln!("{UNSANDBOXED_NOTICE}");
         o.sandbox = false;
@@ -878,31 +816,18 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
         // (/usr/local/bin, /tmp), and 12 write_file calls were refused there on Terminal-Bench.
         o.files_anywhere = true;
     }
-    o.reasoning_effort = config.reasoning_effort;
     o.answer_checkpoint = headless_answer_checkpoint(options.answer_checkpoint, config.answer_checkpoint);
     // #310: `--style` over the config's; fixed for the run (one turn), so the prompt cache holds.
     let style = options.style.clone().or(config.style.clone());
     o.style = style.clone();
-    o.image_model = config.image_model.clone();
-    o.images = config.images;
     // Fixed for the run, so the prompt cache holds; after Marv's own prompt (the cached prefix stays the TUI's).
     o.system_prompt = Some(marv_session::SystemPrompt::Append(match options.time_limit {
         Some(seconds) => format!("{HEADLESS_NOTE}\n\n{}", time_limit_note(seconds)),
         None => HEADLESS_NOTE.into(),
     }));
     o.deadline = options.time_limit.map(|seconds| std::time::Instant::now() + std::time::Duration::from_secs(seconds));
-    o.formatter = config.formatter;
-    o.checkpoints = config.checkpoints;
-    // Session-start hooks (#108): from the user's own config file only; a project's naming some is told, never run.
-    let refused;
-    (o.hooks, refused) = marv_session::hooks::session_start_hooks(&root, &user_config, file.as_ref());
-    // Lifecycle hooks (#304): the same file, the same rule. They run in `-p` too (stop, preToolUse, …).
-    o.event_hooks = marv_session::hooks::event_hooks(&user_config, file.as_ref());
-    if let Some(refused) = refused {
-        eprintln!("marv: {refused}");
-    }
-    // To stderr, so stdout stays the reply: an MCP server that needs a login, a trajectory that can't be written.
-    o.on_warning = Some(Arc::new(|text: String| eprintln!("marv: {}", printable(&text))));
+    // An MCP server that needs a login, a trajectory that can't be written.
+    o.on_warning = Some(warn);
     let session = match builder.build().await {
         Ok(s) => s,
         Err(e) => {
@@ -968,7 +893,7 @@ pub async fn run_headless(options: HeadlessOptions, quit: crate::signals::Quit) 
     };
     // #317: how the scheduled run ended, and the session it saved, for `marv schedule list`.
     if let Some(id) = &options.schedule
-        && let Err(e) = marv_session::schedule::ScheduleStore::new(&config_dir).record_run(id, code as i32, Some(&session.id()))
+        && let Err(e) = marv_session::schedule::ScheduleStore::new(config_dir).record_run(id, code as i32, Some(&session.id()))
     {
         eprintln!("marv: {}", printable(&e));
     }

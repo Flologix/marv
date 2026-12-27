@@ -9,9 +9,8 @@
 //!   `question`/`_resolved`, `warning` and `closed` (`live`). A turn ends with stream-json's `result` line.
 //! - Who may call it is `guard`'s: loopback unless `--allow-remote`, a bearer token from a 0600 file on every request,
 //!   `Host` and `Origin` checked.
-//! - Sessions are built like `marv -p`'s (the user's config, user + project sources, saved so they can be resumed),
-//!   but with a person at the other end: what the TUI would ask goes to the clients (`live::ServeApprover`,
-//!   `live::ServeAsker`), the web tools are offered, and there's no unattended-run note in the system prompt.
+//! - Sessions are built from the user's config like an editor's (`session_setup`, `Attended::Yes`), saved so they can
+//!   be resumed: what the TUI would ask goes to the clients (`live::ServeApprover`, `live::ServeAsker`).
 //! - SIGTERM, SIGHUP or Ctrl-C stops the turns and closes every session (each saved), then exits.
 
 mod guard;
@@ -460,47 +459,19 @@ async fn create(server: &Arc<Server>, body: CreateBody) -> Response<Body> {
     full(StatusCode::CREATED, info(&served))
 }
 
-/// A session as `marv -p` builds one (the user's config, user + project sources, saved), with a person at the clients.
+/// A session from the user's config (`session_setup`), with a person at the clients.
 async fn build_session(
     root: &std::path::Path,
     resume: Option<&str>,
     mode: marv_session::session::SessionMode,
     live: &Arc<Live>,
 ) -> Result<MarvSession, String> {
-    use marv_session::config::{ConfigStore, default_config_dir, resolve_config};
-    let env: marv_session::config::Env = std::env::vars().collect();
-    let home = marv_session::paths::home_dir();
-    let config_dir = default_config_dir(&env, &home);
-    let file =
-        ConfigStore::new(&config_dir).load().map_err(|e| format!("{e}. Fix the file, or delete it to run setup again."))?;
-    let config = resolve_config(file.as_ref(), &env);
-    let provider = crate::headless::provider_option(&config)?;
-    // The config's pre-approved scopes (#98) seed "always"; an unknown name is left out, as the TUI does.
-    let seeds: Vec<String> = config
-        .approve
-        .iter()
-        .filter(|name| marv_session::approvals::parse_approvals(std::slice::from_ref(name)).is_ok())
-        .cloned()
-        .collect();
-    let (writable, problems) = marv_sandbox::resolve_writable(
-        &config.writable,
-        &home,
-        root,
-        &marv_sandbox::runtime_paths(&marv_sandbox::runtime_env()),
-        Some(&config_dir),
-    );
-    for problem in problems {
+    use crate::session_setup::{Attended, builder, load};
+    let setup = builder(&load(&[])?, root, Vec::new(), Attended::Yes).await?;
+    for problem in setup.problems {
         live.publish(json!({"type": "warning", "text": problem}));
     }
-    let mut builder = marv_session::SessionBuilder::new(root.to_path_buf(), provider)
-        .sources(&[marv_session::sources::Source::User, marv_session::sources::Source::Project])
-        .max_steps(config.max_steps)
-        .yolo(config.yolo)
-        .persist(marv_session::sdk::Store::Default)
-        .trajectories(if config.trajectories { marv_session::sdk::Store::Default } else { marv_session::sdk::Store::Off })
-        .pre_approve(&seeds)
-        .writable(writable)
-        .approve(Arc::new(live::ServeApprover(live.clone())));
+    let mut builder = setup.builder.approve(Arc::new(live::ServeApprover(live.clone())));
     if let Some(target) = resume {
         builder = builder.resume(if target == "latest" {
             marv_session::ResumeTarget::Latest
@@ -508,33 +479,9 @@ async fn build_session(
             marv_session::ResumeTarget::Id(target.to_string())
         });
     }
-    let user_config = ConfigStore::new(&config_dir).path;
     let o = &mut builder.options;
     o.ask = Some(Arc::new(live::ServeAsker(live.clone())));
     o.mode = mode;
-    (o.sandbox, o.thinking, o.diagnostics, o.checks, o.mcp_tools) =
-        (config.sandbox, config.thinking, config.diagnostics, config.checks, config.mcp_tools);
-    o.config_dir = Some(config_dir);
-    o.compact_tokens = config.compact_tokens;
-    (o.compaction, o.compact_tail_tokens) = (config.compaction, config.compact_tail_tokens);
-    o.reasoning_effort = config.reasoning_effort;
-    // A person reads the replies here, as in the TUI.
-    o.answer_checkpoint = config.answer_checkpoint.unwrap_or(marv_agent::agent::DEFAULT_ANSWER_CHECKPOINT);
-    o.style = config.style.clone();
-    o.image_model = config.image_model.clone();
-    o.images = config.images;
-    o.formatter = config.formatter;
-    o.checkpoints = config.checkpoints;
-    // A fetch is asked of the person each time, as in the TUI.
-    o.web = true;
-    // Hooks from the user's own config file only (#108, #304); a project's are never run.
-    let refused;
-    (o.hooks, refused) = marv_session::hooks::session_start_hooks(root, &user_config, file.as_ref());
-    o.event_hooks = marv_session::hooks::event_hooks(&user_config, file.as_ref());
-    if let Some(refused) = refused {
-        live.publish(json!({"type": "warning", "text": refused}));
-    }
-    o.notify = config.notify.clone().map(|settings| marv_session::notify::Notifier::new(settings, false));
     let warn_to = live.clone();
     o.on_warning = Some(Arc::new(move |text: String| warn_to.publish(json!({"type": "warning", "text": text}))));
     builder.build().await.map_err(|e| format!("Couldn't create the session: {e}"))

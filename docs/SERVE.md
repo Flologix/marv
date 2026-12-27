@@ -87,9 +87,11 @@ ends with stream-json's `result` line (`reply`, `reason`, `steps`, `usage`, `ref
 ## Safety
 
 The safety model is the TUI's. A session is built from your config like `marv`'s (your config file, your and the
-project's instructions, MCP servers, yolo as you set it), and the session's own rules run first: what yolo runs, what
-"always" already covers, what asks every time (tainted egress, protected paths, host commands). Only what the TUI
-would ask a person reaches the clients. With no client connected it waits (10 minutes, unless `--approval-timeout` says otherwise), then
+project's instructions, your plugins and MCP servers, your databases, `gh` if you're signed in, yolo and
+`approveSandboxed` as you set them), and the session's own rules run first: what yolo runs, what
+"always" already covers, what asks every time (tainted egress, protected paths, host commands). Commands on the host, outside the sandbox, are
+asked every time (`"once": true`, `"door": "host"`). In a folder above your home folder yolo is off, so every change
+asks. A server started with `MARV_TAINTED=1` starts its sessions tainted. Only what the TUI would ask a person reaches the clients. With no client connected it waits (10 minutes, unless `--approval-timeout` says otherwise), then
 it's refused, never approved. Nothing over the API turns the
 sandbox off or approves commands wholesale.
 

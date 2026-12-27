@@ -773,90 +773,20 @@ impl SessionMaker for ConfigMaker {
         mcp_servers: Vec<(String, Value)>,
         approver: Arc<dyn Approver>,
     ) -> Result<MarvSession, String> {
-        use marv_session::config::{ConfigStore, Env, default_config_dir, migrate_legacy_config, resolve_config};
-        use marv_session::sdk::Store;
-        // The real environment only (docs/SECURITY.md): never a project's .env.
-        let env: Env = std::env::vars().collect();
-        let home = marv_session::paths::home_dir();
-        let config_dir = default_config_dir(&env, &home);
-        if !env.contains_key("MARV_CONFIG_DIR") {
-            let _ = migrate_legacy_config(&home);
-        }
-        let file = ConfigStore::new(&config_dir)
-            .load()
-            .map_err(|e| format!("{e}\n\nFix the file, or delete it and run marv to set up again."))?;
-        if file.is_none() {
+        use crate::session_setup::{Attended, builder, load, to_stderr};
+        let loaded = load(&[])?;
+        if loaded.file.is_none() {
             return Err("Marv isn't set up yet: run marv in a terminal once to pick a provider and model.".into());
         }
-        let config = resolve_config(file.as_ref(), &env);
-        let provider = crate::headless::provider_option(&config)?;
-        let root = std::fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
-        // The config's pre-approved scopes (#98) seed "always", as in the TUI; one that isn't a scope is told on stderr.
-        let seeds: Vec<String> = config
-            .approve
-            .iter()
-            .filter(|name| match marv_session::approvals::parse_approvals(std::slice::from_ref(name)) {
-                Ok(_) => true,
-                Err(problem) => {
-                    eprintln!("marv acp: {problem}");
-                    false
-                }
-            })
-            .cloned()
-            .collect();
-        let (writable, problems) = marv_sandbox::resolve_writable(
-            &config.writable,
-            &home,
-            &root,
-            &marv_sandbox::runtime_paths(&marv_sandbox::runtime_env()),
-            Some(&config_dir),
-        );
-        for problem in problems {
-            eprintln!("marv acp: {problem}");
+        // A person answers in the editor, as at the TUI (#52, #47).
+        let setup = builder(&loaded, &cwd, Vec::new(), Attended::Yes).await?;
+        let warn = to_stderr("marv acp");
+        for problem in setup.problems {
+            warn(problem);
         }
-        let door_outside: Vec<PathBuf> = std::iter::once(root.clone()).chain(writable.iter().cloned()).collect();
-        let github = marv_tools::github::github_wanted(env.get("MARV_GITHUB").map(String::as_str)) && {
-            let pairs: Vec<(String, String)> = env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-            marv_tools::github::github_available(&pairs, &door_outside, marv_tools::github::AUTH_CHECK).await
-        };
-        let user_config = ConfigStore::new(&config_dir).path;
-        let mut builder = marv_session::SessionBuilder::new(root.clone(), provider)
-            .sources(&[marv_session::sources::Source::User, marv_session::sources::Source::Project])
-            .max_steps(config.max_steps)
-            // At home or above, yolo is off (as in the TUI): every change asks.
-            .yolo(config.yolo && marv_session::sdk::no_yolo_reason(&root, &home).is_none())
-            .persist(Store::Default)
-            .trajectories(if config.trajectories { Store::Default } else { Store::Off })
-            .pre_approve(&seeds)
-            .writable(writable)
-            .approve(approver);
-        let o = &mut builder.options;
-        o.mcp_servers = mcp_servers;
-        // A person answers each one in the editor, as at the TUI (#52, #47).
-        (o.host_commands, o.github, o.github_known) = (true, github, Some(github));
-        (o.sandbox, o.thinking, o.diagnostics, o.checks, o.mcp_tools) =
-            (config.sandbox, config.thinking, config.diagnostics, config.checks, config.mcp_tools);
-        o.config_dir = Some(config_dir);
-        o.compact_tokens = config.compact_tokens;
-        (o.compaction, o.compact_tail_tokens) = (config.compaction, config.compact_tail_tokens);
-        // #289: a person is waiting for the answer, as in the TUI.
-        o.answer_checkpoint = config.answer_checkpoint.unwrap_or(marv_agent::agent::DEFAULT_ANSWER_CHECKPOINT);
-        o.reasoning_effort = config.reasoning_effort;
-        o.style = config.style.clone();
-        o.image_model = config.image_model.clone();
-        o.images = config.images;
-        o.formatter = config.formatter;
-        o.checkpoints = config.checkpoints;
-        o.tainted_at_start = marv_session::config::tainted_at_start(&env);
-        o.notify = config.notify.clone().map(|settings| marv_session::notify::Notifier::new(settings, false));
-        // Hooks from the user's own config file only (#108, #304); a project's naming some is told, never run.
-        let refused;
-        (o.hooks, refused) = marv_session::hooks::session_start_hooks(&root, &user_config, file.as_ref());
-        o.event_hooks = marv_session::hooks::event_hooks(&user_config, file.as_ref());
-        if let Some(refused) = refused {
-            eprintln!("marv acp: {refused}");
-        }
-        o.on_warning = Some(Arc::new(|text: String| eprintln!("marv acp: {}", marv_core::printable(&text))));
+        let mut builder = setup.builder.approve(approver);
+        builder.options.mcp_servers = mcp_servers;
+        builder.options.on_warning = Some(warn);
         // `ask` stays unset: ACP has no way to show a question, so ask_user tells the model to ask in its reply.
         let session = builder.build().await.map_err(|e| e.to_string())?;
         session.run_start_hooks();

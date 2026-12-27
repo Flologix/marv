@@ -104,6 +104,10 @@ pub struct SessionOptions {
     /// every time (the request has `door: Host` and `once`; an "always" counts as one yes). Default false: such calls
     /// are refused before your approver is asked (Marv #52).
     pub host_commands: bool,
+    /// `approveSandboxed`: a sandboxed command without network runs without asking your approver, `yolo` or not
+    /// (`SessionInit::approve_sandboxed`). For a session a person sits at (`marv acp`, `marv serve`). Default false:
+    /// with `yolo(false)`, your approver hears of every command.
+    pub approve_sandboxed: bool,
     /// Offer the github tool (gh with the user's login, outside the sandbox) when gh is on PATH and logged in,
     /// checked once here. Reads run without asking; writes and sensitive API reads go to your approver (`door:
     /// Github`, scope `github:<command>`); what can never run (auth, config, extensions, --web, another host…) is
@@ -218,6 +222,7 @@ impl SessionBuilder {
                 mcp_tools: McpToolsSetting::Auto,
                 sandbox: true,
                 host_commands: false,
+                approve_sandboxed: false,
                 github: false,
                 github_known: None,
                 web: true,
@@ -477,6 +482,7 @@ pub async fn create_session(options: SessionOptions) -> Result<MarvSession, Sess
     init.mcp_tools = options.mcp_tools;
     init.sandbox = options.sandbox;
     init.host_commands = options.host_commands;
+    init.approve_sandboxed = options.approve_sandboxed;
     init.github = github;
     init.web = options.web;
     init.yolo = options.yolo;

@@ -41,13 +41,31 @@ fn command(dir: &TempDir, args: &[&str]) -> Command {
 }
 
 fn start(dir: &TempDir) -> Server {
-    let mut child = command(dir, &["--port", "0"]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    start_with(dir, &[])
+}
+
+fn start_with(dir: &TempDir, more: &[&str]) -> Server {
+    let mut child =
+        command(dir, &[&["--port", "0"], more].concat()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
     let mut line = String::new();
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
     let listening: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"));
     let port = listening["port"].as_u64().unwrap() as u16;
     let token = std::fs::read_to_string(dir.path().join("config/serve-token")).unwrap().trim().to_string();
     Server { child, port, token }
+}
+
+/// One JSON call with the token; the response's body.
+fn call(server: &Server, path: &str, body: serde_json::Value) -> serde_json::Value {
+    let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let body = body.to_string();
+    let (host, auth) = (format!("127.0.0.1:{}", server.port), &server.token);
+    let head = format!("POST {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {auth}\r\nConnection: close");
+    write!(stream, "{head}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    let mut out = String::new();
+    stream.read_to_string(&mut out).unwrap();
+    serde_json::from_str(out.split_once("\r\n\r\n").unwrap().1).unwrap()
 }
 
 /// One request with exactly these headers; the response's status.
@@ -133,4 +151,35 @@ fn a_reachable_address_needs_allow_remote() {
         assert!(stderr.contains("--allow-remote"), "{host}: {stderr}");
         assert!(stdout.is_empty(), "{host}: it never listened");
     }
+}
+
+/// **A served session's host door opens only for a person's yes**: the clients are asked, in yolo too, and with nobody
+/// answering the command doesn't run.
+///
+/// Proven: made `live::ServeApprover` answer `Yes` when its wait ran out → the command ran and this test failed.
+#[test]
+fn a_host_command_nobody_approves_never_runs() {
+    let dir = TempDir::new("serve-host");
+    let command = serde_json::json!({"command": "echo made > on-host", "sandbox": false});
+    let on_host = serde_json::json!({"tool_calls": [{"id": "c", "name": "bash", "arguments": command}]});
+    let replies = [on_host, serde_json::json!({"text": "Done."})].map(|r| serde_json::from_value(r).unwrap());
+    let fake = marv_oracle::server::FakeServer::start(replies.into(), Vec::new()).unwrap();
+    let mut settings = marv_oracle::runner::default_config(&fake.base_url());
+    settings.insert("yolo".into(), true.into());
+    dir.write("config/config.json", &serde_json::Value::Object(settings).to_string());
+    dir.write("proj/a.txt", "a");
+    let server = start_with(&dir, &["--approval-timeout", "1"]);
+    let created = call(&server, "/sessions", serde_json::json!({"cwd": dir.path().join("proj")}));
+    let id = created["id"].as_str().unwrap_or_else(|| panic!("{created}"));
+    call(&server, &format!("/sessions/{id}/messages"), serde_json::json!({"text": "go"}));
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    let told = loop {
+        let chats: Vec<String> = fake.requests().into_iter().filter(|r| r.method == "POST").map(|r| r.body).collect();
+        if let [_, second] = &chats[..] {
+            break second.clone();
+        }
+        assert!(std::time::Instant::now() < until, "the turn went on without an answer");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(!dir.path().join("proj/on-host").exists(), "{told}");
 }
