@@ -88,6 +88,10 @@ fn the_oracles_reworded_text_matches_what_marv_rs_sends() {
     assert!(asks.contains(send_listed), "MARV_RS_TEXT[n - 6] isn't how the prompt names send_to_agent last:\n{asks}");
     let (cues, nothing) = MARV_RS_TEXT[n - 5];
     assert!(cues == marv_session::prompt::AGENTS_DIVERGENCE && nothing.is_empty() && agents.contains(cues));
+    // A subagent's two sentences.
+    for ours in [marv_session::prompt::SUBAGENT_BATCHING, marv_session::prompt::SUBAGENT_CHECKED] {
+        assert!(MARV_RS_TEXT.contains(&(ours, "")), "MARV_RS_TEXT lacks the subagent's sentence:{ours}");
+    }
     let (sentence, nothing) = MARV_RS_TEXT[n - 4];
     assert!(sentence == marv_tools::agent::DIVERGENCE_SENTENCE && nothing.is_empty());
     assert!(marv_tools::agent::AGENT_DESCRIPTION.contains(sentence));

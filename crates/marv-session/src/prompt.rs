@@ -614,6 +614,15 @@ pub struct SubagentPromptInput {
     pub date: String,
 }
 
+/// marv-rs (not in Marv): batching, as `# Working in the code` tells the main agent, for a subagent that can read.
+/// Explore only reads, and one read a request is where its time goes. The oracle drops both of these from a subagent's
+/// prompt (`marv_oracle::runner::MARV_RS_TEXT`).
+pub const SUBAGENT_BATCHING: &str =
+    " Send independent calls together in one reply: reads, greps and globs sent together run at the same time.";
+/// For a subagent that can change something: the caller sees only the report, and passes on "done" as "tested".
+pub const SUBAGENT_CHECKED: &str =
+    " If you changed something, say how you checked it (the command and what it showed), or plainly that you didn't.";
+
 /// A subagent's system prompt: its type's instructions, then its situation. No memory: that's the main agent's.
 pub fn subagent_prompt(input: &SubagentPromptInput) -> String {
     let role = if input.body.is_empty() { "You are a general-purpose coding agent." } else { input.body.as_str() };
@@ -634,6 +643,8 @@ pub fn subagent_prompt(input: &SubagentPromptInput) -> String {
     } else {
         ""
     };
+    let batching = if has("read_file") { SUBAGENT_BATCHING } else { "" };
+    let checked = if has("edit_file") || has("write_file") || has_bash { SUBAGENT_CHECKED } else { "" };
     let editing =
         if has("edit_file") { " edit_file replaces exact text: copy it from read_file, whitespace included." } else { "" };
     let web = if has("web_fetch") {
@@ -652,7 +663,7 @@ pub fn subagent_prompt(input: &SubagentPromptInput) -> String {
         ""
     };
     let base = format!(
-        "{role}\n\nYou are a subagent of Marv, a coding agent in the user's terminal. Another agent gave you the task in the first message. Your final message is your report back to it: start with a one-line summary, then say what you did, what you found, and anything left undone (in the format your instructions or the task ask for, if any). The agent that called you sees only that report, not your steps or tool output, so include everything it needs. Nobody can answer questions while you work: make reasonable assumptions and note them, or, if you're truly blocked, say what you need in your report.\n\nWorking directory: {}\nToday's date: {}\n\nYour tools: {}. Look at the actual code before you change or judge it. Start narrow: grep for a name or glob for a file pattern, then read the relevant part of a file rather than whole large files. Paths are relative to the working directory.{editing}{web}{web_search}{github}{sandbox}{where_}",
+        "{role}\n\nYou are a subagent of Marv, a coding agent in the user's terminal. Another agent gave you the task in the first message. Your final message is your report back to it: start with a one-line summary, then say what you did, what you found, and anything left undone (in the format your instructions or the task ask for, if any).{checked} The agent that called you sees only that report, not your steps or tool output, so include everything it needs. Nobody can answer questions while you work: make reasonable assumptions and note them, or, if you're truly blocked, say what you need in your report.\n\nWorking directory: {}\nToday's date: {}\n\nYour tools: {}. Look at the actual code before you change or judge it. Start narrow: grep for a name or glob for a file pattern, then read the relevant part of a file rather than whole large files. Paths are relative to the working directory.{batching}{editing}{web}{web_search}{github}{sandbox}{where_}",
         input.cwd,
         input.date,
         input.tools.join(", ")
@@ -1555,6 +1566,19 @@ mod tests {
             " github runs gh with the user's login to read GitHub (pull requests, CI runs, issues; changes are the main agent's)"
         ));
         assert!(!w.contains("github runs"));
+    }
+
+    /// Every reading subagent batches; one that can change things reports how it checked them.
+    #[test]
+    fn subagents_batch_their_reads_and_say_what_they_checked() {
+        let prompt = |a: &crate::agents::AgentType, tools: &[&str]| {
+            let tools = if a.tools.is_empty() { tools.iter().map(|t| t.to_string()).collect() } else { a.tools.clone() };
+            subagent_prompt(&SubagentPromptInput { body: a.body.clone(), tools, ..Default::default() })
+        };
+        let explore = prompt(&crate::agents::explore(), &[]);
+        assert!(explore.contains(SUBAGENT_BATCHING) && !explore.contains(SUBAGENT_CHECKED), "{explore}");
+        let general = prompt(&crate::agents::general_purpose(), &["read_file", "edit_file", "bash"]);
+        assert!(general.contains(SUBAGENT_BATCHING) && general.contains(SUBAGENT_CHECKED), "{general}");
     }
 
     fn file(kind: InstructionKind, shown: &str, raw: &str) -> InstructionFile {
