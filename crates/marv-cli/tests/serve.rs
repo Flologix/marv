@@ -469,6 +469,12 @@ fn a_client_undoes_the_last_turn_after_seeing_what_it_does() {
     assert_eq!((&plan["files"][0]["path"], &plan["files"][0]["action"]), (&json!("new.txt"), &json!("delete")), "{plan}");
     assert_eq!(served.post(&id, "undo", json!({"id": "u0"})).0, 409, "not the one shown");
     assert!(made.exists());
+    // The person edited the file after the undo was shown: not what they said yes to.
+    std::fs::write(&made, "mine\n").unwrap();
+    assert_eq!(served.post(&id, "undo", json!({"id": plan["id"]})).0, 409, "changed since it was shown");
+    assert_eq!(std::fs::read_to_string(&made).unwrap(), "mine\n");
+    let (_, plan) = served.call("GET", &undo, None);
+    assert_eq!(plan["files"][0]["changed_since"], true, "{plan}");
     let (status, undone) = served.post(&id, "undo", json!({"id": plan["id"]}));
     assert_eq!((status, &undone["deleted"]), (200, &json!(["new.txt"])), "{undone}");
     assert!(!made.exists());
