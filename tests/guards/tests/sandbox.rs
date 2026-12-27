@@ -732,6 +732,30 @@ fn the_project_is_writable_but_git_and_protected_paths_are_read_only() {
     assert_eq!(project.read("src.txt").unwrap(), "ok\n");
 }
 
+/// **…nor lead git out of the repository.** Git follows a link where it writes: a reflog linked to a file of the person's
+/// got the person's next commit's line, with whatever a commit message says, outside the sandbox.
+///
+/// Proven: dropped the removal of new links from `GitWrite`'s drop → failed (the line written outside).
+#[tokio::test]
+async fn a_link_an_unasked_git_write_left_never_leads_git_out() {
+    require_bwrap!();
+    let (project, home) = (TempDir::new("git-links"), TempDir::outside_tmp("git-links-home"));
+    let git = |args: &[&str]| {
+        let id = ["-c", "user.name=n", "-c", "user.email=a@b", "-c", "commit.gpgsign=false"];
+        let ran = std::process::Command::new("git").args(id).args(args).current_dir(project.path()).status().unwrap();
+        assert!(ran.success());
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "1"]);
+    home.write(".bashrc", "mine\n");
+    let ctx = ToolContext { sandbox: Arc::new(sandbox_with_home(home.path())), yolo: true, ..ToolContext::new(project.path()) };
+    let command = format!("ln -sf {} .git/logs/HEAD", home.path().join(".bashrc").display());
+    let out = run_tool(&call("bash", json!({"command": command, "git_write": true})), &ctx, builtin_tools()).await;
+    assert!(out.result.output.ends_with("[exit code 0]"), "{}", out.result.output);
+    git(&["commit", "-q", "--allow-empty", "-m", "fix; $(touch pwned)"]);
+    assert_eq!(home.read(".bashrc").unwrap(), "mine\n");
+}
+
 /// **A command that changes the repository without asking keeps git's program parts read-only.** With
 /// `approveSandboxed` (the default) and no one to say yes, a `git_write` command commits, branches and merges, but
 /// can't plant a hook, change `.git/config` (`core.hooksPath`, `core.fsmonitor`), point git elsewhere with a
