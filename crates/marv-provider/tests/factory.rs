@@ -125,6 +125,29 @@ fn ollama_has_its_context_window() {
     assert_eq!(provider.context_length(), Some(65536));
 }
 
+/// `/think` (on by default) reaches a local model that can think: the session knows nothing about an Ollama model, so the
+/// adapter asks `/api/show`. A model without the capability refuses `think`, so it, and one nothing is known of, get false.
+#[tokio::test]
+async fn ollama_thinks_when_the_model_can() {
+    for (show, thinking, think, cap) in [
+        (json!({"capabilities": ["tools", "thinking"], "model_info": {"q.context_length": 262144}}), true, true, 16384),
+        (json!({"capabilities": ["tools", "thinking"]}), false, false, 8192),
+        (json!({"capabilities": ["tools"]}), true, false, 8192),
+        (json!({}), true, false, 8192),
+    ] {
+        let said = show.clone();
+        let server = FakeServer::start(move |r| match r.path.as_str() {
+            "/api/show" => Reply::json(200, said.clone()),
+            _ => Reply::ndjson(&[json!({"message": {"content": "hi"}, "done": true, "done_reason": "stop"})]),
+        })
+        .await;
+        let config = ProviderConfig { provider: ProviderKind::Ollama, ..openrouter(&server.url(), thinking) };
+        create_provider(&config, None, None).stream(&hi(), StreamOptions::default()).collect::<Vec<_>>().await;
+        let body = server.last().json();
+        assert_eq!((&body["think"], &body["options"]["num_predict"]), (&json!(think), &json!(cap)), "{show}");
+    }
+}
+
 #[tokio::test]
 async fn config_factory_uses_the_maker_and_model_list_it_was_given() {
     let config = ProviderConfig { model: "a/b".into(), ..openrouter("http://unused", true) };

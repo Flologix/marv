@@ -534,9 +534,8 @@ pub fn create_provider(config: &ProviderConfig, model: Option<&ModelInfo>, hints
             base_url: config.base_url.clone(),
             model: config.model.clone(),
             context_length: config.context_length,
-            // Only a model that lists the thinking capability: Ollama refuses `think` from one that doesn't, and
-            // thinking is on by default (0.15.0).
-            thinking: config.thinking && model.is_some_and(|m| m.reasoning.is_some()),
+            // The adapter sends it only to a model that lists the thinking capability (`/api/show`).
+            thinking: config.thinking,
             hints,
             timing: Default::default(),
         })),

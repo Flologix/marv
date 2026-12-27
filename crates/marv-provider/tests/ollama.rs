@@ -63,12 +63,12 @@ fn end_reporting(tokens: Option<u64>) -> Value {
     e
 }
 
-/// `/api/show` gets `{}` (it may fail; it changes nothing); `/api/chat` gets `chat(n)` for its n-th request.
+/// `/api/show` says the model can think, and no more; `/api/chat` gets `chat(n)` for its n-th request.
 fn chat(reply: impl Fn(usize) -> Reply + Send + Sync + 'static) -> impl Fn(&Request) -> Reply + Send + Sync + 'static {
     let n = AtomicUsize::new(0);
     move |req| {
         if req.path != "/api/chat" {
-            return Reply::json(200, json!({}));
+            return Reply::json(200, json!({"capabilities": ["tools", "thinking"]}));
         }
         reply(n.fetch_add(1, Ordering::SeqCst) + 1)
     }

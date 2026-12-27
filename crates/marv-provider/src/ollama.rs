@@ -10,6 +10,8 @@
 //!   (Ollama may have been starting up). Concurrent streams (the session and its subagents share
 //!   the provider) ask only once. The configured value stays the upper bound: Ollama can't tell
 //!   what fits in VRAM. Past the trained length Ollama shifts the window and loses the prompt's start.
+//! - **`think`** (marv-rs): the same `/api/show` lists the model's `capabilities`; `/think` is sent as true only to one
+//!   that has `thinking`. The session looks nothing up for Ollama, so it used to be false for every model.
 //! - **`num_predict`** ([`reply_cap`]): a quarter of the window, at most 8192 (half / 16384 with
 //!   thinking on: the cap counts reasoning). Once a reply reported `prompt_eval_count`, also at
 //!   most the window minus the next prompt's estimate (its JSON characters × the **highest**
@@ -81,7 +83,8 @@ pub struct OllamaOptions {
     pub model: String,
     /// Window to load the model with; the upper bound (never past the trained length).
     pub context_length: u64,
-    /// Let thinking models reason first. Off makes them answer directly.
+    /// Let thinking models reason first. Off makes them answer directly. Sent only to a model that lists the `thinking`
+    /// capability ([`Measured::thinks`]).
     pub thinking: bool,
     pub hints: ErrorHints,
     pub timing: RetryTiming,
@@ -264,6 +267,9 @@ pub struct Measured {
     pub tokens_per_char: Option<f64>,
     /// The trained context length, once `/api/show` answered.
     pub trained: Option<u64>,
+    /// Whether the model lists the `thinking` capability, once `/api/show` said. Unknown counts as no: Ollama refuses
+    /// `think` from a model without it, and thinking is on by default.
+    pub thinks: Option<bool>,
 }
 
 impl Measured {
@@ -468,9 +474,11 @@ struct ShowRequest<'a> {
 struct ShowResponse {
     #[serde(default)]
     model_info: Option<serde_json::Map<String, Value>>,
+    #[serde(default)]
+    capabilities: Option<Vec<String>>,
 }
 
-/// Asked before the first request so num_ctx is right from the start and never changes (a
+/// The trained context length, and whether the model can think. Asked before the first request so num_ctx is right from the start and never changes (a
 /// different num_ctx reloads the model). A successful answer is kept; a failed or empty one is
 /// asked again on the next stream (Ollama may have been starting up). A server that never
 /// answers changes nothing.
@@ -486,11 +494,14 @@ async fn ask_trained(client: &reqwest::Client, shared: &Shared, base_url: &str, 
             return None;
         }
         // No /api/show (an old Ollama, a proxy that only forwards /api/chat): run at the configured window.
-        trained_context(&response.json::<ShowResponse>().await.ok()?.model_info?)
+        response.json::<ShowResponse>().await.ok()
     };
     // The stream's cancel stops this request too; that just leaves the window as configured.
-    if let Some(Some(trained)) = until_cancelled(cancel, ask).await {
-        shared.update(|m| m.trained = Some(trained));
+    if let Some(Some(show)) = until_cancelled(cancel, ask).await {
+        shared.update(|m| {
+            m.trained = show.model_info.as_ref().and_then(trained_context);
+            m.thinks = show.capabilities.map(|c| c.iter().any(|c| c == "thinking")).or(m.thinks);
+        });
     }
 }
 
@@ -541,16 +552,17 @@ impl Outgoing {
             // UTF-16 units, as Marv's `JSON.stringify(prompt).length` counts them.
             let chars = serde_json::to_string(&prompt).expect("a prompt is plain JSON").encode_utf16().count();
             let window = measured.window(o.context_length);
+            let think = o.thinking && measured.thinks == Some(true);
             let body = ChatRequest {
                 model: &o.model,
                 stream: true,
-                think: o.thinking,
+                think,
                 options: ChatOptions {
                     num_ctx: window,
                     // A cap on each reply. Without one, a model that loses its way can generate for minutes (11k
                     // tokens were measured), and Ollama sends nothing while it writes a tool call. It changes per
                     // request, but it's an option, not part of the prompt: the cache holds.
-                    num_predict: reply_cap(window, o.thinking, measured.tokens_per_char, chars),
+                    num_predict: reply_cap(window, think, measured.tokens_per_char, chars),
                     presence_penalty: 0,
                 },
                 prompt: &prompt,
