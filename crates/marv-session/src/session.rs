@@ -1757,6 +1757,10 @@ impl MarvSession {
         let s = self.state();
         (s.factory.id().to_string(), s.factory.model().to_string())
     }
+    /// Whether models may reason before answering, from the next turn (`/think`).
+    pub fn thinking(&self) -> bool {
+        self.state().thinking
+    }
     /// The model's context window in tokens, when known (Ollama's num_ctx, or OpenRouter's model list).
     pub fn context_length(&self) -> Option<u64> {
         let s = self.state();

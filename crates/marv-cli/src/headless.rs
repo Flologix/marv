@@ -412,6 +412,8 @@ impl Collector {
                     L::TextLoop { continued } => Some(json!({"type": "text_loop", "continued": continued})),
                     L::AnnouncedStep { continued } => Some(json!({"type": "announced_step", "continued": continued})),
                     L::ToolLoop { continued } => Some(json!({"type": "tool_loop", "continued": continued})),
+                    // "Send now" (`marv serve`'s clients; never in `marv -p`): the message reached the model.
+                    L::SentNow { text } => Some(json!({"type": "sent_now", "text": text})),
                     // marv-rs: Marv's notes to the model, as it got them (the deadline note, the time-left footer, the
                     // loop guards'), so a run's log shows them.
                     L::Note { kind, text } => Some(json!({"type": "note", "kind": kind.as_str(), "text": text})),
@@ -429,6 +431,8 @@ impl Collector {
                 Some(json!({"type": "status", "status": status}))
             }
             E::Compaction(result) => Some(marv_session::compaction_json(result)),
+            // ... or the turn ended before it could: it's the person's again.
+            E::NotSent { texts } => Some(json!({"type": "not_sent", "texts": texts})),
             E::Notice { text } => Some(json!({"type": "notice", "text": text})),
             // #306: what the prompt's @-mentions attached.
             E::Attached { items } => Some(json!({

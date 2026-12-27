@@ -39,12 +39,17 @@ live), 400 (bad request).
 | Method and path | Body | What it does |
 |---|---|---|
 | `GET /version` | | `{"marv": "0.17.0"}` |
-| `GET /sessions` | | The live sessions: `{"sessions": [{id, cwd, busy, provider, model, mode, subagents}]}` |
+| `GET /sessions` | | The live sessions: `{"sessions": [{id, cwd, busy, provider, model, mode, thinking, subagents}]}` |
 | `POST /sessions` | `{"cwd"?: "/abs/path", "resume"?: "latest" \| "<id>", "mode"?: "default" \| "plan"}` | Starts a session (201, its info). `cwd` defaults to the folder `marv serve` started in; `resume` continues a saved one. 409 if that session is live already. |
 | `GET /sessions/saved?cwd=/abs/path` | | Saved sessions for a project, newest first: `{id, title, updated_at, messages, model}` |
 | `GET /sessions/{id}` | | One live session's info |
 | `DELETE /sessions/{id}` | | Stops its turn, saves and closes it; its event streams end with `closed` |
-| `POST /sessions/{id}/messages` | `{"text": "…"}` | Starts a turn (202). 409 while a turn runs. |
+| `POST /sessions/{id}/messages` | `{"text": "…", "images"?: [{"data": "<base64>"}], "when_busy"?: "reject" \| "now"}` | Starts a turn (202). `images`: up to 8 PNG, JPEG, WebP or GIF, the whole request at most 32 MiB; they're checked and re-encoded, and taint the session, as a paste in the TUI does. While a turn runs: 409, or with `"now"` the running turn reads the text at its next step (202 with `"now": true`; no images). |
+| `POST /sessions/{id}/settings` | `{"mode"?: "default" \| "plan", "model"?: "<id>", "thinking"?: true}` | Changes what's named, for this session from the next turn; nothing is saved. `model` is another model of your configured provider. Returns the session's info. |
+| `POST /sessions/{id}/compact` | `{"focus"?: "…"}` | Summarizes the conversation and goes on from the summary (202); a `compaction` event says how it ended. 409 while a turn runs. |
+| `GET /sessions/{id}/undo` | | What undoing the last turn's file changes would do: `{id, turn, label, files: [{path, action, changed_since, binary, diff}], not_restored}`. `action` is `restore`, `delete` or `recreate`; `changed_since` marks a file edited after the turn. `{"id": null, "reason"}` when there's nothing to undo. |
+| `POST /sessions/{id}/undo` | `{"id": "<from GET>"}` | Applies the undo shown last, once: `{text, restored, recreated, deleted, refused}`. 409 when it isn't the last one shown, or things have changed since. |
+| `GET /sessions/{id}/usage` | | `{last, totals, context_length, context}`: the last request's tokens, the session's totals with the cost, and what fills the context |
 | `POST /sessions/{id}/interrupt` | | Stops the running turn; the approvals and questions it waits for are withdrawn. A background subagent's stay: it isn't part of the turn. |
 | `GET /sessions/{id}/events` | | The event stream (SSE), see below |
 | `GET /sessions/{id}/pending` | | `{"approvals": [...], "questions": [...]}`: the requests waiting for an answer, as their events |
@@ -76,7 +81,10 @@ ends with stream-json's `result` line (`reply`, `reason`, `steps`, `usage`, `ref
 
 | `type` | Fields | When |
 |---|---|---|
-| `user` | `text` | A message was sent (by any client) |
+| `user` | `text`, `images`? (how many), `now`? | A message was sent (by any client); `now`: into the running turn |
+| `sent_now` | `text` | The running turn has read a message sent with `"when_busy": "now"` |
+| `not_sent` | `texts` | The turn ended before it read these: send them again if they still matter |
+| `settings` | `mode`, `provider`, `model`, `thinking` | A client changed the session's settings |
 | `approval_request` | `id`, `tool`, `label`, `title`, `scope {key, description}`, `once`, `must_ask`, `network`, `can_give_reason`, and when present `command`, `text`, `diff`, `files`, `note`, `warning`, `door`, `protected {pattern, why}`, `agent` | Something the TUI would ask about |
 | `approval_resolved` | `id`, `decision` (`yes`, `always`, `no`, `interrupted`, `timed_out`) | It was answered (by any client) or withdrawn |
 | `question` | `id`, `questions [{question, header, options [{label, description}], multi_select}]`, `plan`? | The model asks (`ask_user`) |
@@ -96,7 +104,8 @@ project's instructions, your plugins and MCP servers, your databases, `gh` if yo
 asked every time (`"once": true`, `"door": "host"`). In a folder above your home folder yolo is off, so every change
 asks. A server started with `MARV_TAINTED=1` starts its sessions tainted. Only what the TUI would ask a person reaches the clients. With no client connected it waits (10 minutes, unless `--approval-timeout` says otherwise), then
 it's refused, never approved. Nothing over the API turns the
-sandbox off or approves commands wholesale.
+sandbox off, sets yolo or approves commands wholesale: those come from your config. (A finished plan's question has
+the TUI's "Approve and run with yolo" answer, for that one turn.)
 
 ## Example
 

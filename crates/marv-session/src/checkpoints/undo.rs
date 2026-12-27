@@ -23,6 +23,17 @@ pub enum UndoAction {
     Recreate,
 }
 
+impl UndoAction {
+    /// Its name for a client (`marv serve`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Restore => "restore",
+            Self::Delete => "delete",
+            Self::Recreate => "recreate",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UndoFile {
     /// Relative to the project root.

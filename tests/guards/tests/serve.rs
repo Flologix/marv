@@ -183,3 +183,25 @@ fn a_host_command_nobody_approves_never_runs() {
     };
     assert!(!dir.path().join("proj/on-host").exists(), "{told}");
 }
+
+/// **Nothing over the API widens what runs unasked**: yolo, the sandbox and `approveSandboxed` come from the person's
+/// config, so a client can't set them on a session, new or live.
+///
+/// Proven: gave `controls::Settings` a `yolo` it passed to `configure` → its 400 became a 200 and this test failed.
+#[test]
+fn no_setting_over_the_api_widens_what_runs_unasked() {
+    let dir = TempDir::new("serve-settings");
+    dir.write("proj/a.txt", "a");
+    let settings = marv_oracle::runner::default_config("http://127.0.0.1:1/v1");
+    dir.write("config/config.json", &serde_json::Value::Object(settings).to_string());
+    let server = start(&dir);
+    let cwd = dir.path().join("proj");
+    let created = call(&server, "/sessions", serde_json::json!({"cwd": cwd}));
+    let id = created["id"].as_str().unwrap_or_else(|| panic!("{created}"));
+    for (name, value) in [("yolo", true), ("sandbox", false), ("approve_sandboxed", true), ("approveSandboxed", true)] {
+        let refused = call(&server, &format!("/sessions/{id}/settings"), serde_json::json!({ name: value }));
+        assert!(refused["error"].as_str().is_some_and(|e| e.contains("unknown field")), "{name}: {refused}");
+        let refused = call(&server, "/sessions", serde_json::json!({ "cwd": cwd, name: value }));
+        assert!(refused["error"].as_str().is_some_and(|e| e.contains("unknown field")), "{name}: {refused}");
+    }
+}

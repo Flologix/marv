@@ -173,7 +173,7 @@ impl Live {
         Subscription { missed, backlog: log.events.iter().filter(|(n, _)| *n > after).cloned().collect(), rx }
     }
 
-    fn new_id(&self, prefix: &str) -> String {
+    pub fn new_id(&self, prefix: &str) -> String {
         format!("{prefix}{}", self.next_id.fetch_add(1, Ordering::Relaxed))
     }
 

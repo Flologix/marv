@@ -13,6 +13,7 @@
 //!   be resumed: what the TUI would ask goes to the clients (`live::ServeApprover`, `live::ServeAsker`).
 //! - SIGTERM, SIGHUP or Ctrl-C stops the turns and closes every session (each saved), then exits.
 
+mod controls;
 mod guard;
 mod live;
 
@@ -40,6 +41,10 @@ type Body = BoxBody<Bytes, Infallible>;
 pub const DEFAULT_PORT: u16 = 4096;
 /// The largest request body read.
 const MAX_BODY: usize = 1024 * 1024;
+/// The largest message: its images are in it, base64.
+const MAX_MESSAGE_BODY: usize = 32 * 1024 * 1024;
+/// Images in one message.
+const MAX_IMAGES: usize = 8;
 /// Connections served at once.
 const MAX_CONNECTIONS: usize = 64;
 /// How long a client has to send its request head.
@@ -74,6 +79,8 @@ struct Served {
     session: MarvSession,
     live: Arc<Live>,
     cwd: PathBuf,
+    /// The undo shown last and its id (`controls::undo_plan`).
+    undo: Mutex<Option<(String, marv_session::UndoPlan)>>,
 }
 
 impl Server {
@@ -227,9 +234,16 @@ async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Result<Response<
 }
 
 async fn read_json<T: for<'de> Deserialize<'de>>(req: Request<Incoming>) -> Result<T, Refusal> {
-    let bytes = match Limited::new(req.into_body(), MAX_BODY).collect().await {
+    read_json_up_to(req, MAX_BODY).await
+}
+
+async fn read_json_up_to<T: for<'de> Deserialize<'de>>(req: Request<Incoming>, most: usize) -> Result<T, Refusal> {
+    let bytes = match Limited::new(req.into_body(), most).collect().await {
         Ok(collected) => collected.to_bytes(),
-        Err(_) => return Err(Box::new(error(StatusCode::PAYLOAD_TOO_LARGE, "The request body is too large (1 MiB at most)."))),
+        Err(_) => {
+            let why = format!("The request body is too large ({} MiB at most).", most / (1024 * 1024));
+            return Err(Box::new(error(StatusCode::PAYLOAD_TOO_LARGE, &why)));
+        }
     };
     let bytes = if bytes.is_empty() { Bytes::from_static(b"{}") } else { bytes };
     serde_json::from_slice(&bytes).map_err(|e| Box::new(error(StatusCode::BAD_REQUEST, &format!("Not the JSON expected: {e}"))))
@@ -308,16 +322,36 @@ async fn session_route(
             close(served).await;
             full(StatusCode::OK, json!({"closed": id}))
         }
-        (&Method::POST, ["messages"]) => {
+        (&Method::POST, ["messages"]) => match read_json_up_to::<Message>(req, MAX_MESSAGE_BODY).await {
+            Ok(m) => send(served, m).await,
+            Err(r) => *r,
+        },
+        (&Method::POST, ["settings"]) => match read_json(req).await {
+            Ok(asked) => controls::settings(served, asked),
+            Err(r) => *r,
+        },
+        (&Method::POST, ["compact"]) => {
             #[derive(Deserialize)]
-            struct Message {
-                text: String,
+            struct Compact {
+                focus: Option<String>,
             }
-            match read_json::<Message>(req).await {
-                Ok(m) => send(served, m.text),
+            match read_json::<Compact>(req).await {
+                Ok(c) => controls::compact(served, c.focus),
                 Err(r) => *r,
             }
         }
+        (&Method::GET, ["undo"]) => controls::undo_plan(served).await,
+        (&Method::POST, ["undo"]) => {
+            #[derive(Deserialize)]
+            struct Undo {
+                id: String,
+            }
+            match read_json::<Undo>(req).await {
+                Ok(u) => controls::undo(served, &u.id).await,
+                Err(r) => *r,
+            }
+        }
+        (&Method::GET, ["usage"]) => controls::usage(served),
         (&Method::POST, ["interrupt"]) => {
             // What the turn asked is withdrawn with it (`live::Withdraw`); a background subagent's question stays.
             served.session.interrupt();
@@ -388,6 +422,7 @@ fn info(served: &Served) -> Value {
         "provider": provider,
         "model": model,
         "mode": served.session.mode().as_str(),
+        "thinking": served.session.thinking(),
         "subagents": subagents(served),
     })
 }
@@ -454,6 +489,10 @@ async fn saved(server: &Server, cwd: Option<&String>) -> Response<Body> {
     full(StatusCode::OK, json!({"cwd": dir, "sessions": list}))
 }
 
+fn no_mode(name: &str) -> Response<Body> {
+    error(StatusCode::BAD_REQUEST, &format!("No mode named \"{}\" (default or plan).", printable(name)))
+}
+
 async fn create(server: &Arc<Server>, body: CreateBody) -> Response<Body> {
     let cwd = match project_dir(server, body.cwd.as_ref()) {
         Ok(dir) => dir,
@@ -463,7 +502,7 @@ async fn create(server: &Arc<Server>, body: CreateBody) -> Response<Body> {
         None => marv_session::session::SessionMode::Default,
         Some((_, Some(mode))) => mode,
         Some((name, None)) => {
-            return error(StatusCode::BAD_REQUEST, &format!("No mode named \"{}\" (default or plan).", printable(name)));
+            return no_mode(name);
         }
     };
     let _one_at_a_time = server.creating.lock().await;
@@ -483,7 +522,7 @@ async fn create(server: &Arc<Server>, body: CreateBody) -> Response<Body> {
         return error(StatusCode::CONFLICT, &format!("Session {id} is live already: use its id."));
     }
     session.run_start_hooks();
-    let served = Arc::new(Served { session, live, cwd });
+    let served = Arc::new(Served { session, live, cwd, undo: Mutex::default() });
     tokio::spawn(watch_subagents(served.clone()));
     server.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(id, served.clone());
     full(StatusCode::CREATED, info(&served))
@@ -520,18 +559,85 @@ async fn build_session(
     builder.build().await.map_err(|e| format!("Couldn't create the session: {e}"))
 }
 
-/// Starts a turn on its own task; its events go to the session's log.
-fn send(served: &Arc<Served>, text: String) -> Response<Body> {
+/// `POST /sessions/{id}/messages`' body.
+#[derive(Deserialize)]
+struct Message {
+    text: String,
+    /// `{"data": "<base64>"}` each: checked and re-encoded like a paste in the TUI, and tainting like one.
+    #[serde(default)]
+    images: Vec<Image>,
+    /// What to do while a turn runs.
+    #[serde(default)]
+    when_busy: WhenBusy,
+}
+
+#[derive(Deserialize)]
+struct Image {
+    data: String,
+}
+
+#[derive(Deserialize, Default, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum WhenBusy {
+    /// 409.
+    #[default]
+    Reject,
+    /// The TUI's "send now": the running turn reads it at its next step.
+    Now,
+}
+
+fn read_images(images: &[Image]) -> Result<Vec<marv_core::ImagePart>, String> {
+    use base64::Engine as _;
+    if images.len() > MAX_IMAGES {
+        return Err(format!("At most {MAX_IMAGES} images go with a message."));
+    }
+    let read = |(n, image): (usize, &Image)| {
+        let name = format!("image {}", n + 1);
+        let bytes =
+            base64::engine::general_purpose::STANDARD.decode(&image.data).map_err(|_| format!("{name} isn't valid base64."))?;
+        marv_session::images::prepare(&bytes, &name)
+    };
+    images.iter().enumerate().map(read).collect()
+}
+
+/// Starts a turn on its own task; its events go to the session's log. While one runs, the message goes into it if the
+/// client asked for that.
+async fn send(served: &Arc<Served>, message: Message) -> Response<Body> {
+    use marv_session::session::SessionError;
+    const BUSY: &str = "A turn is running: wait for its result, interrupt it, or send \"when_busy\": \"now\".";
+    let Message { text, images, when_busy } = message;
+    // Decoding takes a moment: off the server's threads.
+    let images = match tokio::task::spawn_blocking(move || read_images(&images)).await {
+        Ok(Ok(images)) => images,
+        Ok(Err(why)) => return error(StatusCode::BAD_REQUEST, &why),
+        Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string()),
+    };
+    let attached = images.len();
     let before = served.session.usage().totals;
-    let mut turn = match served.session.send(&text, marv_session::SendOptions::default()) {
+    let mut turn = match served.session.send(&text, marv_session::SendOptions { images, ..Default::default() }) {
         Ok(turn) => turn,
-        Err(marv_session::session::SessionError::Busy) => {
-            return error(StatusCode::CONFLICT, "A turn is running: wait for its result, or interrupt it.");
+        Err(SessionError::Busy) if when_busy == WhenBusy::Now && attached > 0 => {
+            return error(StatusCode::CONFLICT, "A running turn takes text only: send the images once it has ended.");
         }
+        Err(SessionError::Busy) if when_busy == WhenBusy::Now => {
+            return match served.session.send_now(&text) {
+                Ok(()) => {
+                    served.live.publish(json!({"type": "user", "text": text, "now": true}));
+                    full(StatusCode::ACCEPTED, json!({"accepted": true, "now": true}))
+                }
+                // Not a turn (a compaction), or it has just ended.
+                Err(e) => error(StatusCode::CONFLICT, &e.to_string()),
+            };
+        }
+        Err(SessionError::Busy) => return error(StatusCode::CONFLICT, BUSY),
         Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string()),
     };
     // Every client sees what was sent, whichever one sent it.
-    served.live.publish(json!({"type": "user", "text": text}));
+    let mut sent = json!({"type": "user", "text": text});
+    if attached > 0 {
+        sent["images"] = attached.into();
+    }
+    served.live.publish(sent);
     let served = served.clone();
     tokio::spawn(async move {
         let mut collector = Collector::default();
