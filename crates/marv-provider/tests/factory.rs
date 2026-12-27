@@ -440,6 +440,69 @@ async fn a_custom_endpoints_models_come_from_the_config_or_its_list() {
     assert_eq!(server.requests().len(), 1);
 }
 
+/// A custom endpoint's window is read from its own list, so the session compacts before it fills. Every server names it
+/// its own way; a list that fails, or doesn't have the model, leaves it unknown.
+#[tokio::test]
+async fn a_custom_endpoints_window_comes_from_its_list() {
+    use marv_provider::endpoint::Wire;
+    let factory = |config| ConfigFactory {
+        config,
+        make: Arc::new(|c: &ProviderConfig, info| create_provider(c, info, None)),
+        load: Arc::new(|_, _| Box::pin(async { Err("never asked".to_string()) })),
+    };
+    for (entry, window) in [
+        (json!({"max_model_len": 32768}), Some(32768)),
+        (json!({"context_length": 128000, "max_model_len": 32768}), Some(32768)),
+        (json!({"meta": {"n_ctx": 8192, "n_ctx_train": 262144}}), Some(8192)),
+        (json!({"meta": {"n_ctx_train": 262144}}), None),
+        (json!({"max_context_length": 262144, "loaded_context_length": 16384}), Some(16384)),
+        (json!({"context_length": "n/a"}), None),
+        (json!({"context_length": 0}), None),
+    ] {
+        let mut listed = entry.clone();
+        listed["id"] = json!("acme-large");
+        let server =
+            FakeServer::start(move |_| Reply::json(200, json!({"data": [{"id": "other", "context_length": 5}, listed.clone()]})))
+                .await;
+        // A `models` list in the config names what /model shows; the window is still the server's to say.
+        let mut config = endpoint(format!("{}/v1", server.url()), Wire::OpenAiChat);
+        Arc::make_mut(config.endpoint.as_mut().unwrap()).models = vec!["acme-large".into()];
+        let found = factory(config).lookup().expect("asked").await;
+        assert_eq!(found.and_then(|m| m.context), window, "{entry}");
+        let request = server.last();
+        assert_eq!((request.path.as_str(), request.header("authorization")), ("/v1/models", Some("Bearer acme-key")));
+    }
+
+    let server = FakeServer::start(|_| Reply::text(404, "no list here")).await;
+    let config = endpoint(format!("{}/v1", server.url()), Wire::OpenAiChat);
+    assert_eq!(factory(config.clone()).lookup().unwrap().await, None);
+    // The config's own `contextLength` wins, and nothing is asked. A key that can't be read asks nothing either.
+    let asked = server.requests().len();
+    let mut set = config.clone();
+    Arc::make_mut(set.endpoint.as_mut().unwrap()).context_length = Some(65536);
+    assert_eq!(factory(set).lookup().unwrap().await.unwrap().context, Some(65536));
+    let mut broken = config;
+    Arc::make_mut(broken.endpoint.as_mut().unwrap()).problem = Some("no key".into());
+    assert!(factory(broken).lookup().is_none());
+    assert_eq!(server.requests().len(), asked);
+}
+
+/// A gateway that speaks the Messages API lists Claude models; what Anthropic charges isn't what the gateway does.
+#[tokio::test]
+async fn a_custom_anthropic_endpoints_window_comes_without_anthropics_prices() {
+    let server =
+        FakeServer::start(|_| Reply::json(200, json!({"data": [{"id": "claude-opus-5-6", "max_input_tokens": 200000}]}))).await;
+    let mut config = endpoint(format!("{}/v1", server.url()), marv_provider::endpoint::Wire::Anthropic);
+    config.model = "claude-opus-5-6".into();
+    let factory = ConfigFactory {
+        config,
+        make: Arc::new(|c: &ProviderConfig, info| create_provider(c, info, None)),
+        load: Arc::new(|_, _| Box::pin(async { Err("never asked".to_string()) })),
+    };
+    let info = factory.lookup().unwrap().await.unwrap();
+    assert_eq!((info.context, info.max_output, info.price_in), (Some(200_000), Some(128_000), None));
+}
+
 #[tokio::test]
 async fn a_custom_key_that_cant_be_read_sends_nothing() {
     let server = FakeServer::start(|_| Reply::json(200, json!({}))).await;

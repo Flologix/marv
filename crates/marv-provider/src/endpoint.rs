@@ -70,7 +70,8 @@ pub struct Endpoint {
     pub extra_body: Map<String, Value>,
     /// The config's model list; empty: read `GET /models`, else any id typed into `/model`.
     pub models: Vec<String>,
-    /// The context window, when Marv knows it (#278: the `-c` it started `llama-server` with); else the model list's.
+    /// The context window, when Marv knows it (#278: the `-c` it started `llama-server` with; the config's
+    /// `contextLength`); else the model list's ([`look_up`]).
     pub context_length: Option<u64>,
     /// #278: what each request waits for first (a local server loading its model).
     pub ready: Option<Ready>,
@@ -138,9 +139,29 @@ struct ModelList {
 #[derive(Deserialize)]
 struct ListedModel {
     id: String,
-    /// OpenRouter and LiteLLM say it; vLLM says `max_model_len`.
-    #[serde(default, alias = "max_model_len")]
-    context_length: Option<u64>,
+    /// The rest of the entry: each server names the window its own way ([`listed_window`]).
+    #[serde(flatten)]
+    rest: Map<String, Value>,
+}
+
+/// The window a list entry says the server runs the model at, the most specific name first: LM Studio's
+/// `loaded_context_length`, llama.cpp's `meta.n_ctx`, vLLM's `max_model_len`, then `context_length` (OpenRouter, LiteLLM)
+/// and LM Studio's `max_context_length`. Not llama.cpp's `n_ctx_train`: the server usually runs with less.
+fn listed_window(entry: &Map<String, Value>) -> Option<u64> {
+    let size = |v: Option<&Value>| v.and_then(Value::as_u64).filter(|n| *n > 0);
+    size(entry.get("loaded_context_length"))
+        .or_else(|| size(entry.get("meta").and_then(|m| m.get("n_ctx"))))
+        .or_else(|| size(entry.get("max_model_len")))
+        .or_else(|| size(entry.get("context_length")))
+        .or_else(|| size(entry.get("max_context_length")))
+}
+
+/// What the endpoint's own list says about `model`: its window and output limit. The config's `models` only names what
+/// `/model` shows, so the server is asked either way. `None`: no list, or the model isn't in it. No prices: a gateway in
+/// front of Claude doesn't charge what Anthropic does.
+pub async fn look_up(client: &reqwest::Client, endpoint: &Endpoint, model: &str) -> Option<ModelInfo> {
+    let found = fetch_models(client, endpoint).await.ok()?.into_iter().find(|m| m.id == model)?;
+    Some(ModelInfo { id: found.id, context: found.context, max_output: found.max_output, ..Default::default() })
 }
 
 /// The endpoint's models: the config's list, else its `GET /models` (OpenAI's shape), with its key and headers. An
@@ -149,6 +170,11 @@ pub async fn list_models(client: &reqwest::Client, endpoint: &Endpoint) -> Resul
     if !endpoint.models.is_empty() {
         return Ok(endpoint.models.iter().map(|id| ModelInfo { id: id.clone(), ..Default::default() }).collect());
     }
+    fetch_models(client, endpoint).await
+}
+
+/// The endpoint's `GET /models`, whatever the config lists.
+async fn fetch_models(client: &reqwest::Client, endpoint: &Endpoint) -> Result<Vec<ModelInfo>, String> {
     if endpoint.wire == Wire::Anthropic {
         return crate::anthropic::list_models(client, &endpoint.base_url, endpoint.api_key.as_deref(), &endpoint.headers).await;
     }
@@ -165,7 +191,7 @@ pub async fn list_models(client: &reqwest::Client, endpoint: &Endpoint) -> Resul
         return Err(format!("{url} returned {}", response.status().as_u16()));
     }
     let list: ModelList = response.json().await.map_err(|e| format!("{url}: {e}"))?;
-    Ok(list.data.into_iter().map(|m| ModelInfo { id: m.id, context: m.context_length, ..Default::default() }).collect())
+    Ok(list.data.into_iter().map(|m| ModelInfo { context: listed_window(&m.rest), id: m.id, ..Default::default() }).collect())
 }
 
 #[cfg(test)]

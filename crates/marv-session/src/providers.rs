@@ -44,6 +44,8 @@ pub struct CustomProvider {
     pub headers: Vec<(String, String)>,
     pub extra_body: Map<String, Value>,
     pub models: Vec<String>,
+    /// The context window; `None`: what the endpoint's model list says.
+    pub context_length: Option<u64>,
 }
 
 /// Whether `name` can name a custom provider: letters, digits, `.`, `_` and `-`, and not a built-in provider's id.
@@ -79,7 +81,7 @@ pub fn parse(raw: &Value) -> Result<BTreeMap<String, CustomProvider>, Vec<String
             problems.push(format!("{at}: expected an object with \"baseUrl\""));
             continue;
         };
-        const KEYS: &[&str] = &["baseUrl", "wire", "key", "headers", "extraBody", "models"];
+        const KEYS: &[&str] = &["baseUrl", "wire", "key", "headers", "extraBody", "models", "contextLength"];
         for key in entry.keys().filter(|k| !KEYS.contains(&k.as_str())) {
             problems.push(format!("{at}: unknown key \"{key}\" (only {})", KEYS.join(", ")));
         }
@@ -139,7 +141,17 @@ pub fn parse(raw: &Value) -> Result<BTreeMap<String, CustomProvider>, Vec<String
                 Vec::new()
             }
         };
-        out.insert(name.clone(), CustomProvider { base_url, wire, key, headers, extra_body, models });
+        let context_length = match entry.get("contextLength") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let tokens = v.as_u64().filter(|n| *n > 0);
+                if tokens.is_none() {
+                    problems.push(format!("{at}.contextLength: expected a number of tokens"));
+                }
+                tokens
+            }
+        };
+        out.insert(name.clone(), CustomProvider { base_url, wire, key, headers, extra_body, models, context_length });
     }
     if problems.is_empty() { Ok(out) } else { Err(problems) }
 }
@@ -162,6 +174,9 @@ pub fn to_value(providers: &BTreeMap<String, CustomProvider>) -> Value {
         }
         if !p.models.is_empty() {
             entry.insert("models".into(), Value::from(p.models.clone()));
+        }
+        if let Some(tokens) = p.context_length {
+            entry.insert("contextLength".into(), Value::from(tokens));
         }
         (name.clone(), Value::Object(entry))
     });
@@ -251,7 +266,7 @@ pub fn endpoint_with(name: &str, provider: &CustomProvider, env: &Env, run: &Run
         headers: provider.headers.clone(),
         extra_body: provider.extra_body.clone(),
         models: provider.models.clone(),
-        context_length: None,
+        context_length: provider.context_length,
         ready: None,
     }
 }
@@ -266,7 +281,8 @@ mod tests {
             "baseUrl": "https://llm.acme.internal/v1/",
             "key": "env:ACME_LLM_KEY",
             "headers": {"X-Team": "platform"},
-            "extraBody": {"service_tier": "priority"}
+            "extraBody": {"service_tier": "priority"},
+            "contextLength": 65536
         }})
     }
 
@@ -277,6 +293,8 @@ mod tests {
         assert_eq!(acme.base_url, "https://llm.acme.internal/v1");
         assert_eq!(acme.wire, Wire::OpenAiChat);
         assert_eq!(acme.headers, [("X-Team".to_string(), "platform".to_string())]);
+        assert_eq!(acme.context_length, Some(65536));
+        assert_eq!(endpoint_with("acme-gateway", acme, &Env::new(), &|_| Err("no".into())).context_length, Some(65536));
         assert_eq!(parse(&to_value(&providers)).unwrap(), providers);
     }
 
@@ -291,6 +309,9 @@ mod tests {
         assert!(err(json!({"g": {"baseUrl": "https://x", "headers": {"X-A": "a\r\nX-B: b"}}})).contains("headers.X-A"));
         assert!(err(json!({"g": {"baseUrl": "https://x", "key": "env:"}})).contains("providers.g.key"));
         assert!(err(json!({"g": {"baseUrl": "https://x", "models": ["", "m"]}})).contains("providers.g.models"));
+        for bad in [json!(0), json!(-1), json!("32k")] {
+            assert!(err(json!({"g": {"baseUrl": "https://x", "contextLength": bad}})).contains("providers.g.contextLength"));
+        }
         assert!(err(json!(["g"])).contains("providers: expected an object"));
     }
 
