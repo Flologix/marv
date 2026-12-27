@@ -19,6 +19,8 @@
 //!   usually needs, but no lookaround and no backreferences. The schema keeps Marv's words ("JavaScript syntax"),
 //!   so the requests match Marv's (the oracle, #11); the error for a pattern that uses them says so instead, and the
 //!   model rewrites it.
+//! - marv-rs: a CRLF line ends before its `\r`, for `$` and as shown ([`line_matcher`]); a pattern with a `\n` is an
+//!   error, since no match spans two lines.
 //! - marv-rs (#61): a `path` may also name one of the session's saved tool outputs, the one place outside the project
 //!   (`files::resolve_readable`), searched whatever its size; matches show its absolute path.
 
@@ -26,7 +28,8 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use grep_regex::RegexMatcherBuilder;
+use grep_matcher::LineTerminator;
+use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{Searcher, SearcherBuilder, sinks};
 
 use crate::files::{
@@ -120,10 +123,7 @@ impl Tool for Grep {
     }
 
     async fn run(&self, input: &GrepInput, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
-        let matcher = RegexMatcherBuilder::new()
-            .case_insensitive(input.ignore_case.unwrap_or(false))
-            .build(&input.pattern)
-            .map_err(|e| ToolError(invalid_regex(&e.to_string())))?;
+        let (matcher, line_end) = line_matcher(&input.pattern, input.ignore_case.unwrap_or(false))?;
         let path = input.path.as_deref().unwrap_or(".");
         // The project, or a cut tool output saved whole (#61).
         let target = resolve_readable(ctx, path)?;
@@ -173,7 +173,7 @@ impl Tool for Grep {
         };
         let root = ctx.root.clone();
         let cancel = ctx.cancel.clone();
-        let found = tokio::task::spawn_blocking(move || search(&root, &files, &matcher, max_bytes, &cancel))
+        let found = tokio::task::spawn_blocking(move || search(&root, &files, &matcher, line_end, max_bytes, &cancel))
             .await
             .map_err(|e| ToolError(format!("The search failed: {e}")))?;
 
@@ -207,6 +207,21 @@ impl Tool for Grep {
     }
 }
 
+/// The pattern as ripgrep's `--crlf` reads it, and the line end the searcher is to use with it: `$` matches before
+/// `\r\n` as before `\n`, or `;$` finds nothing in a file from Windows. A `\r` can't be matched that way (it's part of
+/// the line end), so a pattern that asks for one is matched against lines that keep theirs.
+fn line_matcher(pattern: &str, ignore_case: bool) -> Result<(RegexMatcher, LineTerminator), ToolError> {
+    let mut builder = RegexMatcherBuilder::new();
+    builder.case_insensitive(ignore_case).multi_line(true).crlf(true);
+    let mut line_end = LineTerminator::crlf();
+    let mut matcher = builder.build(pattern);
+    if matcher.as_ref().is_err_and(|e| e.to_string().contains("\"\\r\" is not allowed")) {
+        line_end = LineTerminator::byte(b'\n');
+        matcher = builder.crlf(false).line_terminator(Some(b'\n')).build(pattern);
+    }
+    Ok((matcher.map_err(|e| ToolError(invalid_regex(&e.to_string())))?, line_end))
+}
+
 /// What the scan found: the first [`MAX_MATCHES`] lines, and how many matches in how many files in all.
 #[derive(Debug, Default)]
 struct Found {
@@ -222,11 +237,12 @@ struct Found {
 fn search(
     root: &std::path::Path,
     files: &[String],
-    matcher: &grep_regex::RegexMatcher,
+    matcher: &RegexMatcher,
+    line_end: LineTerminator,
     max_bytes: u64,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Found {
-    let mut searcher: Searcher = SearcherBuilder::new().line_number(true).build();
+    let mut searcher: Searcher = SearcherBuilder::new().line_number(true).line_terminator(line_end).build();
     let mut found = Found::default();
     for file in files {
         if cancel.is_cancelled() {
@@ -249,7 +265,7 @@ fn search(
         let sink = sinks::Lossy(|line_number, line| {
             found.count += 1;
             if found.lines.len() < MAX_MATCHES {
-                let line = line.strip_suffix('\n').unwrap_or(line);
+                let line = line.strip_suffix('\n').map_or(line, |line| line.strip_suffix('\r').unwrap_or(line));
                 found.lines.push(format!("{file}:{line_number}:{}", shown_line(line, matcher)));
             }
             Ok(true)
@@ -264,7 +280,7 @@ fn search(
 
 /// A matching line as shown: whole up to [`MAX_LINE_CHARS`]; past that its start, or, when the match lies beyond the
 /// start, the [`MAX_LINE_CHARS`] around it (a third before), marked with `…` and where it starts.
-fn shown_line(line: &str, matcher: &grep_regex::RegexMatcher) -> String {
+fn shown_line(line: &str, matcher: &RegexMatcher) -> String {
     use grep_matcher::Matcher;
     let start: String = line.chars().take(MAX_LINE_CHARS).collect();
     if start.len() == line.len() {
@@ -284,6 +300,8 @@ fn shown_line(line: &str, matcher: &grep_regex::RegexMatcher) -> String {
 fn invalid_regex(err: &str) -> String {
     let hint = if err.contains("look-around") || err.contains("backreference") {
         " Lookaround ((?=…), (?!…), (?<=…), (?<!…)) and backreferences (\\1) aren't supported: rewrite the pattern without them."
+    } else if err.contains("\"\\n\" is not allowed") {
+        " The search goes line by line, so no match spans two lines: search for one line's part, and use $ for a line's end."
     } else {
         ""
     };
@@ -350,6 +368,10 @@ mod tests {
         // JavaScript-only syntax says what to do instead.
         let lookahead = run(&root, json!({"pattern": "greet(?=\\()"})).await.result;
         assert!(lookahead.is_error && lookahead.output.contains("Lookaround"), "{}", lookahead.output);
+        // It could never match, so "No matches." said nothing about the code.
+        let two_lines = run(&root, json!({"pattern": "world.*\\n}"})).await.result;
+        assert!(two_lines.is_error && two_lines.output.contains("line by line"), "{}", two_lines.output);
+        assert!(!run(&root, json!({"pattern": "greet[^\\n]*"})).await.result.is_error);
     }
 
     #[tokio::test]
@@ -368,6 +390,28 @@ mod tests {
         assert_eq!(out.output.lines().filter(|l| l.contains(":hit")).count(), 100);
         let long = run(&root, json!({"pattern": "hit", "path": "long.txt"})).await.result;
         assert_eq!(long.output.chars().count(), "long.txt:1:".len() + MAX_LINE_CHARS);
+    }
+
+    /// `$` didn't match before a CRLF line's `\r`, so `;$` found nothing in a file from Windows.
+    #[tokio::test]
+    async fn a_crlf_files_lines_end_before_the_carriage_return() {
+        let root = TempDir::new("grep-crlf");
+        root.write("crlf.ts", "import a;\r\n\r\nlet b = {\r\n");
+        root.write("mixed.ts", "one;\r\ntwo;\nthree\rfour;\n");
+        root.write("lf.ts", "import a;\n\nlet b = {\n");
+        let search = async |pattern: &str, path: &str| run(&root, json!({"pattern": pattern, "path": path})).await.result.output;
+        assert_eq!(search(";$", "crlf.ts").await, "crlf.ts:1:import a;");
+        assert_eq!(search(r"^import .*$", "crlf.ts").await, "crlf.ts:1:import a;");
+        assert_eq!(search("^$", "crlf.ts").await, "crlf.ts:2:");
+        assert_eq!(search(";$", "mixed.ts").await, "mixed.ts:1:one;\nmixed.ts:2:two;\nmixed.ts:3:three\rfour;");
+        assert_eq!(search(";$", "lf.ts").await, "lf.ts:1:import a;");
+        assert_eq!(search("^$", "lf.ts").await, "lf.ts:2:");
+        // A search for the carriage return itself still finds the CRLF lines.
+        assert_eq!(search(r"\r", "crlf.ts").await.lines().count(), 3);
+        assert_eq!(search(r";\r$", "crlf.ts").await, "crlf.ts:1:import a;");
+        assert_eq!(search(r"\r", "lf.ts").await, "No matches.");
+        assert_eq!(search(r"^[^\r\n;]+;$", "crlf.ts").await, "crlf.ts:1:import a;");
+        assert!(search(r";\r\n", "crlf.ts").await.contains("line by line"));
     }
 
     #[tokio::test]
