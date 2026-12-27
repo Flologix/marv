@@ -33,6 +33,7 @@ use crate::files::{
 };
 use crate::glob::glob_matcher;
 use crate::repair::repair_path_field;
+use crate::schema_repair::Alias;
 use crate::types::{Repaired, Tool, ToolContext, ToolError, ToolOutput};
 
 pub const MAX_MATCHES: usize = 100;
@@ -85,6 +86,19 @@ impl Tool for Grep {
             "required": ["pattern"],
             "additionalProperties": false
         })
+    }
+    fn aliases(&self) -> &'static [Alias] {
+        &[
+            Alias::Field("query", "pattern"),
+            Alias::Field("regex", "pattern"),
+            Alias::Field("include", "glob"),
+            Alias::Field("file_pattern", "glob"),
+            Alias::Field("case_insensitive", "ignoreCase"),
+            Alias::Field("-i", "ignoreCase"),
+            Alias::Field("file_path", "path"),
+            Alias::Field("directory", "path"),
+            Alias::Field("dir", "path"),
+        ]
     }
     fn kind(&self) -> marv_core::ToolKind {
         marv_core::ToolKind::Read

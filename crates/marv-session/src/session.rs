@@ -3690,7 +3690,7 @@ impl MarvSession {
                         if !runs.get(&call.id).is_some_and(|(_, worked)| *worked) {
                             continue;
                         }
-                        let args: serde_json::Value = serde_json::from_str(&call.arguments).unwrap_or_default();
+                        let args = marv_tools::arguments_as_read(call, marv_tools::builtin_tools()).unwrap_or_default();
                         let Some(path) = args.get("path").and_then(serde_json::Value::as_str) else { continue };
                         let (path, _) = marv_tools::repair::repair_project_path(&root, path);
                         let abs = marv_sandbox::paths::normalize(&root.join(&path));

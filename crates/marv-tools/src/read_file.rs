@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 use crate::documents::{self, Extracted, Kind};
 use crate::files::{is_directory, looks_binary, project_path, require_regular_file, resolve_readable, with_saved_source};
 use crate::repair::repair_path_field;
+use crate::schema_repair::Alias;
 use crate::types::{Repaired, Tool, ToolContext, ToolError, ToolOutput};
 
 pub const DEFAULT_LIMIT: usize = 400;
@@ -162,6 +163,16 @@ impl Tool for ReadFile {
             documents::parse_pages(&pages.text()).map_err(|e| format!("pages: {e}"))?;
         }
         Ok(())
+    }
+    fn aliases(&self) -> &'static [Alias] {
+        &[
+            Alias::Field("file_path", "path"),
+            Alias::Field("filepath", "path"),
+            Alias::Field("filename", "path"),
+            Alias::Field("file", "path"),
+            Alias::Field("start_line", "offset"),
+            Alias::LastLine("end_line"),
+        ]
     }
     fn kind(&self) -> marv_core::ToolKind {
         marv_core::ToolKind::Read

@@ -197,7 +197,7 @@ impl SessionToolRunner {
         let Some(hooks) = self.hooks.as_ref().filter(|h| h.has(HookEvent::PreToolUse, Some(&call.name))) else {
             return Ok(marv_tools::HookPermission::None);
         };
-        let input = fields([("tool_name", call.name.clone().into()), ("tool_input", tool_input(&call.arguments))]);
+        let input = fields([("tool_name", call.name.clone().into()), ("tool_input", tool_input(call, &self.tools()))]);
         let outcome = hooks.run(HookEvent::PreToolUse, Some(&call.name), input, cancel).await;
         hooks.tell(&outcome.notes);
         // `ask_user` and `exit_plan` put their question to the person themselves: an approval in front of it (ask), or
@@ -229,7 +229,7 @@ impl SessionToolRunner {
         let response = serde_json::json!({"output": run.result.output, "is_error": run.result.is_error});
         let input = fields([
             ("tool_name", call.name.clone().into()),
-            ("tool_input", tool_input(&call.arguments)),
+            ("tool_input", tool_input(call, &self.tools())),
             ("tool_response", response),
         ]);
         let outcome = hooks.run(HookEvent::PostToolUse, Some(&call.name), input, cancel).await;
@@ -254,7 +254,7 @@ impl SessionToolRunner {
         {
             return None;
         }
-        let args: serde_json::Value = serde_json::from_str(&call.arguments).ok()?;
+        let args = marv_tools::arguments_as_read(call, &self.tools())?;
         let path = args.get("path")?.as_str()?;
         let (path, _) = marv_tools::repair::repair_project_path(&self.ctx.root, path);
         let touched = marv_sandbox::resolve_in_project(&self.ctx.root, &path, &self.ctx.home).ok()?;

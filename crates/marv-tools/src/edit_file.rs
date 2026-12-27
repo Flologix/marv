@@ -32,6 +32,7 @@ use crate::file_lock::with_file_lock;
 use crate::files::{is_directory, project_path, refuse_git_in, require_regular_file, resolve_in_project, touches_git};
 use crate::read_file::numbered_line;
 use crate::repair::repair_path_field;
+use crate::schema_repair::Alias;
 use crate::syntax::{broken_by, syntax_note};
 use crate::types::{Preview, Repaired, Scope, Tool, ToolContext, ToolError, ToolOutput};
 
@@ -181,6 +182,20 @@ impl Tool for EditFile {
             "required": ["path", "old_string", "new_string"],
             "additionalProperties": false
         })
+    }
+    fn aliases(&self) -> &'static [Alias] {
+        &[
+            Alias::Field("file_path", "path"),
+            Alias::Field("filepath", "path"),
+            Alias::Field("filename", "path"),
+            Alias::Field("file", "path"),
+            Alias::Field("old_str", "old_string"),
+            Alias::Field("old_text", "old_string"),
+            Alias::Field("search", "old_string"),
+            Alias::Field("new_str", "new_string"),
+            Alias::Field("new_text", "new_string"),
+            Alias::Field("replace", "new_string"),
+        ]
     }
     fn kind(&self) -> marv_core::ToolKind {
         marv_core::ToolKind::Write

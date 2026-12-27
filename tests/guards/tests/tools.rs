@@ -224,6 +224,9 @@ impl marv_tools::DynTool for Probe {
     fn repair_mode(&self) -> marv_tools::RepairMode {
         self.0.repair_mode()
     }
+    fn aliases(&self) -> &'static [marv_tools::schema_repair::Alias] {
+        self.0.aliases()
+    }
     fn egress_url(&self, input: Input<'_>) -> Option<String> {
         self.0.egress_url(input)
     }

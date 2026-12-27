@@ -25,6 +25,7 @@ use crate::edit_match::{line_ending, with_line_ending};
 use crate::file_lock::with_file_lock;
 use crate::files::{is_directory, project_path, refuse_git_in, require_regular_file, resolve_in_project, touches_git};
 use crate::repair::repair_path_field;
+use crate::schema_repair::Alias;
 use crate::syntax::{broken_by, syntax_note};
 use crate::types::{Preview, Repaired, Scope, Tool, ToolContext, ToolError, ToolOutput};
 
@@ -133,6 +134,17 @@ impl Tool for WriteFile {
             "required": ["path", "content"],
             "additionalProperties": false
         })
+    }
+    fn aliases(&self) -> &'static [Alias] {
+        &[
+            Alias::Field("file_path", "path"),
+            Alias::Field("filepath", "path"),
+            Alias::Field("filename", "path"),
+            Alias::Field("file", "path"),
+            Alias::Field("contents", "content"),
+            Alias::Field("file_text", "content"),
+            Alias::Field("text", "content"),
+        ]
     }
     fn kind(&self) -> marv_core::ToolKind {
         marv_core::ToolKind::Write

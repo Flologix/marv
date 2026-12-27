@@ -42,7 +42,7 @@ use serde_json::Value;
 
 use crate::floor::{Floor, approval_floor, asked_every_time};
 use crate::repair::{repair_json_args, with_note};
-use crate::schema_repair::{RepairMode, repair_args, repair_note};
+use crate::schema_repair::{RepairMode, rename_fields, repair_args, repair_note};
 use crate::types::{Approval, ApprovalRequest, Decision, DynTool, HookPermission, ToolContext, ToolOutput};
 
 /// A tool as the registry holds it.
@@ -197,9 +197,31 @@ fn short_label(label: String, ctx: &ToolContext) -> String {
     label
 }
 
-/// `raw` repaired against `tool`'s schema (#65), and the repairs' `Marv:` note. The value to parse, never the call's
+/// The call's arguments with every field under the name its tool reads it by ([`crate::schema_repair::Alias`]), and
+/// raw control characters in its strings escaped, as `run_tool` reads them. For whoever looks at a call's fields beside
+/// `run_tool`: a preToolUse hook that checks `command` must see it when the model sent `cmd`, which runs. None: not
+/// JSON. A tool not in `available` has no other names.
+pub fn arguments_as_read(call: &ToolCall, available: &[ToolRef]) -> Option<Value> {
+    let args = if call.arguments.trim().is_empty() { "{}" } else { call.arguments.as_str() };
+    let raw = serde_json::from_str(args).ok().or_else(|| repair_json_args(args).map(|r| r.value))?;
+    Some(match available.iter().find(|t| t.name() == call.name) {
+        Some(tool) => renamed(tool.as_ref(), raw).0,
+        None => raw,
+    })
+}
+
+/// [`rename_fields`] with `tool`'s own table. Reads aren't strict (a field left out changes how much is read, and the
+/// note says so); everything else is.
+fn renamed(tool: &dyn DynTool, raw: Value) -> (Value, Vec<String>) {
+    if tool.repair_mode() != RepairMode::Builtin || tool.aliases().is_empty() {
+        return (raw, Vec::new());
+    }
+    rename_fields(&tool.spec().parameters, raw, tool.aliases(), tool.kind() != ToolKind::Read)
+}
+
+/// `raw` repaired against `tool`'s schema (#65), and what was repaired (`repair_note` words it). The value to parse, never the call's
 /// stored arguments: `ToolCall::arguments` stays as the model sent it (prompt cache).
-pub fn schema_repaired(tool: &dyn DynTool, raw: Value) -> (Value, Option<String>) {
+pub fn schema_repaired(tool: &dyn DynTool, raw: Value) -> (Value, Vec<String>) {
     // #265: an optional field sent as "" is one the model was made to fill, not a value. Left out silently, before
     // the parse: what the API forced on the model isn't its mistake.
     let raw = if tool.repair_mode() == RepairMode::Builtin {
@@ -210,10 +232,15 @@ pub fn schema_repaired(tool: &dyn DynTool, raw: Value) -> (Value, Option<String>
     // What a built-in tool already accepts isn't a mistake, even where it strays from the schema (`null` for an
     // `Option` field): a note there would be noise. An MCP tool's input is any object, so its parse can't tell.
     if tool.repair_mode() == RepairMode::Builtin && tool.parse(raw.clone()).is_ok() {
-        return (raw, None);
+        return (raw, Vec::new());
     }
-    let (value, fixes) = repair_args(&tool.spec().parameters, raw, tool.repair_mode());
-    (value, repair_note(&fixes))
+    let (raw, mut fixes) = renamed(tool, raw);
+    if !fixes.is_empty() && tool.parse(raw.clone()).is_ok() {
+        return (raw, fixes);
+    }
+    let (value, repairs) = repair_args(&tool.spec().parameters, raw, tool.repair_mode());
+    fixes.extend(repairs);
+    (value, fixes)
 }
 
 /// The scope-key prefix of a file change in one visible two-level folder of the home (`files:home:Projects/shop`),
@@ -310,11 +337,13 @@ pub async fn run_tool(call: &ToolCall, ctx: &ToolContext, available: &[ToolRef])
         };
         // Generic schema mistakes (a number as a string, another harness's field), then the tool's own repair of what
         // it can read with certainty, before validation. Both repair this value: `call` is never touched (prompt cache).
-        let (raw, schema_note) = schema_repaired(tool.as_ref(), raw);
+        let (raw, fixes) = schema_repaired(tool.as_ref(), raw);
         let (input_value, tool_note) = match tool.repair(&raw, ctx) {
             Some(repaired) => (repaired.input, repaired.note),
             None => (raw, None),
         };
+        let parsed = tool.parse(input_value);
+        let schema_note = repair_note(&fixes, parsed.is_ok());
         let note = [name_note, json_note, schema_note, tool_note].into_iter().flatten().collect::<Vec<_>>().join("\n\n");
         let note = (!note.is_empty()).then_some(note);
         let noted = |mut outcome: ToolOutcome| {
@@ -322,7 +351,7 @@ pub async fn run_tool(call: &ToolCall, ctx: &ToolContext, available: &[ToolRef])
             outcome
         };
 
-        let input = match tool.parse(input_value) {
+        let input = match parsed {
             Ok(input) => input,
             Err(err) => {
                 // #267: a validation failure, marked so the loop can refuse the identical call next time.
@@ -1264,11 +1293,58 @@ mod tests {
             for field in tool.spec().parameters["properties"].as_object().unwrap().keys() {
                 padded.entry(field.clone()).or_insert(json!(""));
             }
-            let (repaired, note) = schema_repaired(tool.as_ref(), Value::Object(padded));
+            let (repaired, fixes) = schema_repaired(tool.as_ref(), Value::Object(padded));
             assert_eq!(repaired, minimal, "{name}");
-            assert_eq!(note, None, "{name}");
+            assert!(fixes.is_empty(), "{name}: {fixes:?}");
             assert!(tool.parse(repaired).is_ok(), "{name}");
         }
+    }
+
+    /// The names other coding agents have for these fields: read as ours, with a note, and the call left as sent.
+    #[tokio::test]
+    async fn other_agents_field_names_are_read_as_ours() {
+        use serde_json::json;
+        let root = crate::test_support::project("aliases");
+        root.write("long.txt", (1..=900).map(|n| format!("line {n}\n")).collect::<String>());
+        let ctx = ToolContext::new(root.path());
+        let run = |name: &str, args: Value| {
+            let call = ToolCall { id: "c".into(), name: name.into(), arguments: args.to_string() };
+            let ctx = ctx.clone();
+            async move { run_tool(&call, &ctx, builtin_tools()).await.result }
+        };
+        let out = run("read_file", json!({"file_path": "long.txt", "start_line": 800, "end_line": 850})).await;
+        assert!(out.output.starts_with("  800→line 800\n") && out.output.contains("lines 800-850 of 900"), "{}", out.output);
+        assert!(out.output.contains("\"file_path\" was read as \"path\""), "{}", out.output);
+        let out = run("grep", json!({"pattern": "greet", "include": "*.nothing"})).await;
+        assert!(!out.output.contains("greet.ts"), "searched past the filter: {}", out.output);
+        // Every table names real fields, and never one the schema has.
+        for tool in builtin_tools() {
+            let spec = tool.spec();
+            let properties = spec.parameters["properties"].as_object().unwrap();
+            for alias in tool.aliases() {
+                let (theirs, ours) = match alias {
+                    crate::schema_repair::Alias::Field(theirs, ours) => (theirs, *ours),
+                    crate::schema_repair::Alias::LastLine(theirs) => (theirs, "limit"),
+                };
+                assert!(properties.contains_key(ours) && !properties.contains_key(*theirs), "{} {theirs}", tool.name());
+            }
+        }
+        // Still not a call: the note doesn't say it was repaired.
+        let out = run("read_file", json!({"filepaths": "long.txt"})).await;
+        assert!(out.is_error && out.output.contains("Marv: the call wasn't run."), "{}", out.output);
+        // A write with a field nobody knows isn't guessed at: `mode: "append"` left out would replace the file.
+        let args = json!({"file_path": "long.txt", "content": "x", "mode": "append"});
+        let out = run("write_file", args).await;
+        assert!(out.is_error && out.output.contains("missing field `path`"), "{}", out.output);
+        let tool = |name: &str| builtin_tools().iter().find(|t| t.name() == name).unwrap().clone();
+        let edit = json!({"file_path": "a", "old_str": "b", "new_str": "c"});
+        assert_eq!(
+            schema_repaired(tool("edit_file").as_ref(), edit).0,
+            json!({"path": "a", "old_string": "b", "new_string": "c"})
+        );
+        assert_eq!(schema_repaired(tool("bash").as_ref(), json!({"cmd": "ls"})).0, json!({"command": "ls"}));
+        let cwd = json!({"cmd": "rm -rf build", "cwd": "sub"});
+        assert!(tool("bash").parse(schema_repaired(tool("bash").as_ref(), cwd).0).is_err());
     }
 
     #[tokio::test]

@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 use crate::files::{files_under, git_env_for, is_directory, project_path, resolve_in_project, root_of, shown_under};
 use crate::repair::repair_path_field;
+use crate::schema_repair::Alias;
 use crate::types::{Repaired, Tool, ToolContext, ToolError, ToolOutput};
 
 pub const MAX_RESULTS: usize = 200;
@@ -48,6 +49,9 @@ impl Tool for Glob {
             "required": ["pattern"],
             "additionalProperties": false
         })
+    }
+    fn aliases(&self) -> &'static [Alias] {
+        &[Alias::Field("directory", "path"), Alias::Field("dir", "path")]
     }
     fn kind(&self) -> marv_core::ToolKind {
         marv_core::ToolKind::Read

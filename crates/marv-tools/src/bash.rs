@@ -65,6 +65,7 @@ use marv_sandbox::protected::{ProtectedRule, created_note, nested_git_dirs, prot
 use crate::github::redact::{redact, redacted_note};
 use crate::output::{cut_for_call, cut_for_model};
 use crate::repair::repair_timeout_field;
+use crate::schema_repair::Alias;
 use crate::types::{Door, Preview, Repaired, Scope, Tool, ToolContext, ToolError, ToolOutput};
 
 pub const DEFAULT_TIMEOUT_S: u64 = 120;
@@ -853,6 +854,9 @@ impl Tool for Bash {
             "required": ["command"],
             "additionalProperties": false
         })
+    }
+    fn aliases(&self) -> &'static [Alias] {
+        &[Alias::Field("cmd", "command"), Alias::Field("script", "command")]
     }
     fn kind(&self) -> marv_core::ToolKind {
         marv_core::ToolKind::Execute

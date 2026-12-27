@@ -45,7 +45,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::schema_repair::RepairMode;
+use crate::schema_repair::{Alias, RepairMode};
 
 /// An expected failure (bad path, missing file); its message goes to the model as is.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -921,6 +921,11 @@ pub trait Tool: Send + Sync + 'static {
     fn repair_mode(&self) -> RepairMode {
         RepairMode::Builtin
     }
+    /// marv-rs: other agents' names for this tool's fields, read as ours (`schema_repair::rename_fields`). Not in the
+    /// schema the model sees. Default: none.
+    fn aliases(&self) -> &'static [Alias] {
+        &[]
+    }
     /// marv-rs: the URL this call reaches (web_fetch), as `TaintState`'s prefixes are matched against. In a tainted
     /// session a URL under a prefix the user approved runs without asking, and "always" approves the URL's prefix.
     fn egress_url(&self, _input: &Self::Input) -> Option<String> {
@@ -991,6 +996,7 @@ pub trait DynTool: Send + Sync {
     fn protected_target(&self, input: In<'_>, ctx: &ToolContext) -> Option<ProtectedRule>;
     fn repair(&self, raw: &Value, ctx: &ToolContext) -> Option<Repaired>;
     fn repair_mode(&self) -> RepairMode;
+    fn aliases(&self) -> &'static [Alias];
     fn egress_url(&self, input: In<'_>) -> Option<String>;
     fn door(&self, input: In<'_>, ctx: &ToolContext) -> Option<Door>;
     fn once(&self, input: In<'_>, ctx: &ToolContext) -> bool;
@@ -1068,6 +1074,9 @@ impl<T: Tool> DynTool for T {
     }
     fn repair_mode(&self) -> RepairMode {
         Tool::repair_mode(self)
+    }
+    fn aliases(&self) -> &'static [Alias] {
+        Tool::aliases(self)
     }
     fn egress_url(&self, input: In<'_>) -> Option<String> {
         Tool::egress_url(self, typed::<T>(input))
