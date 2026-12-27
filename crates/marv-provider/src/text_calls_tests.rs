@@ -386,3 +386,10 @@ fn a_copy_of_a_written_file_or_a_tools_description_is_text() {
         assert_eq!(said(&Arc::new(offer), "", &[markup], true), (markup.to_string(), vec![]));
     }
 }
+
+#[test]
+fn a_name_with_spaces_around_it_is_the_tools() {
+    for reply in [r#"<tool_call>{"name": " ls ", "arguments": {}}</tool_call>"#, r#"{"name": "ls\n", "arguments": {}}"#] {
+        assert_eq!(every_way(&offer(), reply).1, owned(&[("ls", "{}")]));
+    }
+}

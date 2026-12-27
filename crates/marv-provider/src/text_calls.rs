@@ -481,8 +481,7 @@ impl<'a> Parser<'a> {
             self.named(&name[1])?;
         }
         let (name, arguments) = parts(self.json()?);
-        self.named(&name)?;
-        Ok((name, object(arguments)?))
+        Ok((self.named(&name)?.name.clone(), object(arguments)?))
     }
 
     fn call(&mut self, start: usize, name: &str, arguments: String) {
