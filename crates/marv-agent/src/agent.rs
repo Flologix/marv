@@ -1170,6 +1170,8 @@ struct Group {
     ready: VecDeque<GroupEvent>,
     /// Its `ToolStart` was queued: it launches on the next pull, once the consumer has taken it.
     announced: Option<usize>,
+    /// The arguments of the calls that ran with the next page's offset instead of the model's own.
+    read_on: HashMap<usize, String>,
     running: Running,
 }
 
@@ -1183,6 +1185,7 @@ impl Group {
             settled: 0,
             ready: VecDeque::new(),
             announced: None,
+            read_on: HashMap::new(),
             running: FuturesUnordered::new(),
         }
     }
@@ -2161,7 +2164,8 @@ impl LoopState {
                 let mut call = call;
                 let read_on = self.read_pages.next(&call.name, &call.arguments).and_then(|offset| {
                     let arguments = with_offset(&call.arguments, offset)?;
-                    call.arguments = arguments;
+                    call.arguments.clone_from(&arguments);
+                    group.read_on.insert(k, arguments);
                     Some(read_on_note(offset))
                 });
                 if let Some(note) = &read_on {
@@ -2201,7 +2205,10 @@ impl LoopState {
                 let ran = run.result.summary.as_deref() != Some("not run") && !run.declined;
                 let unchanged = failed_unchanged(&call.name, run.invalid.is_some(), run.result.is_error, &run.changed);
                 let repeat = if ran {
-                    self.repeats.record(&call.name, &call.arguments, &run.result.output, run.result.is_error, unchanged)
+                    // A read that went on to another page is that page's: a loop over a file's pages returned something
+                    // else than last time at every step, and nothing noticed it.
+                    let arguments = group.read_on.get(&k).unwrap_or(&call.arguments);
+                    self.repeats.record(&call.name, arguments, &run.result.output, run.result.is_error, unchanged)
                 } else {
                     None
                 };
@@ -5689,6 +5696,19 @@ mod tests {
         assert_eq!(tool_loops(&events), [true, true, true]);
         assert!(texts[6].starts_with("Marv: not run.") && !texts[6].contains("final turn"), "{}", texts[6]);
         assert!(texts[7].contains("final turn"));
+    }
+
+    #[tokio::test]
+    async fn a_loop_over_the_pages_of_one_file_is_noticed() {
+        // The same call reads on page by page and then starts over: three pages were a loop no guard saw.
+        let read = |i: usize| read_call(&format!("c{i}"), "big.rs", serde_json::json!({}));
+        let page = |c: &ToolCall, _: usize| match arg(c, "offset").as_u64().unwrap_or(1) {
+            801 => "  801→z\n\n(Showing lines 801-900 of 900.)".into(),
+            n => format!("  {n}→x\n\n(Showing lines {n}-{} of 900. Use offset={} to read more.)", n + 399, n + 400),
+        };
+        let (events, _) = answered((0..60).map(read).collect(), None, page).await;
+        assert_eq!(tool_loops(&events), [true, true, true, true, true, true, false]);
+        assert_eq!(end(&events), Some(StopReason::Loop));
     }
 
     // Issue #81: a clone that can't work without network, re-sent with another tail each time.
