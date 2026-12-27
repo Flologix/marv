@@ -19,6 +19,8 @@
 //!   usually needs, but no lookaround and no backreferences. The schema keeps Marv's words ("JavaScript syntax"),
 //!   so the requests match Marv's (the oracle, #11); the error for a pattern that uses them says so instead, and the
 //!   model rewrites it.
+//! - marv-rs: `context` shows the lines around each match, `path-line-text`, groups split by `--`, at most [`MAX_ROWS`]
+//!   lines in all. Past a cap, the files holding the rest are named with their counts, at most [`MAX_REST_FILES`].
 //! - marv-rs: each listed file is checked and searched on worker threads ([`Scan`]), at most [`MAX_WORKERS`]: the checks
 //!   alone held the async thread for 0.4 s on 30,000 files, and with it Esc and every call running beside this one.
 //! - marv-rs: a CRLF line ends before its `\r`, for `$` and as shown ([`line_matcher`]); a pattern with a `\n` is an
@@ -34,7 +36,7 @@ use serde_json::{Value, json};
 
 use grep_matcher::LineTerminator;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
-use grep_searcher::{Searcher, SearcherBuilder, sinks};
+use grep_searcher::{Searcher, SearcherBuilder, Sink, SinkContext, SinkContextKind, SinkMatch, sinks};
 
 use crate::files::{
     files_to_search, git_env_for, is_directory, is_tool_output, looks_binary, project_path, require_regular_file,
@@ -48,6 +50,12 @@ use crate::types::{Repaired, Tool, ToolContext, ToolError, ToolOutput};
 pub const MAX_MATCHES: usize = 100;
 pub const MAX_FILE_BYTES: u64 = 1_000_000;
 pub const MAX_LINE_CHARS: usize = 300;
+/// The most lines `context` shows around a match, on each side.
+pub const MAX_CONTEXT: usize = 10;
+/// The most lines shown in all, with `context`.
+pub const MAX_ROWS: usize = 300;
+/// The files named when more matches were found than are shown.
+const MAX_REST_FILES: usize = 20;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,6 +65,8 @@ pub struct GrepInput {
     pub glob: Option<String>,
     #[serde(rename = "ignoreCase")]
     pub ignore_case: Option<bool>,
+    /// marv-rs: Marv has none (the oracle takes it back: `uncontext`).
+    pub context: Option<usize>,
 }
 
 pub struct Grep;
@@ -90,7 +100,8 @@ impl Tool for Grep {
                 "pattern": {"type": "string", "description": "Regular expression (JavaScript syntax) to search for, e.g. \"function\\\\s+greet\"."},
                 "path": {"type": "string", "description": "File or directory to search, relative to the project root. Default: the whole project."},
                 "glob": {"type": "string", "description": "Only search files matching this glob, e.g. \"*.ts\" or \"src/**/*.tsx\"."},
-                "ignoreCase": {"type": "boolean", "description": "Case-insensitive search."}
+                "ignoreCase": {"type": "boolean", "description": "Case-insensitive search."},
+                "context": {"type": "integer", "minimum": 0, "maximum": MAX_CONTEXT, "description": "Also show this many lines before and after each match, as path-line-text. Default 0."}
             },
             "required": ["pattern"],
             "additionalProperties": false
@@ -104,6 +115,7 @@ impl Tool for Grep {
             Alias::Field("file_pattern", "glob"),
             Alias::Field("case_insensitive", "ignoreCase"),
             Alias::Field("-i", "ignoreCase"),
+            Alias::Field("-C", "context"),
             Alias::Field("file_path", "path"),
             Alias::Field("directory", "path"),
             Alias::Field("dir", "path"),
@@ -168,7 +180,9 @@ impl Tool for Grep {
         } else {
             crate::read_file::MAX_READ_BYTES
         };
-        let scan = Scan { ctx: ctx.clone(), matcher, line_end, max_bytes, listed: is_directory(&target) };
+        // More than the most is cut to it, not refused: what comes back shows it.
+        let context = input.context.unwrap_or(0).min(MAX_CONTEXT);
+        let scan = Scan { ctx: ctx.clone(), matcher, line_end, max_bytes, listed: is_directory(&target), context };
         let found = tokio::task::spawn_blocking(move || scan.run(&files))
             .await
             .map_err(|e| ToolError(format!("The search failed: {e}")))?;
@@ -189,13 +203,18 @@ impl Tool for Grep {
         if found.count == 0 {
             return Ok(ToolOutput::ok(format!("No matches.{skipped}{note}"), "0 matches"));
         }
-        let more = if found.count > MAX_MATCHES {
-            format!("\n\n({} more matches not shown; narrow the search.)", found.count - MAX_MATCHES)
+        let more = if found.count > found.shown.matches {
+            let hidden = found.count - found.shown.matches;
+            format!(
+                "\n\n({hidden} more {} not shown; narrow the search.{})",
+                if hidden == 1 { "match" } else { "matches" },
+                found.rest()
+            )
         } else {
             String::new()
         };
         let out = ToolOutput::ok(
-            format!("{}{more}{skipped}{note}", found.lines.join("\n")),
+            format!("{}{more}{skipped}{note}", found.shown.rows.join("\n")),
             format!("{} in {}", plural(found.count, "match"), plural(found.files, "file")),
         );
         // Lines of a saved MCP output are still the server's text (#61).
@@ -218,14 +237,48 @@ fn line_matcher(pattern: &str, ignore_case: bool) -> Result<(RegexMatcher, LineT
     Ok((matcher.map_err(|e| ToolError(invalid_regex(&e.to_string())))?, line_end))
 }
 
-/// What the scan found: the first [`MAX_MATCHES`] lines, and how many matches in how many files in all.
+/// What the scan found: the first matches as shown, and how many matches in how many files in all.
 #[derive(Debug, Default)]
 struct Found {
-    lines: Vec<String>,
+    shown: Shown,
     count: usize,
     files: usize,
+    /// The files with matches that aren't shown, and how many: the first [`MAX_REST_FILES`], and how many files in all.
+    rest: Vec<(String, usize)>,
+    rest_files: usize,
+    /// The one file the cap fell in, when it's all the rest: its own lines name it.
+    cut_in_last: bool,
     /// The files left out for their size.
     too_big: Vec<String>,
+}
+
+/// The result's lines: matches, and with `context` the lines around them.
+#[derive(Debug, Default)]
+struct Shown {
+    rows: Vec<String>,
+    matches: usize,
+}
+
+impl Shown {
+    fn full(&self) -> bool {
+        self.matches >= MAX_MATCHES || self.rows.len() >= MAX_ROWS
+    }
+}
+
+impl Found {
+    /// Where the matches that aren't shown are. Files are shown in order, so a name used 150 times in one file hid
+    /// every other file that has it, and the model couldn't tell where to look or what to narrow to.
+    fn rest(&self) -> String {
+        if self.rest_files == 0 || self.cut_in_last && self.rest_files == 1 {
+            return String::new();
+        }
+        let named: Vec<String> = self.rest.iter().map(|(file, count)| format!("{file} ({count})")).collect();
+        let more = match self.rest_files - self.rest.len() {
+            0 => String::new(),
+            n => format!(", and {n} more file{}", if n == 1 { "" } else { "s" }),
+        };
+        format!(" They're in {}{more}.", named.join(", "))
+    }
 }
 
 /// Files a worker takes at a time.
@@ -240,6 +293,55 @@ struct Scan {
     max_bytes: u64,
     /// The files come from a listing, so each is still to be checked; a file named by `path` was already.
     listed: bool,
+    /// Lines to show around each match.
+    context: usize,
+}
+
+/// Writes one file's matches (and their context) to `shown`, until it's full.
+struct Rows<'a> {
+    file: &'a str,
+    matcher: &'a RegexMatcher,
+    shown: &'a mut Shown,
+    /// The lines before a match, kept until the match itself is sure to be shown.
+    before: Vec<String>,
+}
+
+impl Rows<'_> {
+    fn row(&self, line_number: Option<u64>, line: &[u8], mark: char) -> String {
+        let line = String::from_utf8_lossy(line);
+        let line = line.strip_suffix('\n').map_or(&*line, |line| line.strip_suffix('\r').unwrap_or(line));
+        format!("{}{mark}{}{mark}{}", self.file, line_number.unwrap_or(0), shown_line(line, self.matcher))
+    }
+}
+
+impl Sink for Rows<'_> {
+    type Error = std::io::Error;
+
+    fn matched(&mut self, _: &Searcher, found: &SinkMatch<'_>) -> Result<bool, Self::Error> {
+        if self.shown.matches >= MAX_MATCHES || self.shown.rows.len() + self.before.len() >= MAX_ROWS {
+            return Ok(false);
+        }
+        self.shown.rows.append(&mut self.before);
+        let row = self.row(found.line_number(), found.bytes(), ':');
+        self.shown.rows.push(row);
+        self.shown.matches += 1;
+        // The last match's own context is still to come; the next match ends it.
+        Ok(true)
+    }
+
+    fn context(&mut self, _: &Searcher, line: &SinkContext<'_>) -> Result<bool, Self::Error> {
+        let row = self.row(line.line_number(), line.bytes(), '-');
+        match line.kind() {
+            SinkContextKind::Before => self.before.push(row),
+            _ => self.shown.rows.push(row),
+        }
+        Ok(self.shown.rows.len() < MAX_ROWS)
+    }
+
+    fn context_break(&mut self, _: &Searcher) -> Result<bool, Self::Error> {
+        self.before.push("--".into());
+        Ok(true)
+    }
 }
 
 enum Content {
@@ -270,8 +372,17 @@ impl Scan {
             };
             found.count += count;
             found.files += 1;
-            if found.lines.len() < MAX_MATCHES {
-                self.show(&files[i], &mut found.lines);
+            let before = found.shown.matches;
+            if !found.shown.full() {
+                self.show(&files[i], &mut found.shown);
+            }
+            let shown = found.shown.matches - before;
+            if shown < count {
+                found.rest_files += 1;
+                found.cut_in_last |= shown > 0;
+                if found.rest.len() < MAX_REST_FILES {
+                    found.rest.push((files[i].clone(), count - shown));
+                }
             }
         }
         found
@@ -279,7 +390,7 @@ impl Scan {
 
     /// One worker: takes files until none is left. Each file with matches and how many (None: too big), by index.
     fn count(&self, files: &[String], next: &AtomicUsize) -> Vec<(usize, Option<usize>)> {
-        let mut searcher = self.searcher();
+        let mut searcher = self.searcher(0);
         let mut results = Vec::new();
         loop {
             let start = next.fetch_add(CHUNK, Ordering::Relaxed);
@@ -309,19 +420,22 @@ impl Scan {
         }
     }
 
-    /// Adds a file's matching lines to `lines`, up to [`MAX_MATCHES`] in all.
-    fn show(&self, file: &str, lines: &mut Vec<String>) {
+    /// Adds a file's matches to `shown`, until that's full.
+    fn show(&self, file: &str, shown: &mut Shown) {
         let Content::Text(bytes) = self.content(file) else { return };
-        let sink = sinks::Lossy(|line_number, line| {
-            let line = line.strip_suffix('\n').map_or(line, |line| line.strip_suffix('\r').unwrap_or(line));
-            lines.push(format!("{file}:{line_number}:{}", shown_line(line, &self.matcher)));
-            Ok(lines.len() < MAX_MATCHES)
-        });
-        let _ = self.searcher().search_slice(&self.matcher, &bytes, sink);
+        // As between two groups in one file.
+        let before = if self.context > 0 && !shown.rows.is_empty() { vec!["--".into()] } else { Vec::new() };
+        let _ =
+            self.searcher(self.context).search_slice(&self.matcher, &bytes, Rows { file, matcher: &self.matcher, shown, before });
     }
 
-    fn searcher(&self) -> Searcher {
-        SearcherBuilder::new().line_number(true).line_terminator(self.line_end).build()
+    fn searcher(&self, context: usize) -> Searcher {
+        SearcherBuilder::new()
+            .before_context(context)
+            .after_context(context)
+            .line_number(true)
+            .line_terminator(self.line_end)
+            .build()
     }
 
     /// A file's bytes (project-relative, or absolute: a saved output), checked each time just before it's read.
@@ -481,6 +595,55 @@ mod tests {
         assert!(search(r";\r\n", "crlf.ts").await.contains("line by line"));
     }
 
+    /// A name used 120 times in one file hid the file that defines it.
+    #[tokio::test]
+    async fn past_the_cap_the_other_files_are_named_with_their_counts() {
+        let root = TempDir::new("grep-rest");
+        root.write("a/generated.rs", "hit\n".repeat(120));
+        let one = run(&root, json!({"pattern": "hit"})).await.result.output;
+        assert!(one.ends_with("\n\n(20 more matches not shown; narrow the search.)"), "{one}");
+        root.write("src/real.rs", "hit\nhit\n");
+        let two = run(&root, json!({"pattern": "hit"})).await.result.output;
+        assert!(
+            two.ends_with("(22 more matches not shown; narrow the search. They're in a/generated.rs (20), src/real.rs (2).)"),
+            "{two}"
+        );
+    }
+
+    #[tokio::test]
+    async fn context_shows_the_lines_around_each_match() {
+        let root = TempDir::new("grep-context");
+        root.write("a.txt", "1\n2\nhit 3\n4\nhit 5\r\n6\n7\n8\nhit 9\n");
+        root.write("b.txt", "hit 1\n2\n");
+        let out = run(&root, json!({"pattern": "hit", "context": 1})).await.result;
+        assert_eq!(
+            out.output,
+            "a.txt-2-2\na.txt:3:hit 3\na.txt-4-4\na.txt:5:hit 5\na.txt-6-6\n--\na.txt-8-8\na.txt:9:hit 9\n--\nb.txt:1:hit 1\nb.txt-2-2"
+        );
+        assert_eq!(out.summary, "4 matches in 2 files");
+        // ripgrep's own name for it, and a number over the most.
+        root.write("b.txt", "x\n".repeat(50) + "hit\n" + &"x\n".repeat(50));
+        let out = run(&root, json!({"pattern": "hit", "path": "b.txt", "-C": 99})).await.result.output;
+        assert_eq!(out.lines().filter(|l| l.starts_with("b.txt")).count(), 2 * MAX_CONTEXT + 1, "{out}");
+    }
+
+    #[tokio::test]
+    async fn context_is_capped_in_lines_and_never_ends_on_lines_before_a_match_not_shown() {
+        let root = TempDir::new("grep-context-cap");
+        root.write("a.txt", ("x\n".repeat(30) + "hit\n").repeat(40));
+        let out = run(&root, json!({"pattern": "hit", "context": 10})).await.result.output;
+        let (rows, note) = out.split_once("\n\n").unwrap();
+        let shown = rows.lines().filter(|l| l.ends_with(":hit")).count();
+        assert!(rows.lines().count() <= MAX_ROWS && shown > 10, "{shown}");
+        assert!(note.starts_with(&format!("({} more matches not shown", 40 - shown)), "{note}");
+        // The last group is the last match with what's after it.
+        let last = rows.lines().collect::<Vec<_>>().iter().rposition(|l| *l == "--").unwrap();
+        assert!(rows.lines().skip(last).any(|l| l.ends_with(":hit")), "{rows}");
+        // 100 matches: the last one's context is shown too.
+        root.write("a.txt", "x\n".to_string() + &"hit\n".repeat(100) + "end\n");
+        assert!(run(&root, json!({"pattern": "hit", "context": 1})).await.result.output.ends_with("a.txt-102-end"));
+    }
+
     #[tokio::test]
     async fn a_match_deep_in_a_long_line_shows_the_text_around_it() {
         // A one-line JSON, as an MCP result or a curl saves it: the match at character 50,001.
@@ -553,7 +716,12 @@ mod tests {
             assert_eq!(out.summary, format!("{} in 266 files", plural(expected.len(), "match")));
             let more = expected.len() - MAX_MATCHES;
             let lines = expected[..MAX_MATCHES].join("\n");
-            assert_eq!(out.output, format!("{lines}\n\n({more} more matches not shown; narrow the search.)"));
+            // The 100th is d1/f100.txt's: the files after it are counted.
+            let shown = format!(
+                "{lines}\n\n({more} more matches not shown; narrow the search. They're in d1/f101.txt (2), d1/f103.txt (1), "
+            );
+            assert!(out.output.starts_with(&shown), "{}", out.output);
+            assert!(out.output.ends_with("d1/f130.txt (1), and 179 more files.)"), "{}", out.output);
         }
     }
 
@@ -582,7 +750,9 @@ mod tests {
         let root = project("grep-esc");
         let ctx = ToolContext::new(root.path());
         ctx.cancel.cancel();
-        let out = Grep.run(&GrepInput { pattern: "greet".into(), path: None, glob: None, ignore_case: None }, &ctx).await;
+        let out = Grep
+            .run(&GrepInput { pattern: "greet".into(), path: None, glob: None, ignore_case: None, context: None }, &ctx)
+            .await;
         assert_eq!(out.unwrap().output, "No matches.");
     }
 
