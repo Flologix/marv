@@ -63,7 +63,7 @@ use marv_sandbox::paths::is_inside;
 use marv_sandbox::protected::{ProtectedRule, created_note, nested_git_dirs, protected_snapshot, revert_created, scan_created};
 
 use crate::github::redact::{redact, redacted_note};
-use crate::output::{cut_for_call, cut_for_model};
+use crate::output::{cut_for_call, cut_for_model, plain_terminal};
 use crate::repair::repair_timeout_field;
 use crate::schema_repair::Alias;
 use crate::types::{Door, Preview, Repaired, Scope, Tool, ToolContext, ToolError, ToolOutput};
@@ -1098,7 +1098,7 @@ impl Bash {
             // A second line behind host_env's filter, for GitHub's token shapes only (redact()): other secrets a
             // command prints itself aren't caught, which is why each host command is shown and asked first. Before
             // the cut, so the saved output (#61) is redacted too.
-            let shown = redact(&result.output);
+            let shown = redact(&plain_terminal(&result.output));
             result.output = shown.text;
             redact_running(&mut result, ctx);
             let note = if shown.count > 0 { format!("\n{}", redacted_note(shown.count)) } else { String::new() };
@@ -1113,6 +1113,7 @@ impl Bash {
         }
         let (mut result, source, summary) = run_in_project(input, ctx, timeout).await?;
         redact_running(&mut result, ctx);
+        result.output = plain_terminal(&result.output).into_owned();
         let text = format_output_with(&result, |t| cut_for_call(t, ctx, source));
         // A file the model was shown whole (`cat src/a.js`) counts as read, so its first edit isn't refused and retried.
         crate::shown::record_files_shown(ctx, &input.command, &text);
@@ -2072,6 +2073,21 @@ mod tests {
         }
         assert!(!root.path().join(".git-old").exists());
         assert_eq!(crate::test_support::git_output(root.path(), &["status", "--porcelain"]), "");
+    }
+
+    #[tokio::test]
+    async fn a_progress_bar_doesnt_push_the_error_out() {
+        let root = TempDir::new("bash-progress");
+        let bar = "for i in $(seq 1000); do printf '\\r%s/1000 [%090d]' $i 0; done";
+        let call = bash(&format!("printf '\\033[31mboom\\033[0m\\n'; {bar}; echo; {bar}; echo; exit 3"));
+        for sandbox in [false, true] {
+            if sandbox && !sandbox_available() {
+                continue;
+            }
+            let out = Bash.run(&call, &tool_ctx(&root, sandbox)).await.unwrap().output;
+            assert!(out.starts_with("boom\n1/1000 [") && out.contains("(998 progress updates left out)"), "{out}");
+            assert!(out.ends_with("[exit code 3]") && out.len() < 1000, "{} {out}", out.len());
+        }
     }
 
     /// A Nebula simulation (2026-11-08): a script done with its work that never exited held the command for 120 s,
