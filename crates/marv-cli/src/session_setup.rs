@@ -127,7 +127,7 @@ pub async fn builder(loaded: &Loaded, root: &Path, added: Vec<PathBuf>, attended
     // gh with the user's login, when it's there (MARV_GITHUB=off hides it): reads run, writes ask.
     let github = marv_tools::github::github_wanted(env.get("MARV_GITHUB").map(String::as_str)) && {
         let pairs: Vec<(String, String)> = env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        marv_tools::github::github_available(&pairs, &outside, marv_tools::github::AUTH_CHECK).await
+        marv_tools::github::github_remembered(pairs, &outside, marv_tools::github::AUTH_CHECK, config_dir).await
     };
     // Above the home folder yolo is off, as in the TUI: every change asks. `marv -p` has nobody to ask, so there the
     // SDK refuses the folder and says why.

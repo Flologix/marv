@@ -220,6 +220,20 @@ fn github_is_offered_where_gh_is_signed_in() {
     }
 }
 
+/// The next start doesn't wait for GitHub: gh's last yes is enough (here gh never answers, and has no hosts.yml).
+#[test]
+fn a_github_login_seen_before_is_offered_at_once() {
+    let dirs = Dirs::new("github-again");
+    marv_tools::github::fake::install_fake_gh(&dirs.at("bin"));
+    for (hang, entry) in [(false, "-p")].into_iter().chain(ENTRIES.map(|e| (true, e))) {
+        let fake = FakeServer::start(vec![reply(json!({"text": "Done."}))], Vec::new()).unwrap();
+        dirs.configure(&fake, json!({}));
+        let env: &[(&str, &str)] = if hang { &[("FAKE_GH_HANG", "1")] } else { &[("FAKE_GH_LOGGED_IN", "1")] };
+        run(entry, &dirs, &dirs.at("proj"), env);
+        assert!(tool(&offered(&fake), "github").is_some(), "{entry}: no github tool");
+    }
+}
+
 /// A command on the host is asked of the person at the other end, each time, and runs on their yes, even in yolo. `marv
 /// -p` refuses it before anything is asked.
 #[test]

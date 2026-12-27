@@ -4064,15 +4064,17 @@ pub async fn run(
     // Where a door's program (gh, herdr) is never taken from: the project and the sandbox's writable folders.
     let door_outside: Vec<PathBuf> =
         std::iter::once(root.clone()).chain(writable.iter().cloned()).chain(added.iter().cloned()).collect();
-    // Whether to offer the github tool (#47): asked of gh once, alongside the rest of startup, since the tool list is
-    // fixed for the session. At most 2 s (gh auth status asks GitHub; offline it falls back to gh's hosts.yml). gh is
+    // Whether to offer the github tool (#47): decided once, alongside the rest of startup, since the tool list is
+    // fixed for the session. gh's yes from the last day answers at once (the first frame waits for this); otherwise gh is
+    // asked, at most 2 s (gh auth status asks GitHub; offline it falls back to gh's hosts.yml). gh is
     // never taken from the project or a sandbox-writable folder (only an absolute PATH entry outside them).
     let github_check = {
         let wanted = marv_tools::github::github_wanted(env.get("MARV_GITHUB").map(String::as_str));
         let pairs: Vec<(String, String)> = env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         let outside = door_outside.clone();
+        let config_dir = config_dir.clone();
         tokio::spawn(async move {
-            wanted && marv_tools::github::github_available(&pairs, &outside, marv_tools::github::AUTH_CHECK).await
+            wanted && marv_tools::github::github_remembered(pairs, &outside, marv_tools::github::AUTH_CHECK, &config_dir).await
         })
     };
     let hidden = marv_sandbox::home::hidden_path_folders(
