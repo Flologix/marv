@@ -15,9 +15,16 @@
 //! dir (never `git worktree prune`, which would drop the user's other worktrees) and keeps the branch (deleted if it
 //! has no commits). Commits are unsigned: a pinentry prompt can't show in the TUI and would block every subagent.
 //!
+//! marv-rs: a Marv that's killed can't do any of that, and the changes stayed behind, uncommitted, with nobody told. So
+//! while a subagent works, a [`record`] lies beside its folder, locked; the next session in the project finishes the
+//! ones nobody holds ([`recover`]).
+//!
 //! Known limits: split-index and reftable repositories fail safe (git errors, the folder is kept).
 
 use std::collections::HashSet;
+use std::fs::File;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use marv_tools::ToolError;
@@ -191,6 +198,75 @@ pub async fn create_worktree(root: &Path, base_dir: &Path, description: &str) ->
     Ok(Worktree { dir, branch, base: repo.base, repo: root.to_path_buf(), git_dir, admin_dir, prefix: repo.prefix, work_dir })
 }
 
+/// What [`recover`] can't work out from the project and the folder's name.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Record {
+    base: String,
+    description: String,
+}
+
+/// `<worktree>.json`, beside the folder: outside what its subagent's sandbox can write.
+fn record_file(dir: &Path) -> PathBuf {
+    dir.with_extension("json")
+}
+
+/// Says that a subagent works in `wt`, for as long as the returned file is open: its lock goes with the process, however
+/// that ends. [`finish_worktree`] removes it.
+pub fn record(wt: &Worktree, description: &str) -> std::io::Result<File> {
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(record_file(&wt.dir))?;
+    file.try_lock()?;
+    let record = Record { base: wt.base.clone(), description: description.into() };
+    file.write_all(serde_json::to_string(&record)?.as_bytes())?;
+    Ok(file)
+}
+
+/// Finishes the worktrees in `base_dir` whose Marv is gone ([`finish_worktree`], as interrupted). Returns a line for each
+/// that had changes. `root`: the project, whose repository they're of.
+///
+/// A record is only trusted for the commit's message and where the branch started: the branch is the folder's name, and
+/// git's folders come from the project itself (never from the worktree's `.git`, which its subagent could write).
+pub async fn recover(root: &Path, base_dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(base_dir) else { return Vec::new() };
+    let mut lines = Vec::new();
+    for file in entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "json")) {
+        let opened = std::fs::OpenOptions::new().read(true).custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits()).open(&file);
+        let Ok(held) = opened else { continue };
+        if held.try_lock().is_err() {
+            continue; // its subagent is at work
+        }
+        let dir = file.with_extension("");
+        let name = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let Ok(record) = serde_json::from_reader::<_, Record>(&held) else { continue };
+        if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            || record.base.is_empty()
+            || !record.base.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            continue;
+        }
+        if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            let _ = std::fs::remove_file(&file);
+            continue;
+        }
+        let (ok, common) = git(root, &["rev-parse", "--git-common-dir"], &[]).await;
+        let Some(git_dir) = ok.then(|| root.join(common)).and_then(|dir| dir.canonicalize().ok()) else { return lines };
+        let wt = Worktree {
+            branch: format!("marv/{name}"),
+            base: record.base,
+            repo: root.to_path_buf(),
+            admin_dir: git_dir.join("worktrees").join(&name),
+            git_dir,
+            prefix: String::new(),
+            work_dir: dir.clone(),
+            dir,
+        };
+        let line = finish_worktree(&wt, &record.description, true).await;
+        if !line.starts_with("No changes") {
+            lines.push(format!("Marv ended while a subagent was working ({}). {line}", record.description));
+        }
+    }
+    lines
+}
+
 /// Commits everything in the worktree to its branch, unless it holds another repository ([`nested_repo`]). Returns
 /// why it couldn't, or `None`.
 async fn commit_changes(wt: &Worktree, message: &str) -> Option<String> {
@@ -256,7 +332,10 @@ async fn remove(path: &Path) -> bool {
 pub async fn finish_worktree(wt: &Worktree, description: &str, interrupted: bool) -> String {
     let keep = |why: String| format!("Branch {}: {why} The changes are still in {}.", wt.branch, wt.dir.display());
     let message = format!("marv: {description}{}", if interrupted { " (interrupted)" } else { "" });
-    if let Some(problem) = commit_changes(wt, &message).await {
+    let problem = commit_changes(wt, &message).await;
+    // Before the folder goes: with it half removed, `recover` would commit the removal.
+    let _ = tokio::fs::remove_file(record_file(&wt.dir)).await;
+    if let Some(problem) = problem {
         return keep(problem);
     }
     let range = format!("{}..{}", wt.base, wt.branch);

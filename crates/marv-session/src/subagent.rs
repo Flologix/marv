@@ -41,7 +41,7 @@ use crate::runner::{SessionAgentHost, SessionApprover, SessionToolRunner};
 use crate::subagent_compact::Compactor;
 use crate::time::{iso_date, now_ms};
 use crate::usage::tokens;
-use crate::worktree::{NOT_A_REPO, Worktree, create_worktree, finish_worktree, inspect_repo, worktree_env};
+use crate::worktree::{NOT_A_REPO, Worktree, create_worktree, finish_worktree, inspect_repo, record, worktree_env};
 
 /// Implementing a task takes more steps than answering a question.
 pub const SUBAGENT_MAX_STEPS: u32 = marv_agent::agent::SUBAGENT_MAX_STEPS;
@@ -494,6 +494,8 @@ async fn run_body(
         }
         None => None,
     };
+    // Until it's finished: a Marv that's killed meanwhile leaves the record, and the next one commits the changes.
+    let _record = worktree.as_ref().and_then(|wt| record(wt, &input.description).ok());
 
     let mut tally = Tally {
         call_id: ctx.call_id.clone(),

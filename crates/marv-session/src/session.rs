@@ -213,6 +213,8 @@ impl CompactFailure {
 
 /// How long a client on its way out waits for `close()` (`close_on_exit`), the user's sessionEnd hooks aside.
 const CLOSE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long `close()` itself waits for stopped subagents to commit their worktrees.
+const SUBAGENTS_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// marv-rs #144: after a failed automatic summary, the next one waits until the context (last prompt + completion) has
 /// grown this much past the size at which it failed.
@@ -970,6 +972,8 @@ struct State {
     hook_task: Option<tokio::task::JoinHandle<()>>,
     /// Notification hooks still running (#304): `close()` waits for them, briefly.
     notifications: Vec<tokio::task::JoinHandle<()>>,
+    /// Finishing the worktrees a killed Marv left (`worktree::recover`).
+    recovery: Option<tokio::task::JoinHandle<()>>,
     /// `close()`'s work, from its first call: cancelled when it's done.
     closing: Option<CancellationToken>,
     /// The first turn's checkpoint prune (a `git gc` in Marv's own git dir, at most once a day): close() ends it,
@@ -1622,6 +1626,7 @@ impl MarvSession {
             hook_task: None,
             notifications: Vec::new(),
             closing: None,
+            recovery: None,
             prune_task: None,
             radio_offered: init.radio == Some(true) && init.mesh.is_some(),
             added: init.added.clone(),
@@ -1698,7 +1703,24 @@ impl MarvSession {
         let system = session.build_system();
         session.state().system = system;
         session.lookup();
+        session.recover_worktrees();
         Ok(session)
+    }
+
+    /// The changes of subagents a killed Marv left in their worktrees go on their branches, in the background; the
+    /// person is told which.
+    fn recover_worktrees(&self) {
+        let init = &self.inner.init;
+        let (Some(dir), Ok(handle)) = (init.worktrees_dir.clone(), tokio::runtime::Handle::try_current()) else { return };
+        let (root, tell) = (init.root.clone(), init.on_notice.clone().or_else(|| init.on_warning.clone()));
+        self.state().recovery = Some(handle.spawn(async move {
+            for line in crate::worktree::recover(&root, &dir).await {
+                match &tell {
+                    Some(tell) => tell(line),
+                    None => tracing::warn!("{line}"),
+                }
+            }
+        }));
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -4727,12 +4749,12 @@ impl MarvSession {
 
     /// What must not be lost or left running comes first; the user's hooks, which may take a minute, last.
     async fn close_all(&self) {
-        let (working, hook_stop, hook_task, prune_task) = {
+        let (working, hook_stop, hook_task, prune_task, recovery) = {
             let mut s = self.state();
             if let Some(stop) = &s.current {
                 stop.cancel();
             }
-            (s.working.take(), s.hook_stop.take(), s.hook_task.take(), s.prune_task.take())
+            (s.working.take(), s.hook_stop.take(), s.hook_task.take(), s.prune_task.take(), s.recovery.take())
         };
         self.inner.subagents.stop_all();
         // The checkers' warm-ups belong to the session (#187).
@@ -4747,10 +4769,14 @@ impl MarvSession {
         let backstop = std::time::Duration::from_secs(5);
         let turn = async {
             // Saved as it stands first: the turn may take longer to wind down than the caller waits.
-            if let Some(done) = working {
+            if working.is_some() || self.inner.subagents.any_running() {
                 self.flush().await;
+            }
+            if let Some(done) = working {
                 done.cancelled().await;
             }
+            // Each commits what it changed in its worktree, and its last tokens are counted.
+            self.inner.subagents.settled(SUBAGENTS_LIMIT).await;
             // A turn's end saves its conversation (and arms a save timer): waiting for it means that save is part of
             // this flush, rather than one that lands after close() returned.
             self.flush().await;
@@ -4764,9 +4790,10 @@ impl MarvSession {
         // The checkpoint prune may be in a `git gc` (bounded at 120 s): one that outlived close() kept writing in the
         // config folder after the caller had removed it (CI's leftover-folder check on the herdr guards, #142). So it's
         // stopped (its git dies with it) when it isn't done soon.
-        let prune = async {
-            if let Some(mut task) = prune_task
-                && tokio::time::timeout(backstop, &mut task).await.is_err()
+        // Worktrees still being recovered the same: the next session goes on.
+        let bounded = |task: Option<tokio::task::JoinHandle<()>>| async move {
+            if let Some(mut task) = task
+                && tokio::time::timeout(std::time::Duration::from_secs(2), &mut task).await.is_err()
             {
                 task.abort();
                 let _ = task.await;
@@ -4784,7 +4811,16 @@ impl MarvSession {
                 processes.close_all().await;
             }
         };
-        tokio::join!(turn, start_hooks, prune, mcp, processes, self.inner.lsp.shutdown_all(), self.inner.python.close());
+        tokio::join!(
+            turn,
+            start_hooks,
+            bounded(prune_task),
+            bounded(recovery),
+            mcp,
+            processes,
+            self.inner.lsp.shutdown_all(),
+            self.inner.python.close()
+        );
         // Notification hooks (#304) still running get a moment to finish: a turn's last one may have just started.
         let running = std::mem::take(&mut self.state().notifications);
         let notifications = tokio::time::timeout(backstop, futures::future::join_all(running));
@@ -10654,6 +10690,86 @@ mod turn_tests {
         session.close().await;
         let said = std::fs::read_to_string(&log).unwrap();
         assert_eq!(said.matches("done").count(), 1, "the hook ran once, to its end: {said}");
+    }
+
+    // Leaving Marv with one at work left its changes uncommitted in ~/.marv/worktrees, on an empty branch, unsaid.
+    #[tokio::test]
+    async fn close_commits_what_a_running_worktree_subagent_changed() {
+        for background in [true, false] {
+            let dirs = Dirs::new();
+            crate::worktree::tests::init_repo(&dirs.project);
+            let trees = dirs.dir.join("worktrees");
+            let start = serde_json::json!({
+                "description": "parser", "prompt": "sub-task: fix it", "isolation": "worktree", "run_in_background": background,
+            });
+            let parent = Scripted::new(vec![use_tools(vec![call("a1", "agent", start)]), say("Started it.")]);
+            let write = call("w1", "write_file", serde_json::json!({"path": "b.txt", "content": "bee\n"}));
+            let (sub, hang) = (Scripted::new(vec![use_tools(vec![write])]), Hanging::default());
+            let p = parent.clone();
+            let provider = Hook(move |history: &[ChatTurn], options: &StreamOptions| {
+                let is_sub = history.iter().any(|t| matches!(t, ChatTurn::User { text, .. } if text.contains("sub-task")));
+                match history.last() {
+                    _ if !is_sub => p.stream(history, options.clone()),
+                    Some(ChatTurn::Tool { .. }) => hang.stream(history, options.clone()),
+                    _ => sub.stream(history, options.clone()),
+                }
+            });
+            let session = make(&dirs, fixed(Arc::new(provider)), |i| {
+                i.worktrees_dir = Some(trees.clone());
+                i.approve = Some(answer(Decision::Yes));
+                i.yolo = true;
+            });
+            let turn = go(&session, "go");
+            let written = || std::fs::read_dir(&trees).into_iter().flatten().flatten().any(|e| e.path().join("b.txt").exists());
+            for _ in 0..500 {
+                if written() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(written());
+            session.close().await;
+            drop(turn);
+            let git = |args: &[&str]| crate::worktree::tests::sh_git(&dirs.project, args);
+            let branch = git(&["branch", "--list", "marv/*", "--format=%(refname:short)"]);
+            assert!(branch.starts_with("marv/parser-"), "{branch}");
+            assert_eq!(git(&["log", "-1", "--format=%s", &branch]), "marv: parser (interrupted)");
+            assert_eq!(git(&["show", &format!("{branch}:b.txt")]), "bee");
+            assert_eq!(std::fs::read_dir(&trees).unwrap().count(), 0, "neither the folder nor its record stays");
+        }
+    }
+
+    // A Marv that's killed can't commit: the next one in the project does, and says so.
+    #[tokio::test]
+    async fn a_new_session_finishes_the_worktrees_a_killed_marv_left() {
+        let dirs = Dirs::new();
+        crate::worktree::tests::init_repo(&dirs.project);
+        let trees = dirs.dir.join("worktrees");
+        let wt = crate::worktree::create_worktree(&dirs.project, &trees, "parser").await.unwrap();
+        let record = crate::worktree::record(&wt, "parser").unwrap();
+        std::fs::write(wt.dir.join("b.txt"), "bee\n").unwrap();
+        let said: Arc<Mutex<Vec<String>>> = Arc::default();
+        let start = || {
+            let heard = said.clone();
+            scripted(&dirs, &Scripted::new(vec![]), |i| {
+                i.worktrees_dir = Some(trees.clone());
+                i.on_notice = Some(Arc::new(move |t: String| lock(&heard).push(t)));
+            })
+        };
+        // Its lock is held: a subagent of another Marv is at work there.
+        start().close().await;
+        assert!(wt.dir.exists() && lock(&said).is_empty());
+        drop(record);
+        start().close().await;
+        assert!(!wt.dir.exists());
+        assert_eq!(
+            crate::worktree::tests::sh_git(&dirs.project, &["log", "-1", "--format=%s", &wt.branch]),
+            "marv: parser (interrupted)"
+        );
+        let told = lock(&said).join("\n");
+        assert!(told.contains("while a subagent was working (parser)") && told.contains(&wt.branch), "{told}");
+        start().close().await;
+        assert_eq!(lock(&said).len(), 1, "once");
     }
 
     #[tokio::test]
