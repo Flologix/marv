@@ -15,12 +15,76 @@
 //!   the verb ("passes the …", "passes an …"), doesn't count;
 //! - code blocks are left out.
 //!
-//! The loop side (`LoopState::unchecked_change`) is what makes it safe to fire: a call in this turn changed a file
-//! and no command (`ToolKind::Execute`: bash, a subagent, an MCP tool) ran after it. A reply that recalls an earlier
-//! turn's run with no change since never fires.
+//! The loop side ([`Check`]) is what makes it safe to fire: a call in this turn changed a file and no command
+//! (`ToolKind::Execute`: bash, a subagent, an MCP tool) ran after it, or the ones that did failed. A reply that recalls
+//! an earlier turn's run with no change since never fires.
+//!
+//! What counts as a run ([`Check::after_command`]): any command at first, so `edit, git diff, "all tests pass"` went
+//! unquestioned, and so did a failed `cargo test`. Now a call that can't have checked anything (a command that only
+//! reads, a look at a background process, a plain wait) leaves the state as it was, and a failed command is
+//! remembered: a claim after it gets [`failed_claim_note`]. Once a command has succeeded, a later failure (`git push`)
+//! says nothing about the tests.
+
+use crate::repetition::{command_only_reads, failed_ending, waits};
+
+/// What is known of this turn's last change when the reply says the tests pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Check {
+    /// Nothing changed in this turn, or a command has succeeded since.
+    #[default]
+    Checked,
+    /// Nothing has run since the change.
+    Unchecked,
+    /// The last command that ran since the change failed: how it ended ("exit code 101").
+    Failed(String),
+}
+
+impl Check {
+    /// After a command (`ToolKind::Execute`) that ran, with what it returned.
+    pub fn after_command(&mut self, name: &str, arguments: &str, output: &str, is_error: bool) {
+        if *self == Self::Checked || checks_nothing(name, arguments) {
+            return;
+        }
+        match failed_ending(name, output) {
+            Some(ending) => *self = Self::Failed(ending),
+            // A command refused before it ran (no one to approve it) checked nothing.
+            None if name == "bash" && is_error => {}
+            None => *self = Self::Checked,
+        }
+    }
+
+    /// What to tell the model when its reply says the tests or the build pass; `None`: nothing speaks against it.
+    pub fn note(&self) -> Option<String> {
+        match self {
+            Self::Checked => None,
+            Self::Unchecked => Some(UNCHECKED_CLAIM_NOTE.to_string()),
+            Self::Failed(ending) => Some(failed_claim_note(ending)),
+        }
+    }
+}
+
+/// A command that only reads, a look at a background process or stopping one, or a wait. Not a `wait` with a command
+/// condition (it may be the test run), and not starting a process.
+fn checks_nothing(name: &str, arguments: &str) -> bool {
+    let args = || serde_json::from_str::<serde_json::Value>(arguments).unwrap_or_default();
+    match name {
+        "bash" => command_only_reads(arguments),
+        "process" => waits(name, arguments) || args()["action"] == "stop",
+        "wait" => !args()["conditions"].as_array().is_some_and(|all| all.iter().any(|c| c["type"] == "command")),
+        _ => waits(name, arguments),
+    }
+}
 
 /// What the model is told after a reply that said the tests or the build pass with nothing run since its last change.
 pub const UNCHECKED_CLAIM_NOTE: &str = "(Automatic note from Marv, the program running you) Your last reply says the tests or the build pass, but nothing has run since your last file change in this turn. Run them now and report what they show, or, if you can't, say plainly that they weren't run.";
+
+/// What the model is told after a reply that said the tests or the build pass when the last command since its last
+/// change failed.
+pub fn failed_claim_note(ending: &str) -> String {
+    format!(
+        "(Automatic note from Marv, the program running you) Your last reply says the tests or the build pass, but the last command you ran since your last file change failed ({ending}). Fix it and run it again, or say plainly what failed."
+    )
+}
 
 /// How many words may come between the subject ("tests") and the verb ("pass").
 const MAX_GAP: usize = 4;
@@ -101,6 +165,48 @@ mod tests {
         assert!(claims_a_passing_check("The new test I added passes."));
         assert!(claims_a_passing_check("Tests passed; the change is in."));
         assert!(claims_a_passing_check("**Tests: passing**"));
+    }
+
+    #[test]
+    fn only_a_command_that_can_check_something_counts_and_a_failed_one_is_remembered() {
+        let after = |from: Check, name: &str, args: serde_json::Value, output: &str, is_error: bool| {
+            let mut check = from;
+            check.after_command(name, &args.to_string(), output, is_error);
+            check
+        };
+        let bash = |command: &str| serde_json::json!({ "command": command });
+        let failed = || Check::Failed("exit code 101".into());
+        let ok = "ok\n\n[exit code 0]";
+        for (name, args) in [
+            ("bash", bash("git diff")),
+            ("process", serde_json::json!({"action": "logs", "name": "web"})),
+            ("process", serde_json::json!({"action": "stop", "name": "web"})),
+            ("wait", serde_json::json!({"conditions": [{"type": "port", "port": 3000}]})),
+        ] {
+            assert_eq!(after(Check::Unchecked, name, args.clone(), ok, false), Check::Unchecked, "{name} {args}");
+            assert_eq!(after(failed(), name, args, ok, false), failed());
+        }
+        for (name, args) in [
+            ("bash", bash("cargo test")),
+            // How these are used can't be told: they count, as before.
+            ("process", serde_json::json!({"action": "start", "command": "npm test"})),
+            ("wait", serde_json::json!({"conditions": [{"type": "command", "cmd": "make test"}]})),
+            ("agent", serde_json::json!({"prompt": "run the tests"})),
+        ] {
+            assert_eq!(after(Check::Unchecked, name, args, ok, false), Check::Checked, "{name}");
+        }
+        let broken = "error: boom\n\n[exit code 101]\n\nMarv: a note";
+        assert_eq!(after(Check::Unchecked, "bash", bash("cargo test"), broken, false), failed());
+        assert_eq!(after(failed(), "bash", bash("cargo test"), ok, false), Check::Checked);
+        // Checked, then something else failed: the tests did pass.
+        assert_eq!(after(Check::Checked, "bash", bash("git push"), broken, false), Check::Checked);
+        let refused = "bash needs the user's approval, and there's no one to ask.";
+        assert_eq!(after(Check::Unchecked, "bash", bash("cargo test"), refused, true), Check::Unchecked);
+        // The test tool says it in its first line.
+        let tests = "cargo: 1 failed, 11 passed in 2.0s · exit code 101\n$ cargo test\n\nFAILED a::b";
+        assert_eq!(after(Check::Unchecked, "test", serde_json::json!({}), tests, false), failed());
+        let green = "cargo: 0 failed, 12 passed in 2.0s · exit code 0\n$ cargo test";
+        assert_eq!(after(Check::Unchecked, "test", serde_json::json!({}), green, false), Check::Checked);
     }
 
     #[test]

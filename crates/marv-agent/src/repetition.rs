@@ -454,6 +454,25 @@ pub fn failure_signature(result: &str) -> Option<(String, String)> {
     pick(&format!("{} {last}", ending.unwrap_or("")))
 }
 
+/// How a command that failed ended ("exit code 101", "timed out after 120s"), read from the end of a bash result or the
+/// `test` tool's first line. `None`: it worked, or the result doesn't say.
+pub fn failed_ending(name: &str, result: &str) -> Option<String> {
+    let line = |l: &str| l.trim().strip_prefix('[')?.strip_suffix(']').map(str::to_string);
+    let is_ending = |l: &String| l.starts_with("exit code ") || l.starts_with("timed out");
+    let first = || result.lines().next()?.rsplit_once(" · ").map(|(_, ending)| ending.to_string());
+    let ending = match name {
+        "bash" | "test" => result.lines().rev().filter_map(line).find(is_ending),
+        _ => None,
+    };
+    let ending = ending.or_else(|| if name == "test" { first().filter(is_ending) } else { None });
+    ending.filter(|e| e != "exit code 0")
+}
+
+/// Whether a bash call's command only reads.
+pub fn command_only_reads(arguments: &str) -> bool {
+    command_of(arguments).is_some_and(|c| marv_core::command::is_read_only_command(&c))
+}
+
 /// A bash call's command.
 fn command_of(arguments: &str) -> Option<String> {
     serde_json::from_str::<Value>(arguments).ok()?.get("command")?.as_str().map(str::to_string)
@@ -504,7 +523,7 @@ impl FailureLoopState {
         match failure_signature(result) {
             // A success that may have changed things (`npm install`) gives every command a fresh start; a probe
             // that only reads (`echo test`, `whoami`) changes nothing.
-            None if !command_of(arguments).is_some_and(|c| marv_core::command::is_read_only_command(&c)) => {
+            None if !command_only_reads(arguments) => {
                 self.failures.clear();
             }
             None => {
@@ -683,8 +702,7 @@ impl RepeatState {
 
 /// Whether a call only reads: one of [`READ_ONLY_TOOLS`], or a command that does.
 fn reads(name: &str, arguments: &str) -> bool {
-    READ_ONLY_TOOLS.contains(&name)
-        || (name == "bash" && command_of(arguments).is_some_and(|c| marv_core::command::is_read_only_command(&c)))
+    READ_ONLY_TOOLS.contains(&name) || (name == "bash" && command_only_reads(arguments))
 }
 
 /// Whether a call that ran and doesn't only read may have changed what a read returns. Not a command that failed, nor the `test` tool: calling those a change would hide a loop with one of them in it, and if
