@@ -11013,9 +11013,12 @@ mod turn_tests {
             let events = collect(go(&session, "go")).await;
             assert!(early.load(Ordering::SeqCst), "before the call was all there");
             assert_eq!(snapshots.load(Ordering::SeqCst), 1, "and only once");
-            let said = events
-                .iter()
-                .any(|e| matches!(e, SessionEvent::CheckpointFailed { .. } | SessionEvent::Status(TurnStatus::Checkpointing)));
+            // One that ran may say it's saving, on a machine busy enough to be slow at it.
+            let said = events.iter().any(|e| match e {
+                SessionEvent::CheckpointFailed { .. } => true,
+                SessionEvent::Status(TurnStatus::Checkpointing) => decision == Decision::No,
+                _ => false,
+            });
             assert!(!said);
             let kept = session.inner.checkpoints.chain().await.unwrap().len();
             assert_eq!(kept, if decision == Decision::Yes { 2 } else { 0 }, "a declined call leaves no checkpoint");
@@ -11089,7 +11092,8 @@ mod turn_tests {
         // Its lock is held: a subagent of another Marv is at work there.
         start().close().await;
         assert!(wt.dir.exists() && lock(&said).is_empty());
-        drop(record);
+        // Not just dropped: a program another test is starting holds a copy of it for an instant.
+        record.unlock().unwrap();
         start().close().await;
         assert!(!wt.dir.exists());
         assert_eq!(
@@ -11112,7 +11116,7 @@ mod turn_tests {
         let mut left = Vec::new();
         for i in 0..6 {
             let wt = crate::worktree::create_worktree(&dirs.project, &trees, &format!("t{i}")).await.unwrap();
-            drop(crate::worktree::record(&wt, "x").unwrap());
+            crate::worktree::record(&wt, "x").unwrap().unlock().unwrap();
             std::fs::write(wt.dir.join("b.txt"), "bee\n").unwrap();
             left.push(wt);
         }

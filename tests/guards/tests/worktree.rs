@@ -134,7 +134,8 @@ async fn a_recovered_worktrees_commit_trusts_nothing_it_says() {
     recover(repo.path(), trees.path(), &tell).await;
     assert!(lines.lock().unwrap().is_empty(), "its subagent is at work");
     assert!(wt.dir.exists());
-    drop(held);
+    // Not just dropped: a program another test is starting holds a copy of it for an instant.
+    held.unlock().unwrap();
     recover(repo.path(), trees.path(), &tell).await;
     assert_eq!(lines.lock().unwrap().len(), 1, "{lines:?}");
     assert!(!pwned.exists(), "a planted program ran");

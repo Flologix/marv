@@ -103,7 +103,13 @@ async fn commit_git_dir(wt: &Worktree) -> std::io::Result<PathBuf> {
     let filled = async {
         tokio::fs::write(dir.join("HEAD"), format!("ref: refs/heads/{}\n", wt.branch)).await?;
         tokio::fs::write(dir.join("commondir"), format!("{}\n", wt.git_dir.display())).await?;
-        tokio::fs::copy(wt.admin_dir.join("index"), dir.join("index")).await
+        let index = wt.admin_dir.join("index");
+        tokio::fs::copy(&index, dir.join("index")).await?;
+        // The copy keeps the index's own time, as the checkpoint store's does: git compares whole seconds, and reads a
+        // file again only when it's no older than the index. With a newer copy, a same-size change in the second of the
+        // checkout looked unchanged and wasn't committed.
+        let modified = tokio::fs::metadata(&index).await?.modified()?;
+        File::options().write(true).open(dir.join("index"))?.set_modified(modified)
     };
     if let Err(err) = filled.await {
         let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -554,7 +560,7 @@ pub(crate) mod tests {
     async fn a_worktree_whose_marv_ended_right_after_the_commit_is_finished_not_failed() {
         let (repo, trees) = setup();
         let wt = create_worktree(&repo.0, &trees.0, "Late").await.unwrap();
-        drop(record(&wt, "Late").unwrap());
+        record(&wt, "Late").unwrap().unlock().unwrap();
         write(wt.dir.join("b.txt"), "bee\n");
         assert_eq!(commit_changes(&wt, "marv: Late (interrupted)").await, None);
         let said = std::sync::Mutex::new(String::new());
@@ -699,6 +705,24 @@ pub(crate) mod tests {
         write(wt.dir.join("a.txt"), "two\n");
         assert!(finish_worktree(&wt, "Ignored", false).await.contains("1 commit"));
         assert_eq!(sh_git(&repo.0, &["show", &format!("{}:keep.env", wt.branch)]), "secret=1");
+        assert_eq!(sh_git(&repo.0, &["show", &format!("{}:a.txt", wt.branch)]), "two");
+    }
+
+    #[tokio::test]
+    async fn a_same_size_change_in_the_second_of_the_checkout_is_committed() {
+        let (repo, trees) = setup();
+        sh_git(&repo.0, &["config", "core.trustctime", "false"]);
+        let wt = create_worktree(&repo.0, &trees.0, "Racy").await.unwrap();
+        let file = wt.dir.join("a.txt");
+        // The checkout, the change and the index in one second, and the commit in a later one.
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+        let at_checkout = |path: &Path| File::options().write(true).open(path).unwrap().set_modified(then).unwrap();
+        at_checkout(&file);
+        sh_git(&wt.dir, &["update-index", "--refresh"]);
+        write(file.clone(), "two\n");
+        at_checkout(&file);
+        at_checkout(&wt.admin_dir.join("index"));
+        assert!(finish_worktree(&wt, "Racy", false).await.contains("1 commit"));
         assert_eq!(sh_git(&repo.0, &["show", &format!("{}:a.txt", wt.branch)]), "two");
     }
 
