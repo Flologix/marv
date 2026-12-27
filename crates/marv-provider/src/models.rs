@@ -30,7 +30,8 @@ pub enum ReasoningSupport {
     Mandatory,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, Deserialize)]
+#[serde(default)]
 pub struct ModelInfo {
     pub id: String,
     /// Can call tools. `None` = unknown.

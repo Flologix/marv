@@ -41,6 +41,11 @@ pub trait ProviderFactory: Send + Sync {
     fn lookup(&self) -> Option<BoxFuture<'static, Option<ModelInfo>>> {
         None
     }
+    /// marv-rs: what [`Self::lookup`]'s answer may be kept under for the next session, which then starts with it instead
+    /// of waiting (and still looks up). `None`: not kept.
+    fn cache_key(&self) -> Option<String> {
+        None
+    }
 }
 
 /// What the SDK takes: a built-in provider by name, or any [`Provider`] of your own. A provider of
@@ -133,6 +138,12 @@ impl ProviderFactory for ConfigFactory {
             Some(model) => (self.make)(&ProviderConfig { model: model.to_string(), ..self.config.clone() }, info),
             None => (self.make)(&self.config, info),
         }
+    }
+
+    /// OpenRouter's only: its list is ~0.8 MB. The other built-in lookups are Marv's own tables, and a custom endpoint is
+    /// asked each time: its server may be restarted with another window.
+    fn cache_key(&self) -> Option<String> {
+        (self.config.provider == ProviderKind::OpenRouter).then(|| format!("{} {}", self.config.base_url, self.config.model))
     }
 
     /// OpenRouter's list has every model's context window, prices and reasoning; Ollama's knows

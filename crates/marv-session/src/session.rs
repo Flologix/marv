@@ -561,6 +561,9 @@ pub struct SessionInit {
     /// Where the edit tools' cross-process file locks go when there's no runtime folder (`~/.marv/file-locks`;
     /// `marv_tools::file_lock`). None: then such a session orders calls within its own process only.
     pub file_locks_dir: Option<PathBuf>,
+    /// What the model list last said about the models used here, for a first turn that doesn't wait for it. Without it,
+    /// the turn waits ([`LOOKUP_WAIT`]).
+    pub model_cache: Option<crate::model_cache::ModelCache>,
     /// What the user saw, saved with the session (the TUI's transcript); default: the messages and replies.
     pub transcript: Option<TranscriptFn>,
     /// Something a UI shows changed outside a turn (the model's info arrived, memory reloaded).
@@ -692,6 +695,7 @@ impl SessionInit {
             worktrees_dir: None,
             tool_output_dir: None,
             file_locks_dir: None,
+            model_cache: None,
             transcript: None,
             on_change: None,
             on_warning: None,
@@ -1203,6 +1207,17 @@ fn no_git_of_its_own(root: &std::path::Path) -> bool {
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl State {
+    /// Takes in what the model list says. It changes the request: the reasoning switch, the output limit (#96), and the
+    /// window that clamps it (#116).
+    fn learn(&mut self, factory: &dyn ProviderFactory, info: ModelInfo) {
+        if info.reasoning.is_some() || info.max_output.is_some() || info.context.is_some() {
+            self.provider = factory.make(None, Some(&info));
+        }
+        self.info = Some(info);
+    }
 }
 
 /// Marv's turn id: the time in base 36, a dash, four random base-36 digits.
@@ -5258,24 +5273,36 @@ impl MarvSession {
         let Some(lookup) = factory.lookup() else {
             return;
         };
-        let (done, waiting) = tokio::sync::watch::channel(false);
-        self.state().lookup_done = Some(waiting);
+        // What the list said last time, so the first turn doesn't wait for a download. The list is still read, and what
+        // it says now takes its place below: an outdated window never lasts.
+        let key = self.inner.init.model_cache.clone().zip(factory.cache_key());
+        let kept = key.as_ref().and_then(|(cache, key)| cache.get(key));
+        let (done, waiting) = tokio::sync::watch::channel(kept.is_some());
+        {
+            let mut s = self.state();
+            s.lookup_done = Some(waiting);
+            if let Some(info) = &kept {
+                s.learn(&*factory, info.clone());
+            }
+        }
         let session = self.clone();
         handle.spawn(async move {
             // Told on every way out (an empty answer, a provider changed meanwhile), so no turn waits past it.
             let _done = DropSend(done);
             let Some(info) = lookup.await else { return };
+            if let Some((cache, key)) = key {
+                cache.put(key, info.clone()).await;
+            }
+            // Nothing new: the provider stays (a new one would forget what it measured).
+            if kept.as_ref() == Some(&info) {
+                return;
+            }
             {
                 let mut s = session.state();
                 if s.lookups != ticket {
                     return; // the provider changed meanwhile
                 }
-                // What the list says changes the request: the reasoning switch, the output limit (#96), and the
-                // window that clamps it (#116).
-                if info.reasoning.is_some() || info.max_output.is_some() || info.context.is_some() {
-                    s.provider = factory.make(None, Some(&info));
-                }
-                s.info = Some(info);
+                s.learn(&*factory, info);
             }
             session.changed();
         });
@@ -8606,6 +8633,73 @@ mod turn_tests {
         let session = make(&dirs, factory, |_| {});
         collect(go(&session, "hi")).await;
         assert_eq!((without.requests().len(), with_list.requests().len()), (0, 1));
+    }
+
+    /// The list is downloaded each session (~0.8 MB on OpenRouter), but only the first with a model waits for it. What it
+    /// says now takes the place of what was kept, in the same session: an outdated window never lasts.
+    #[tokio::test]
+    async fn a_model_the_list_told_about_before_starts_at_once_and_is_corrected_by_the_list() {
+        let dirs = Dirs::new();
+        let cache = crate::model_cache::ModelCache::new(&dirs.dir);
+        let provider = Scripted::new(vec![say("One."), say("Two.")]);
+        let made: Arc<Mutex<Vec<Option<u64>>>> = Arc::default();
+        // A session whose list says `window` once `answer` lets it.
+        let start = |model: &str, window: u64, answer: Arc<tokio::sync::Notify>| {
+            let (provider, made, listed) = (provider.clone(), made.clone(), model.to_string());
+            let mut config = crate::config::resolve_config(None, &crate::config::Env::new()).provider_config();
+            (config.provider, config.model) = (marv_provider::ProviderKind::OpenRouter, model.to_string());
+            let factory = marv_provider::factory::ConfigFactory {
+                config,
+                make: Arc::new(move |_, info| {
+                    lock(&made).push(info.and_then(|i| i.context));
+                    Arc::new(provider.clone())
+                }),
+                load: Arc::new(move |_, _| {
+                    let (answer, id) = (answer.clone(), listed.clone());
+                    Box::pin(async move {
+                        answer.notified().await;
+                        Ok(vec![ModelInfo { id, ..info(Some(window), None) }])
+                    })
+                }),
+            };
+            let mut init = SessionInit::new(&dirs.project, ProviderChoice::Factory(Arc::new(factory)));
+            (init.diagnostics, init.check_cache, init.checks) = (Diagnostics::OFF, None, false);
+            init.model_cache = Some(cache.clone());
+            MarvSession::new(init).unwrap()
+        };
+        let answer = || Arc::new(tokio::sync::Notify::new());
+
+        let first = answer();
+        let session = start("x/y", 200_000, first.clone());
+        assert_eq!(session.context_length(), None, "never seen: nothing is known yet");
+        first.notify_one();
+        assert!(until(|| session.context_length() == Some(200_000)).await);
+        session.close().await;
+
+        // The list never answers before the reply: the turn neither waits nor goes without the window.
+        let second = answer();
+        let session = start("x/y", 100_000, second.clone());
+        assert_eq!(session.context_length(), Some(200_000));
+        lock(&made).clear();
+        let began = std::time::Instant::now();
+        collect(go(&session, "hi")).await;
+        assert!(began.elapsed() < LOOKUP_WAIT, "it waited {:?}", began.elapsed());
+        assert_eq!(provider.requests().len(), 1);
+        // The window went down since: the list corrects it now, and for the next session.
+        second.notify_one();
+        assert!(until(|| session.context_length() == Some(100_000)).await);
+        assert_eq!(*lock(&made), [Some(100_000)]);
+        session.close().await;
+        let third = answer();
+        let session = start("x/y", 100_000, third.clone());
+        assert_eq!(session.context_length(), Some(100_000));
+        // The list says the same again: the provider isn't made again for nothing.
+        let before = lock(&made).len();
+        third.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(lock(&made).len(), before);
+        // Another model isn't answered from this one's entry.
+        assert_eq!(start("x/z", 5, answer()).context_length(), None);
     }
 
     #[tokio::test]
