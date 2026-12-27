@@ -23,6 +23,7 @@ use async_trait::async_trait;
 pub use marv_agent::ApprovalRecord;
 use marv_agent::{LoopEvent, ToolRun, ToolRunner};
 use marv_core::{MarvError, Provenance, ToolCall, ToolKind, Usage};
+use marv_provider::models::ModelInfo;
 use marv_provider::{Provider, ProviderFactory};
 use marv_tools::agent::AgentInput;
 use marv_tools::{
@@ -482,6 +483,9 @@ pub struct SessionAgentHost {
     /// The turn's factory and provider: a type naming another model gets it from the same factory.
     pub factory: Arc<dyn ProviderFactory>,
     pub provider: Arc<dyn Provider>,
+    /// The turn's model's window, when known, and the user's `compactTokens`: when a subagent compacts.
+    pub window: Option<u64>,
+    pub compact_tokens: Option<u64>,
     /// The client's approver (unwrapped); each subagent gets its own scopes ([`AlwaysScopes::for_subagent`]).
     pub approver: Option<Arc<dyn Approver>>,
     pub always: AlwaysScopes,
@@ -499,12 +503,18 @@ pub struct SessionAgentHost {
 }
 
 impl SessionAgentHost {
-    /// The provider for a type's `model` (`None`: the turn's).
-    pub fn provider_for(&self, model: Option<&str>) -> Arc<dyn Provider> {
-        match model {
-            Some(m) => self.factory.make(Some(m), None),
-            None => self.provider.clone(),
+    /// The provider for a type, and what's known about its model: `None` for the turn's own.
+    pub async fn provider_for(&self, agent: &crate::agents::AgentType) -> (Arc<dyn Provider>, Option<ModelInfo>) {
+        if let Some(m) = &agent.model {
+            return (self.factory.make(Some(m), None), Some(ModelInfo { id: m.clone(), ..Default::default() }));
         }
+        if let Some(found) = agent.model_shorthand.as_deref().and_then(|family| self.factory.shorthand(family))
+            // A list that doesn't come (OpenRouter's is a request) doesn't hold the subagent up.
+            && let Ok(Some(info)) = tokio::time::timeout(crate::session::LOOKUP_WAIT, found).await
+        {
+            return (self.factory.make(Some(&info.id), Some(&info)), Some(info));
+        }
+        (self.provider.clone(), None)
     }
 }
 

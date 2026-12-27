@@ -1294,7 +1294,7 @@ impl App {
             }
             UiEvent::ToolLoop { continued } => {
                 if continued {
-                    self.system("✻ The model kept making the same tool call and getting the same result, so Marv answered with a note instead of running it again.");
+                    self.system("✻ The model kept making the same tool call and getting the same result, so Marv told it to use that result or try something else.");
                 }
             }
             UiEvent::EmptyReply { next } => match next {

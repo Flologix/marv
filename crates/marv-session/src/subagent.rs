@@ -38,9 +38,10 @@ use crate::hooks::HookEvent;
 use crate::paths::{home_dir, shorten_home};
 use crate::prompt::{Listed, SubagentPromptInput, subagent_prompt};
 use crate::runner::{SessionAgentHost, SessionApprover, SessionToolRunner};
+use crate::subagent_compact::Compactor;
 use crate::time::{iso_date, now_ms};
 use crate::usage::tokens;
-use crate::worktree::{NOT_A_REPO, Worktree, create_worktree, finish_worktree, inspect_repo, worktree_env};
+use crate::worktree::{NOT_A_REPO, Worktree, create_worktree, finish_worktree, inspect_repo, record, worktree_env};
 
 /// Implementing a task takes more steps than answering a question.
 pub const SUBAGENT_MAX_STEPS: u32 = marv_agent::agent::SUBAGENT_MAX_STEPS;
@@ -493,6 +494,8 @@ async fn run_body(
         }
         None => None,
     };
+    // Until it's finished: a Marv that's killed meanwhile leaves the record, and the next one commits the changes.
+    let _record = worktree.as_ref().and_then(|wt| record(wt, &input.description).ok());
 
     let mut tally = Tally {
         call_id: ctx.call_id.clone(),
@@ -600,7 +603,7 @@ async fn drive(
     available.extend(plug.iter().flat_map(|p| p.tools()));
     // An unsandboxed run's subagents read bash's spec as the main agent does (fixed for the run).
     let unsandboxed = ctx.files_anywhere && !ctx.sandbox.enabled;
-    let specs =
+    let specs: Vec<_> =
         available.iter().map(|t| t.spec()).map(|s| if unsandboxed { marv_tools::bash::unsandboxed_spec(s) } else { s }).collect();
     let taint = sub_ctx.taint.clone();
     let child_taint = sub_ctx.taint.clone();
@@ -613,15 +616,31 @@ async fn drive(
     }
     // #304: its calls go past the user's preToolUse and postToolUse hooks like the main agent's.
     runner.hooks = host.hooks.clone();
+    let (provider, other) = host.provider_for(agent_type).await;
+    let model = other.as_ref().map(|m| m.id.clone());
+    // A long run compacts and recovers from an overflow by itself, like the main agent.
+    let compactor = Arc::new(Compactor {
+        provider: provider.clone(),
+        system: system.clone(),
+        tools: specs.clone(),
+        history: launch.history.clone(),
+        asked: std::iter::once(launch.input.prompt.clone()).chain(launch.message.clone()).collect(),
+        taint: child_taint.clone(),
+        nested: runner.nested.clone(),
+        cancel: ctx.cancel.clone(),
+        window: other.map_or(host.window, |m| m.context),
+        compact_tokens: host.compact_tokens,
+        on_usage: {
+            let (sink, model) = (host.sink.clone(), model.clone());
+            Arc::new(move |usage| sink.usage(usage, model.as_deref()))
+        },
+        measured: Default::default(),
+        spent: Default::default(),
+    });
     let runner = Arc::new(runner);
-    let mut options = AgentOptions::new(
-        host.provider_for(agent_type.model.as_deref()),
-        launch.history.clone(),
-        system,
-        specs,
-        runner,
-        ctx.cancel.clone(),
-    );
+    let mut options = AgentOptions::new(provider, launch.history.clone(), system, specs, runner, ctx.cancel.clone());
+    options.on_full = Some(compactor.on_full());
+    options.on_overflow = Some(compactor.on_overflow());
     // #319: `send_to_agent` while it runs: the main agent's message at its next step boundary.
     options.send_now = Some(launch.send_now.clone());
     options.max_steps = SUBAGENT_MAX_STEPS;
@@ -646,10 +665,12 @@ async fn drive(
             if let Some(id) = &tally.call_id {
                 host.sink.event(id, &event);
             }
+            tally.used += compactor.take_spent();
             match event {
                 LoopEvent::Usage(usage, _) => {
+                    compactor.used(&usage);
                     tally.used += usage.prompt_tokens + usage.completion_tokens;
-                    host.sink.usage(&usage, agent_type.model.as_deref());
+                    host.sink.usage(&usage, model.as_deref());
                 }
                 LoopEvent::Assistant { text } => run.text = text,
                 LoopEvent::ToolStart { call, label } => {
@@ -909,6 +930,11 @@ mod run_tests {
         fn model(&self) -> &str {
             "test-model"
         }
+        /// On Claude, as far as the shorthands go; its model is an Opus.
+        fn shorthand(&self, family: &str) -> Option<futures::future::BoxFuture<'static, Option<marv_provider::ModelInfo>>> {
+            let id = format!("claude-{family}-9");
+            (family != "opus").then(|| Box::pin(async move { Some(marv_provider::ModelInfo { id, ..Default::default() }) }) as _)
+        }
         fn make(&self, model: Option<&str>, _info: Option<&marv_provider::ModelInfo>) -> Arc<dyn Provider> {
             lock(&self.models).push(model.map(str::to_string));
             self.provider.clone()
@@ -918,6 +944,8 @@ mod run_tests {
     #[derive(Default)]
     struct Seen {
         usage: Mutex<Vec<Usage>>,
+        /// The model each request was counted under.
+        counted: Mutex<Vec<Option<String>>>,
         progress: Mutex<Vec<AgentProgress>>,
         /// (call id, event kind)
         events: Mutex<Vec<(String, String)>>,
@@ -925,7 +953,8 @@ mod run_tests {
     }
     struct Sink(Arc<Seen>);
     impl SubagentSink for Sink {
-        fn usage(&self, usage: &Usage, _model: Option<&str>) {
+        fn usage(&self, usage: &Usage, model: Option<&str>) {
+            lock(&self.0.counted).push(model.map(str::to_string));
             lock(&self.0.usage).push(*usage);
         }
         fn progress(&self, _call_id: &str, progress: AgentProgress) {
@@ -1003,6 +1032,8 @@ mod run_tests {
                 worktrees_dir: worktrees.then(|| self.trees.0.clone()),
                 factory: Arc::new(Factory { provider: provider.clone(), models: seen.models.clone() }),
                 provider,
+                window: None,
+                compact_tokens: None,
                 approver: None,
                 always: AlwaysScopes::default(),
                 sink: Arc::new(Sink(seen.clone())),
@@ -1192,6 +1223,119 @@ mod run_tests {
         assert!(out.result.summary.starts_with("stopped ·"));
     }
 
+    fn overflow() -> Vec<ProviderEvent> {
+        vec![ProviderEvent::Error(
+            "This model's maximum context length is 12000 tokens. However, your messages resulted in 12500 tokens.".into(),
+        )]
+    }
+    fn user_text(turn: &ChatTurn) -> &str {
+        match turn {
+            ChatTurn::User { text, .. } => text,
+            other => panic!("not a user turn: {other:?}"),
+        }
+    }
+    fn read(id: &str) -> Vec<ProviderEvent> {
+        use_tool(id, "read_file", serde_json::json!({"path": "notes.txt"}))
+    }
+
+    /// A file whose first page is several thousand tokens, and the call that reads it.
+    fn big(f: &Fixture, id: &str) -> Vec<ProviderEvent> {
+        std::fs::write(f.root.0.join("big.txt"), "a long line of text that fills the window up\n".repeat(1000)).unwrap();
+        use_tool(id, "read_file", serde_json::json!({"path": "big.txt"}))
+    }
+
+    // It died with the provider's error, and every follow-up died the same way.
+    #[tokio::test]
+    async fn a_request_too_long_for_the_window_is_summarized_and_the_subagent_goes_on() {
+        let f = Fixture::new();
+        let provider = Scripted::new(vec![
+            big(&f, "r1"),
+            big(&f, "r2"),
+            overflow(),
+            say_with_usage("SUMMARY: notes say milk.", 700, 50),
+            say("It says milk."),
+            say("Whole milk."),
+        ]);
+        let (host, seen) = f.host(provider.clone(), vec![general_purpose()], true);
+        let ctx = ctx_with(host, &Asker::yes(), &f.root.0);
+        let out = run(agent_call(serde_json::json!({"description": "x", "prompt": "What's in notes.txt?"}), "a1"), &ctx).await;
+        assert!(!out.result.is_error, "{}", out.result.output);
+        assert_eq!(without_id(&out.result.output), "It says milk.");
+        assert!(out.result.summary.contains("750 tokens"), "the summary's tokens count: {}", out.result.summary);
+        assert_eq!(lock(&seen.usage).len(), 1);
+
+        let requests = provider.requests();
+        let retried = &requests[4].0;
+        assert!(marv_agent::compact::alternates(retried), "{retried:?}");
+        let first = user_text(&retried[0]);
+        assert!(first.contains("SUMMARY: notes say milk."), "{first}");
+        assert!(first.contains("word for word:\n\nWhat's in notes.txt?"), "the task stays verbatim: {first}");
+        assert_eq!((&requests[4].1.system, &requests[4].1.tools), (&requests[0].1.system, &requests[0].1.tools));
+
+        let call = ToolCall {
+            id: "s1".into(),
+            name: "send_to_agent".into(),
+            arguments: serde_json::json!({"id": "agent-1", "message": "Which milk?"}).to_string(),
+        };
+        let out = run(call, &ctx).await;
+        assert_eq!(without_id(&out.result.output), "Whole milk.");
+        assert!(user_text(provider.requests()[5].0.last().unwrap()).contains("Which milk?"));
+    }
+
+    // A summary that can't be had (the model keeps calling tools): the oldest turns go, never the task.
+    #[tokio::test]
+    async fn without_a_summary_the_oldest_turns_are_dropped_and_the_task_stays() {
+        let f = Fixture::new();
+        let provider =
+            Scripted::new(vec![big(&f, "r1"), big(&f, "r2"), read("r3"), overflow(), read("x"), read("y"), say("Milk.")]);
+        let (host, _) = f.host(provider.clone(), vec![general_purpose()], true);
+        let ctx = ctx_with(host, &Asker::yes(), &f.root.0);
+        let out = run(agent_call(serde_json::json!({"description": "x", "prompt": "What's in notes.txt?"}), "a1"), &ctx).await;
+        assert_eq!(without_id(&out.result.output), "Milk.");
+        let sent = &provider.requests()[6].0;
+        assert!(marv_agent::compact::alternates(sent), "{sent:?}");
+        assert!(user_text(&sent[0]).contains("Older messages were dropped"));
+        assert!(user_text(&sent[0]).contains("What's in notes.txt?"));
+        assert!(sent.len() < provider.requests()[3].0.len());
+    }
+
+    #[tokio::test]
+    async fn a_nearly_full_window_is_compacted_between_steps() {
+        let f = Fixture::new();
+        let mut first = read("r1");
+        first.insert(1, ProviderEvent::Usage(Usage { prompt_tokens: 900, ..Usage::default() }, ReplyEnd::default()));
+        for (window, compact_tokens) in [(Some(1000), None), (None, Some(800)), (Some(100_000), None)] {
+            let provider = Scripted::new(vec![first.clone(), say("SUMMARY"), say("Milk.")]);
+            let (host, _) = f.host(provider.clone(), vec![general_purpose()], true);
+            let mut host = Arc::try_unwrap(host).unwrap_or_else(|_| panic!("host is shared"));
+            (host.window, host.compact_tokens) = (window, compact_tokens);
+            let ctx = ctx_with(Arc::new(host), &Asker::yes(), &f.root.0);
+            run(agent_call(serde_json::json!({"description": "x", "prompt": "Read notes.txt"}), "a1"), &ctx).await;
+            let requests = provider.requests();
+            if window == Some(100_000) {
+                assert_eq!(requests.len(), 2, "not full: no summary");
+                continue;
+            }
+            assert_eq!(requests.len(), 3);
+            assert!(requests[1].0.starts_with(&requests[0].0), "the summary is asked on the same prefix (the cache)");
+            let text = user_text(&requests[2].0[0]);
+            assert!(text.contains("SUMMARY") && text.contains("Read notes.txt"), "{text}");
+            assert!(user_text(requests[2].0.last().unwrap()).contains("Continue where you left off"));
+        }
+    }
+
+    // Guard (docs/SECURITY.md): a summary may repeat outside text, unfenced.
+    #[tokio::test]
+    async fn a_tainted_subagents_summary_says_so() {
+        let f = Fixture::new();
+        let provider = Scripted::new(vec![big(&f, "r1"), big(&f, "r2"), overflow(), say("SUMMARY"), say("done")]);
+        let (host, _) = f.host(provider.clone(), vec![general_purpose()], true);
+        let ctx = ctx_with(host, &Asker::yes(), &f.root.0);
+        ctx.taint.mark(marv_core::Provenance::Web);
+        run(agent_call(serde_json::json!({"description": "x", "prompt": "p"}), "a1"), &ctx).await;
+        assert!(user_text(&provider.requests()[4].0[0]).starts_with(marv_agent::compact::TAINTED_SUMMARY_NOTE));
+    }
+
     #[tokio::test]
     async fn at_its_step_limit_it_says_to_start_a_new_one_not_to_say_continue() {
         let f = Fixture::new();
@@ -1248,6 +1392,26 @@ mod run_tests {
         let ctx = ctx_with(host, &Asker::yes(), &f.root.0);
         run(agent_call(serde_json::json!({"type": "fast", "description": "x", "prompt": "p"}), "a1"), &ctx).await;
         assert_eq!(*lock(&seen.models), [Some("small-model".to_string())]);
+    }
+
+    // Claude Code's `model: haiku` was dropped: the subagent ran on the session's model, on Claude too.
+    #[tokio::test]
+    async fn a_claude_code_shorthand_is_resolved_and_counted_under_its_model() {
+        let f = Fixture::new();
+        let typed = |name: &str| {
+            let text = format!("---\nname: on-{name}\ndescription: Looks.\nmodel: {name}\n---\nLook.");
+            crate::agents::parse_agent(&text, "a.md", AgentSource::Project, "a.md").unwrap()
+        };
+        let provider = Scripted::new((0..3).map(|_| say_with_usage("ok", 10, 1)).collect());
+        let types = ["haiku", "opus", "inherit"];
+        let (host, seen) = f.host(provider, types.iter().map(|t| typed(t)).collect(), true);
+        let ctx = ctx_with(host, &Asker::yes(), &f.root.0);
+        for t in types {
+            let args = serde_json::json!({"type": format!("on-{t}"), "description": "x", "prompt": "p"});
+            run(agent_call(args, t), &ctx).await;
+        }
+        assert_eq!(*lock(&seen.models), [Some("claude-haiku-9".to_string())]);
+        assert_eq!(*lock(&seen.counted), [Some("claude-haiku-9".to_string()), None, None]);
     }
 
     #[tokio::test]

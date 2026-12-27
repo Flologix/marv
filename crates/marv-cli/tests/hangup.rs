@@ -232,7 +232,9 @@ fn quit_during_a_prune(how: &str, code: &str) -> Vec<u8> {
         return Vec::new();
     };
     let server = FakeServer::start(vec![Reply { text: "hello there".into(), ..Reply::default() }], vec![]).unwrap();
-    let mut machine = Machine::new(&how.to_lowercase(), &server, serde_json::Value::Null);
+    // Relative to the project (`proj`): the hook leaves its mark beside it.
+    let hooks = serde_json::json!({"hooks": {"sessionEnd": ["touch ../ended"]}});
+    let mut machine = Machine::new(&how.to_lowercase(), &server, hooks);
 
     // The stand-in git: a gc writes its pid and hangs (it stays git's process, in git's group); anything else is git.
     let marker = machine.path("gc.pid");
@@ -290,6 +292,8 @@ fn quit_during_a_prune(how: &str, code: &str) -> Vec<u8> {
     assert_eq!(exit, code, "marv {marv} ended by the signal's default (-n), or not through its way out: {report:?}");
     assert!(left.is_empty(), "still running 10 s after marv {marv} exited: {left:?}");
     assert!(!running(gc), "the prune's gc {gc} outlived marv");
+    // The TUI never closed its session: its sessionEnd hooks didn't run, and a subagent's worktree was left as it was.
+    assert!(machine.path("ended").exists(), "the session was closed on the way out");
     // Well within the 10 s deadline plus the helper's 10 s sweep: marv didn't wait for the 600 s gc.
     assert!(hung_up.elapsed() < Duration::from_secs(14), "took {:?}", hung_up.elapsed());
     std::fs::read(&log).unwrap_or_default()

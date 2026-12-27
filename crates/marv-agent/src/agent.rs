@@ -27,13 +27,18 @@
 //! - **Text loops** ([`crate::repetition`]): checked every [`TEXT_CHECK_EVERY`] characters while
 //!   streaming and once at the end. The reply is dropped entirely (none of it, nor its calls,
 //!   enters the history) and the model is told ([`TEXT_LOOP_NOTE`]); a second in a row ends the
-//!   run `Loop`. A step that answered resets the count.
+//!   run `Loop`. A step that answered resets the count. marv-rs: reasoning that goes round in circles is stopped the
+//!   same way ([`REASONING_LOOP_NOTE`]) and asked again with less effort, up to [`MAX_REASONING_LOOPS`] times in a row.
 //! - **Tool loops**: a period-1/2 cycle of identical calls *with identical results*: the first
 //!   time every call is answered with [`tool_loop_note`] instead of running; the second time the
 //!   calls are answered and the run ends `Loop`. marv-rs (#81): a bash command that already failed the same way
 //!   twice since the last change, whatever its tail, isn't run again ([`crate::repetition::FailureLoopState`]),
 //!   checked as each call is about to run, so an edit earlier in the same reply counts: the note the first time,
 //!   the run ends `Loop` (the step's remaining calls not run) the next. **marv-rs changes this** (below).
+//!   marv-rs: what that cycle check can't see (longer or uneven loops, the same failing edit, the same `cat`) is judged
+//!   by the calls' results ([`crate::repetition::RepeatState`]), and calls that wait are never in it
+//!   ([`crate::repetition::waits`]). The person's words, a background report and a compaction give every guard a fresh
+//!   start (`LoopState::fresh_start`).
 //! - **Repeated invalid calls** (marv-rs, #267): a call that failed validation (`ToolRun::invalid`: its arguments
 //!   aren't JSON or the tool's parse refused them, so it never ran) is remembered by tool and normalized arguments.
 //!   An identical call refused for the same reason is answered with [`refused_call_note`] from its 2nd try, not the
@@ -102,9 +107,12 @@
 //! - **#90 announced next step, no tool call**: a plain answer that ends by announcing what it
 //!   will do next ("Now checking issue #7 before commenting:") is how a turn dies halfway (2 of
 //!   6 GLM runs of `mcp-comment`; opencode: 0 of 6). When such an answer is about to end the
-//!   run, the loop says "continue" once per turn (an [`LoopEvent::AnnouncedStep`], a note, one
-//!   more step) — what a user would do. A second announcement ends the run as before, still
-//!   logged. The detector is [`crate::announce::announces_next_step`]; the tests pin the
+//!   run, the loop says "continue" (an [`LoopEvent::AnnouncedStep`], a note, one more step) — what a
+//!   user would do. A second announcement ends the run as before, still logged, unless
+//!   [`TOOL_LOOP_PROGRESS`] distinct calls ran and succeeded since the last (then it's another slip in
+//!   a long run, not a model that only announces), at most [`MAX_ANNOUNCED_CONTINUES`] times a turn. It
+//!   was once per turn, chosen when a turn stopped at 25 steps.
+//!   The detector is [`crate::announce::announces_next_step`]; the tests pin the
 //!   conservative side (questions, summaries and code blocks never fire).
 //!   The continue is an ordinary step: it counts toward `max_steps`, so at the limit the #59
 //!   wrap-up (or `on_limit`) comes next, and the wrap-up reply is never continued. The #81
@@ -120,8 +128,9 @@
 //!   Past that the run ends (never also continued as an announced step).
 //! - **"Tests pass" with nothing run** (marv-rs): a plain answer that says the tests or the build pass
 //!   ([`crate::claims::claims_a_passing_check`]) when a call in this turn changed a file and no command
-//!   (`ToolKind::Execute`) ran after it (`LoopState::unchecked_change`) gets [`crate::claims::UNCHECKED_CLAIM_NOTE`]
-//!   and one more step, once per turn (a `Note` of kind `UncheckedClaim`, no event of its own). An answer that announces
+//!   (`ToolKind::Execute`) ran after it gets [`crate::claims::UNCHECKED_CLAIM_NOTE`], or [`failed_claim_note`] when the
+//!   last one failed ([`Check`]; `git diff` or a look at a process checks nothing), and one more step, once per turn
+//!   (a `Note` of kind `UncheckedClaim`, no event of its own). An answer that announces
 //!   its next step is continued as #90 first. Like #90's continue, it's an ordinary step toward `max_steps`.
 //! - **#58 parallel read-only tools**: Marv runs only consecutive `agent` calls together
 //!   (`isParallel`). Here [`ToolRunner::concurrent`] decides, defaulting to `ToolKind::Read`; the
@@ -206,12 +215,14 @@ use marv_provider::{EventStream, Provider, StreamOptions};
 use tokio_util::sync::CancellationToken;
 
 pub use crate::announce::{
-    ANNOUNCED_STEP_NOTE, MAX_SELF_SUMMARY_CONTINUES, SELF_SUMMARY_NOTE, announces_next_step, summarizes_itself,
+    ANNOUNCED_STEP_NOTE, MAX_ANNOUNCED_CONTINUES, MAX_SELF_SUMMARY_CONTINUES, SELF_SUMMARY_NOTE, announces_next_step,
+    summarizes_itself,
 };
-pub use crate::claims::{UNCHECKED_CLAIM_NOTE, claims_a_passing_check};
+pub use crate::claims::{Check, UNCHECKED_CLAIM_NOTE, claims_a_passing_check, failed_claim_note};
 use crate::repetition::{
-    FailureLoopState, LoopVerdict, ReadPages, ToolCallKey, ToolLoopState, detect_text_repetition, failing_command_note,
-    make_tool_key, only_reads, read_on_note, tool_loop_detected, with_offset,
+    FailureLoopState, LoopVerdict, REASONING_BLOCK_BYTES, REASONING_WINDOW, ReadPages, RepeatState, TOOL_LOOP_PROGRESS,
+    ToolCallKey, ToolLoopState, detect_block_repetition, detect_text_repetition, failed_unchanged, failing_command_note,
+    make_tool_key, only_reads, read_on_note, tool_loop_detected, waits, with_offset,
 };
 pub use crate::send_now::{SendNow, at_step_boundary};
 
@@ -224,6 +235,8 @@ pub const SUBAGENT_MAX_STEPS: u32 = 50;
 pub const MAX_PARALLEL: usize = 4;
 /// How often (in characters of reply text) a streaming reply is checked for a text loop.
 pub const TEXT_CHECK_EVERY: usize = 400;
+/// The same for its reasoning, in bytes.
+pub const REASONING_CHECK_EVERY: usize = 2048;
 
 /// What the model is told about a call that never ran (Marv `NOT_RUN`).
 pub mod not_run {
@@ -275,6 +288,12 @@ pub const EMPTY_REPLY_NOTE: &str = "(Automatic note from Marv, the program runni
 /// Told to the model when its reply got stuck repeating one sentence. The reply is dropped entirely.
 pub const TEXT_LOOP_NOTE: &str = "(Automatic note from Marv, the program running you) Your last reply got stuck repeating one sentence and was stopped; nothing in it was used. Take the next concrete step.";
 
+/// Told to the model when its reasoning went round in circles (marv-rs). The reply is dropped entirely.
+pub const REASONING_LOOP_NOTE: &str = "(Automatic note from Marv, the program running you) Your reasoning repeated the same passage over and over and was stopped; nothing of that reply was used. Settle it with what you know now, and take the next concrete step.";
+
+/// How many replies in a row whose reasoning loops are asked for again, each with less effort, before the run ends.
+pub const MAX_REASONING_LOOPS: u32 = 2;
+
 /// How many characters of a repeated call's arguments its loop note shows.
 pub const LOOP_ARGS_SHOWN: usize = 300;
 
@@ -301,7 +320,7 @@ fn loop_hint(name: &str, arguments: &str) -> &'static str {
 /// it lacks when that can be told (TB 0.15.0: `read_file` resent without the `offset` the model meant to pass).
 pub fn tool_loop_note(repeat_count: usize, name: &str, arguments: &str) -> String {
     format!(
-        "Marv: you have made this exact call {repeat_count} times in a row and it returned the same result: `{}`. Not run again.{} Use what it returned, or change the call.",
+        "Marv: you have made this exact call {repeat_count} times since anything changed and it returned the same result: `{}`. Not run again.{} Use what it returned, or change the call.",
         shown_call(name, arguments),
         loop_hint(name, arguments),
     )
@@ -310,10 +329,14 @@ pub fn tool_loop_note(repeat_count: usize, name: &str, arguments: &str) -> Strin
 /// The final-turn note appended to a looping call's result after the warning (marv-rs).
 pub const FINAL_TURN_NOTE: &str = "You were warned and sent it again, so this is your final turn: save your work now (write the files or the report the task asks for) and give your final answer. Tools still work, but repeating this call again ends the run.";
 
+/// marv-rs: told to the model after a step that only repeated earlier results, once the warnings are used up. Its calls
+/// ran, so it's a note of its own rather than their result.
+pub const REPEATS_FINAL_NOTE: &str = "(Automatic note from Marv, the program running you) Your calls keep returning what they already returned. You were told and sent them again, so this is your final turn: save your work now (write the files or the report the task asks for) and give your final answer. Tools still work, but repeating the same calls again ends the run.";
+
 /// marv-rs: the result of each call of a loop after the warning: not run, and one final turn.
 pub fn tool_loop_final_note(repeat_count: usize, name: &str, arguments: &str) -> String {
     format!(
-        "Marv: not run. You have made this exact call {repeat_count} times in a row and it returned the same result: `{}`.{} {FINAL_TURN_NOTE}",
+        "Marv: not run. You have made this exact call {repeat_count} times since anything changed and it returned the same result: `{}`.{} {FINAL_TURN_NOTE}",
         shown_call(name, arguments),
         loop_hint(name, arguments),
     )
@@ -654,7 +677,8 @@ pub enum NoteKind {
     StepLimit,
     AnnouncedStep,
     SelfSummary,
-    /// [`UNCHECKED_CLAIM_NOTE`]: the reply said the tests pass with nothing run since the turn's last change.
+    /// [`UNCHECKED_CLAIM_NOTE`] or [`failed_claim_note`]: the reply said the tests pass with nothing run since the turn's
+    /// last change, or after a run that failed.
     UncheckedClaim,
     /// `after_step`'s note (the typecheck, the project's checks).
     AfterStep,
@@ -737,7 +761,7 @@ pub enum LoopEvent {
         continued: bool,
     },
     /// #90 (marv-rs): the reply announced its next step but made no tool call, so the run had
-    /// stopped halfway. `continued`: Marv said "continue" (once per turn); a second one ends
+    /// stopped halfway. `continued`: Marv said "continue"; a second one with little work since ends
     /// the run as before, still logged so the bench can count the turns that announced.
     AnnouncedStep {
         continued: bool,
@@ -935,9 +959,15 @@ pub struct StepReply {
     pub reasoning: Option<Reasoning>,
     /// Stopped while streaming: stuck repeating itself (the rest isn't read).
     pub looped: bool,
+    /// It was the reasoning that did.
+    pub looped_in_reasoning: bool,
     /// The provider gave up on the reply for degenerating (#96): a `Discard` with cause `Degenerate`.
     pub degenerated: bool,
     checked_at: usize,
+    /// The latest reasoning, for the loop check only: about [`REASONING_WINDOW`].
+    reasoning_tail: String,
+    /// Reasoning streamed since the last check.
+    reasoning_unchecked: usize,
     /// marv-rs: text or a tool call has started streaming (the reply is acting, not only reasoning).
     wrote: bool,
 }
@@ -962,6 +992,11 @@ impl StepReply {
             }
             ProviderEvent::ThinkingDelta(text) => {
                 self.reasoned = true;
+                if self.reasoning_loops(&text) {
+                    self.looped = true;
+                    self.looped_in_reasoning = true;
+                    return None;
+                }
                 Some(LoopEvent::ThinkingDelta(text))
             }
             ProviderEvent::Usage(usage, end) => Some(LoopEvent::Usage(usage, end)),
@@ -1004,8 +1039,26 @@ impl StepReply {
         }
     }
 
+    /// Adds reasoning to the tail; whether it now goes round in circles.
+    fn reasoning_loops(&mut self, text: &str) -> bool {
+        self.reasoning_tail.push_str(text);
+        self.reasoning_unchecked += text.len();
+        if self.reasoning_unchecked < REASONING_CHECK_EVERY {
+            return false;
+        }
+        self.reasoning_unchecked = 0;
+        let mut from = self.reasoning_tail.len().saturating_sub(REASONING_WINDOW);
+        while !self.reasoning_tail.is_char_boundary(from) {
+            from += 1;
+        }
+        self.reasoning_tail.drain(..from);
+        detect_block_repetition(&self.reasoning_tail, REASONING_BLOCK_BYTES)
+    }
+
     /// Forgets this attempt's text, calls and reasoning.
     fn discard(&mut self) {
+        self.reasoning_tail.clear();
+        self.reasoning_unchecked = 0;
         self.text.clear();
         self.checked_at = 0;
         self.reasoned = false;
@@ -1161,6 +1214,8 @@ struct Tools {
     declined: bool,
     /// Every result of this step, in call order, for `after_step`.
     runs: Vec<ToolRun>,
+    /// How many of them only repeated an earlier result ([`RepeatState`]): all of them, and the step is a loop's.
+    repeated: usize,
 }
 
 /// The record of a call answered without running, for `after_step` and the events.
@@ -1222,14 +1277,16 @@ pub struct LoopState {
     text_loops: u32,
     /// Degenerate replies the provider gave up on that this turn went on past (#96).
     degenerates: u32,
-    /// #90: whether this run already continued an announced next step (once per turn: the
-    /// first is rescued, a second announcement ends the run, still logged as an event).
-    announced: bool,
+    /// #90: how many announced next steps this turn continued past. Another is continued only after real work since
+    /// the last one, up to [`MAX_ANNOUNCED_CONTINUES`]; else it ends the run, still logged as an event.
+    announced: u32,
+    /// Distinct calls that ran and succeeded since the last announced step was continued.
+    since_announced: HashSet<ToolCallKey>,
     /// How many unasked self-summaries this turn continued past ([`summarizes_itself`]).
     summarized: u32,
-    /// A call in this turn changed a file and no command (`ToolKind::Execute`) has run since ([`crate::claims`]).
-    unchecked_change: bool,
-    /// This turn already got [`UNCHECKED_CLAIM_NOTE`] (once per turn).
+    /// Whether this turn's last change was checked by a command since ([`crate::claims`]).
+    check: Check,
+    /// This turn already got [`UNCHECKED_CLAIM_NOTE`] or [`failed_claim_note`] (once per turn).
     claim_noted: bool,
     tool_loop: ToolLoopState,
     /// (tool, normalized args) → hash of what it returned last time. A call repeated with the same
@@ -1257,11 +1314,15 @@ pub struct LoopState {
     margin: std::time::Duration,
     /// The wrap-up note went in (once a run).
     deadline_warned: bool,
-    /// The last reply was cut off while only reasoning: the next requests use at most [`CUT_OFF_RETRY_EFFORT`] until a
-    /// step finishes.
-    reasoning_cut_off: bool,
+    /// Replies in a row that were lost to their reasoning (cut off while only reasoning, or going round in circles): the
+    /// next requests use at most [`CUT_OFF_RETRY_EFFORT`], then [`CUT_OFF_LAST_RETRY_EFFORT`], until a step finishes.
+    effort_drops: u32,
     /// A repeated truncated `read_file` reads on ([`crate::repetition::ReadPages`]).
     read_pages: ReadPages,
+    /// Calls that keep returning the same result, whatever the loop's shape ([`crate::repetition::RepeatState`]).
+    repeats: RepeatState,
+    /// A step of repeats used up its warnings: the final-turn note goes in after its results.
+    final_turn: bool,
     /// #289: calls that ran since the model last wrote text to the user.
     quiet_calls: u32,
     /// #289: a call in this turn changed a file, or the answer checkpoint's note went in: no (more) note this turn.
@@ -1282,8 +1343,10 @@ impl LoopState {
             user_cancel,
             margin,
             deadline_warned: false,
-            reasoning_cut_off: false,
+            effort_drops: 0,
             read_pages: ReadPages::default(),
+            repeats: RepeatState::default(),
+            final_turn: false,
             quiet_calls: 0,
             checkpoint_done: false,
             options,
@@ -1296,9 +1359,10 @@ impl LoopState {
             empties: 0,
             text_loops: 0,
             degenerates: 0,
-            announced: false,
+            announced: 0,
+            since_announced: HashSet::new(),
             summarized: 0,
-            unchecked_change: false,
+            check: Check::default(),
             claim_noted: false,
             tool_loop: ToolLoopState::default(),
             last_result: Default::default(),
@@ -1393,6 +1457,17 @@ impl LoopState {
         self.phase = Phase::Top;
     }
 
+    /// What the loop guards remember no longer holds: the person said something, a background subagent finished (it may
+    /// have changed files), or the history was rewritten and the earlier results are gone from it. The same call is
+    /// a new one then. A warning already given stands unless the person spoke ([`ToolLoopState::forgive`]).
+    fn fresh_start(&mut self) {
+        self.failures = FailureLoopState::default();
+        self.last_result.clear();
+        self.repeats.clear();
+        self.read_pages.clear();
+        self.tool_loop.forget_steps();
+    }
+
     fn call_key(call: &ToolCall) -> (String, String) {
         let key = make_tool_key(&call.name, &call.arguments);
         (key.name, key.args)
@@ -1400,15 +1475,16 @@ impl LoopState {
 
     /// Appends a call's result (in call order) and remembers it for tool-loop detection.
     fn answer(&mut self, call: &ToolCall, text: &str) {
-        self.answer_with(call, text, "");
+        self.answer_with(call, text, "", true);
     }
 
     /// [`Self::answer`], with `footer` (the time left) after the text in the history only: the loop guards compare
     /// the tool's own text, which a ticking clock would make look new every time.
-    fn answer_with(&mut self, call: &ToolCall, text: &str, footer: &str) {
+    /// `unchanged`: the call changed nothing for certain ([`failed_unchanged`]).
+    fn answer_with(&mut self, call: &ToolCall, text: &str, footer: &str, unchanged: bool) {
         self.push_result(call, &format!("{text}{footer}"));
         self.last_result.insert(Self::call_key(call), result_hash(text));
-        self.failures.record(&call.name, &call.arguments, text);
+        self.failures.record(&call.name, &call.arguments, text, unchanged);
         self.in_flight.answered += 1;
     }
 
@@ -1461,11 +1537,11 @@ impl LoopState {
                     cancel: request.clone(),
                     debug_raw: self.options.debug_raw,
                     // After a reply that reasoned until the output limit, the retry reasons less (the module doc).
-                    effort_cap: self.reasoning_cut_off.then_some(if self.cut_offs >= 2 {
-                        CUT_OFF_LAST_RETRY_EFFORT
-                    } else {
-                        CUT_OFF_RETRY_EFFORT
-                    }),
+                    effort_cap: match self.effort_drops {
+                        0 => None,
+                        1 => Some(CUT_OFF_RETRY_EFFORT),
+                        _ => Some(CUT_OFF_LAST_RETRY_EFFORT),
+                    },
                 };
                 // The host's permit first (a busy provider or machine makes the step wait here). A stop while it waits
                 // goes on to the provider, which sends nothing for a stopped request and ends the stream.
@@ -1500,6 +1576,7 @@ impl LoopState {
                         }
                         // A reply stuck repeating itself is stopped while it streams, not after it ran its course.
                         if reply.looped {
+                            request.cancel();
                             self.decide(reply, wrap_up);
                         } else {
                             self.phase = Phase::Streaming { stream, reply, wrap_up, request, permit };
@@ -1522,7 +1599,7 @@ impl LoopState {
                 {
                     // A fresh history (the summary and a note): none of it was sent yet, and the pages read are gone.
                     self.sent_len = 0;
-                    self.read_pages.clear();
+                    self.fresh_start();
                     self.emit(LoopEvent::Compacted);
                     if self.aborted() {
                         return self.finish(StopReason::Aborted);
@@ -1545,6 +1622,9 @@ impl LoopState {
                         images,
                     );
                     self.emit(LoopEvent::Note { kind: NoteKind::Figures, text: note });
+                }
+                if std::mem::take(&mut self.final_turn) {
+                    self.push_note(NoteKind::ToolLoop, REPEATS_FINAL_NOTE);
                 }
                 self.quiet_calls += runs.len() as u32;
                 self.checkpoint_done |= runs.iter().any(|r| !r.changed.is_empty());
@@ -1682,12 +1762,18 @@ impl LoopState {
             // model is told. Twice in a row ends the run.
             StepOutcome::TextLoop => {
                 self.text_loops += 1;
-                let continued = self.text_loops == 1;
+                // Reasoning that went round in circles gets a second try, each with less effort, like one that ran
+                // into the output limit.
+                let reasoning = reply.looped_in_reasoning;
+                let continued = self.text_loops == 1 || (reasoning && self.text_loops <= MAX_REASONING_LOOPS);
                 self.emit(LoopEvent::TextLoop { continued });
                 if !continued {
                     return self.finish(StopReason::Loop);
                 }
-                self.push_note(NoteKind::TextLoop, TEXT_LOOP_NOTE);
+                if reasoning {
+                    self.effort_drops += 1;
+                }
+                self.push_note(NoteKind::TextLoop, if reasoning { REASONING_LOOP_NOTE } else { TEXT_LOOP_NOTE });
                 self.next_step();
             }
             // The provider gave up on a reply that degenerated twice (#96): it was discarded, so nothing of it reaches
@@ -1745,7 +1831,7 @@ impl LoopState {
                     StepOutcome::CutOff => self.cut_off(reply),
                     _ => {
                         self.cut_offs = 0;
-                        self.reasoning_cut_off = false;
+                        self.effort_drops = 0;
                         self.run_calls(reply, aborted);
                     }
                 }
@@ -1771,7 +1857,7 @@ impl LoopState {
                 // The hook rewrote the history (as a mid-turn compaction does): none of it was carried by a request
                 // that got through, so "send now" may join its last user turn until the resend below carries it.
                 self.sent_len = 0;
-                self.read_pages.clear();
+                self.fresh_start();
                 self.overflows += 1;
                 let tool_choice = if wrap_up.is_some() { ToolChoice::None } else { ToolChoice::Auto };
                 // The rewritten history may have lost the step limit's note: the wrap-up asks for it again.
@@ -1806,7 +1892,7 @@ impl LoopState {
         // A reply that was all reasoning did nothing: up to MAX_REASONING_CUT_OFFS in a row get another try.
         let only_reasoning = reply.reasoned && reply.text.is_empty() && reply.calls.is_empty();
         let continued = self.cut_offs == 1 || (only_reasoning && self.cut_offs <= MAX_REASONING_CUT_OFFS);
-        self.reasoning_cut_off = only_reasoning && continued;
+        self.effort_drops = if only_reasoning && continued { (self.effort_drops + 1).max(self.cut_offs) } else { 0 };
         // The history first, so it's valid even if the consumer stops at one of the events below.
         for call in &reply.calls {
             self.push_result(call, not_run::CUT_OFF);
@@ -1825,17 +1911,20 @@ impl LoopState {
     /// Tool-loop detection, then the calls (or the end of the run, for a plain answer).
     fn run_calls(&mut self, reply: StepReply, aborted: bool) {
         let calls = reply.calls;
-        let hit = !aborted && !calls.is_empty() && {
-            let keys = calls
-                .iter()
-                .map(|call| {
-                    let key = make_tool_key(&call.name, &call.arguments);
-                    let last = self.last_result.get(&Self::call_key(call)).map(|h| format!("{h:x}")).unwrap_or_default();
-                    ToolCallKey { args: format!("{}\u{0}{last}", key.args), name: key.name }
-                })
-                .collect();
-            tool_loop_detected(&mut self.tool_loop, keys)
-        };
+        let keys: Vec<ToolCallKey> = calls
+            .iter()
+            .map(|call| {
+                let key = make_tool_key(&call.name, &call.arguments);
+                let last = self.last_result.get(&Self::call_key(call)).map(|h| format!("{h:x}")).unwrap_or_default();
+                ToolCallKey { args: format!("{}\u{0}{last}", key.args), name: key.name }
+            })
+            .collect();
+        // Waiting isn't looping: what such a call returns changes with time, and so may what the others read.
+        let waiting = calls.iter().any(|call| waits(&call.name, &call.arguments));
+        if waiting {
+            self.tool_loop.forget_steps();
+        }
+        let hit = !aborted && !calls.is_empty() && !waiting && tool_loop_detected(&mut self.tool_loop, keys.clone());
         // The first time every call is answered with the note (showing the call) instead of running; after the
         // warning, with the final-turn note; after that the turn stops, every call answered (the history must be
         // valid) with what happened (Marv: the cut-off text, which misled the model).
@@ -1843,12 +1932,12 @@ impl LoopState {
             // A loop that only reads costs a step and changes nothing: warned about longer before it can end the run.
             let names: Vec<&str> = calls.iter().map(|c| c.name.as_str()).collect();
             let verdict = if only_reads(&names) { self.tool_loop.escalate_read_only() } else { self.tool_loop.escalate() };
-            let repeats = self.tool_loop.history.len();
             let outputs: Vec<String> = calls
                 .iter()
-                .map(|call| match verdict {
-                    LoopVerdict::Warn => tool_loop_note(repeats, &call.name, &call.arguments),
-                    LoopVerdict::FinalChance => tool_loop_final_note(repeats, &call.name, &call.arguments),
+                .zip(&keys)
+                .map(|(call, key)| match verdict {
+                    LoopVerdict::Warn => tool_loop_note(self.tool_loop.times(key), &call.name, &call.arguments),
+                    LoopVerdict::FinalChance => tool_loop_final_note(self.tool_loop.times(key), &call.name, &call.arguments),
                     LoopVerdict::Stop => not_run::TOOL_LOOP.to_string(),
                 })
                 .collect();
@@ -1887,22 +1976,28 @@ impl LoopState {
                 return self.finish(StopReason::End);
             }
             // #90: a plain answer that announces its next step ("Now checking issue #7 before
-            // commenting:") is how a turn dies halfway. Once per turn, say "continue" like a
-            // user would; a second announcement just ends the run, still logged.
+            // commenting:") is how a turn dies halfway. Say "continue" like a user would; a second announcement
+            // with no real work since just ends the run, still logged.
             if !aborted && announces_next_step(&reply.text) {
-                let continued = !self.announced;
-                self.announced = true;
+                let continued = self.announced == 0
+                    || (self.announced < MAX_ANNOUNCED_CONTINUES && self.since_announced.len() >= TOOL_LOOP_PROGRESS);
                 self.emit(LoopEvent::AnnouncedStep { continued });
                 if continued {
+                    self.announced += 1;
+                    self.since_announced.clear();
                     self.push_note(NoteKind::AnnouncedStep, ANNOUNCED_STEP_NOTE);
                     return self.next_step();
                 }
             }
-            // "All tests pass" with nothing run since this turn's last change: once per turn, ask for the run or a
-            // plain "not run" (`crate::claims`).
-            if !aborted && self.unchecked_change && !self.claim_noted && claims_a_passing_check(&reply.text) {
+            // "All tests pass" with nothing run since this turn's last change, or after a run that failed: once per
+            // turn, ask for the run or a plain "not run" (`crate::claims`).
+            if !aborted
+                && !self.claim_noted
+                && let Some(note) = self.check.note()
+                && claims_a_passing_check(&reply.text)
+            {
                 self.claim_noted = true;
-                self.push_note(NoteKind::UncheckedClaim, UNCHECKED_CLAIM_NOTE);
+                self.push_note(NoteKind::UncheckedClaim, &note);
                 return self.next_step();
             }
             // #319: `marv -p` doesn't end while its background subagents run: their reports are read first.
@@ -1917,7 +2012,7 @@ impl LoopState {
         // Every call must get a result, even after an interrupt or a "no": a request with an
         // unanswered tool call is rejected by the API. `Drop` covers a consumer that stops.
         self.in_flight = InFlight { calls, answered: 0 };
-        self.phase = Phase::Tools(Tools { groups, next_group: 0, group: None, declined: false, runs: Vec::new() });
+        self.phase = Phase::Tools(Tools { groups, next_group: 0, group: None, declined: false, runs: Vec::new(), repeated: 0 });
     }
 
     /// #59: the wrap-up reply at a hard step limit. Whatever it says goes in; any call it makes
@@ -1972,6 +2067,10 @@ impl LoopState {
             }
             (texts, reports)
         };
+        self.fresh_start();
+        if !texts.is_empty() {
+            self.tool_loop.forgive();
+        }
         for text in texts {
             self.emit(LoopEvent::SentNow { text });
         }
@@ -2096,27 +2195,46 @@ impl LoopState {
                 if let Some(reason) = &run.invalid {
                     self.invalid.insert(Self::call_key(&call), reason.clone());
                 }
-                // Progress for the tool-loop guard: a call that ran and succeeded (not a guard's "not run" note).
+                let ran = run.result.summary.as_deref() != Some("not run") && !run.declined;
+                let unchanged = failed_unchanged(&call.name, run.invalid.is_some(), run.result.is_error, &run.changed);
+                let repeat = if ran {
+                    self.repeats.record(&call.name, &call.arguments, &run.result.output, run.result.is_error, unchanged)
+                } else {
+                    None
+                };
+                // Progress for the tool-loop guard: a call that ran and succeeded (not a guard's "not run" note), and
+                // that didn't only return what it had returned before.
                 if run.invalid.is_none()
+                    && repeat.is_none()
                     && !run.result.is_error
                     && !run.declined
                     && run.result.summary.as_deref() != Some("not run")
                 {
-                    self.tool_loop.progressed(make_tool_key(&call.name, &call.arguments));
+                    let key = make_tool_key(&call.name, &call.arguments);
+                    if self.announced > 0 && self.since_announced.len() < TOOL_LOOP_PROGRESS {
+                        self.since_announced.insert(key.clone());
+                    }
+                    self.tool_loop.progressed(key);
                 }
-                if run.result.summary.as_deref() != Some("not run") && !run.declined {
+                if ran {
                     self.read_pages.record(&call.name, &call.arguments, &run.result.output);
                     // A command that ran checks whatever it checked; a change after it is unchecked again.
                     if run.invalid.is_none() {
                         if self.options.runner.kind(&call) == ToolKind::Execute {
-                            self.unchecked_change = false;
+                            self.check.after_command(&call.name, &call.arguments, &run.result.output, run.result.is_error);
                         } else if !run.changed.is_empty() {
-                            self.unchecked_change = true;
+                            self.check = Check::Unchecked;
                         }
                     }
                 }
                 let footer = time_left_note(self.options.deadline);
-                self.answer_with(&call, &run.result.output, &footer);
+                // After the tool's own text, in the history only (like the footer): the guards compare that text.
+                let note = repeat.as_ref().map(|r| format!("\n\n{}", r.note)).unwrap_or_default();
+                self.answer_with(&call, &run.result.output, &format!("{note}{footer}"), unchanged);
+                if let Some(repeat) = repeat {
+                    tools.repeated += usize::from(repeat.looping);
+                    self.emit(LoopEvent::Note { kind: NoteKind::ToolLoop, text: repeat.note });
+                }
                 if !footer.is_empty() {
                     self.emit(LoopEvent::Note { kind: NoteKind::TimeLeft, text: footer.trim().to_string() });
                 }
@@ -2202,6 +2320,20 @@ impl LoopState {
         } else if self.failure_stop {
             self.finish(StopReason::Loop);
         } else {
+            // A step that only repeated earlier results. The calls ran (each result says it's the same again), and
+            // changed nothing, so it's escalated like a loop of reads.
+            if tools.repeated > 0 && tools.repeated == tools.runs.len() {
+                let verdict = self.tool_loop.escalate_read_only();
+                self.emit(LoopEvent::ToolLoop { continued: verdict != LoopVerdict::Stop });
+                match verdict {
+                    LoopVerdict::Warn => {}
+                    LoopVerdict::FinalChance => self.final_turn = true,
+                    LoopVerdict::Stop => {
+                        self.finish(StopReason::Loop);
+                        return true;
+                    }
+                }
+            }
             self.phase = Phase::Full(std::mem::take(&mut tools.runs));
         }
         true
@@ -2497,7 +2629,10 @@ mod tests {
 
     #[test]
     fn tool_loop_note_counts_the_repeats() {
-        assert!(tool_loop_note(4, "read_file", "{}").starts_with("Marv: you have made this exact call 4 times in a row"));
+        assert!(
+            tool_loop_note(4, "read_file", "{}")
+                .starts_with("Marv: you have made this exact call 4 times since anything changed")
+        );
     }
 
     #[test]
@@ -3238,7 +3373,7 @@ mod tests {
     }
 
     // A reply that announces its next step ("Now checking issue #7 before commenting:") but
-    // makes no tool call ends the run halfway (#90). The loop says "continue" once per turn,
+    // makes no tool call ends the run halfway (#90). The loop says "continue" (again only after real work),
     // like a user would.
 
     fn announced(text: &str) -> Vec<ProviderEvent> {
@@ -3294,6 +3429,10 @@ mod tests {
             let mut run = ok("ok", call.name.clone());
             if call.name == "write_file" {
                 run.changed = vec!["a.rs".into()];
+            }
+            // `false …` fails, any other command works.
+            if let Some(command) = arg(&call, "command").as_str() {
+                run.result.output = format!("ok\n\n[exit code {}]", if command.starts_with("false") { 101 } else { 0 });
             }
             Ok(run)
         }
@@ -3366,6 +3505,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_passing_claim_after_a_look_at_the_diff_or_a_failed_run_gets_a_note() {
+        for (commands, note) in [
+            (vec!["git diff"], Some(UNCHECKED_CLAIM_NOTE.to_string())),
+            (vec!["false && cargo test"], Some(failed_claim_note("exit code 101"))),
+            (vec!["false && cargo test", "git status"], Some(failed_claim_note("exit code 101"))),
+            (vec!["false && cargo test", "cargo test"], None),
+            (vec!["cargo test", "false && git push"], None),
+        ] {
+            let mut script = vec![use_tools(&[named("c0", "write_file")])];
+            script.extend(commands.iter().enumerate().map(|(i, c)| use_tools(&[bash_call(&format!("b{i}"), c)])));
+            script.extend([say("Fixed. All tests pass."), say("Not run.")]);
+            let provider = Arc::new(ScriptedProvider::new(script));
+            let events = collect(claim_options(provider.clone(), &history(vec![user("go")]))).await;
+            assert_eq!(notes(&events, NoteKind::UncheckedClaim), note.iter().cloned().collect::<Vec<_>>(), "{commands:?}");
+            assert_eq!(provider.requests().len(), 2 + commands.len() + usize::from(note.is_some()));
+            assert_eq!(end(&events), Some(StopReason::End));
+        }
+    }
+
+    #[tokio::test]
     async fn a_second_passing_claim_ends_the_run() {
         let provider = Arc::new(ScriptedProvider::new(vec![
             use_tools(&[named("c1", "write_file")]),
@@ -3415,6 +3574,26 @@ mod tests {
         let notes =
             snapshot(&h).iter().filter(|t| matches!(t, ChatTurn::User { text, .. } if text == ANNOUNCED_STEP_NOTE)).count();
         assert_eq!(notes, 1);
+    }
+
+    #[tokio::test]
+    async fn an_announced_step_after_real_work_is_continued_again_up_to_three_times() {
+        let work = |round: usize, n: usize| {
+            (0..n).map(move |i| use_tools(&[call(&format!("c{round}-{i}"), &format!("f{round}-{i}.ts"))]))
+        };
+        let run = async |n: usize| {
+            let mut script = Vec::new();
+            for round in 0..6 {
+                script.extend(work(round, n));
+                script.push(announced("Now running the tests:"));
+            }
+            collect(options(Arc::new(ScriptedProvider::new(script)), &history(vec![user("go")]), plain())).await
+        };
+        let events = run(TOOL_LOOP_PROGRESS).await;
+        assert_eq!(announced_steps(&events), [true, true, true, false]);
+        assert_eq!(end(&events), Some(StopReason::End));
+        // Too little work in between: the second ends the run, as before.
+        assert_eq!(announced_steps(&run(TOOL_LOOP_PROGRESS - 1).await), [true, false]);
     }
 
     #[tokio::test]
@@ -4706,6 +4885,57 @@ mod tests {
         assert_eq!(end(&events), Some(StopReason::End));
     }
 
+    fn reason(pieces: impl Iterator<Item = String>) -> Vec<ProviderEvent> {
+        let mut events: Vec<_> = pieces.map(ProviderEvent::ThinkingDelta).collect();
+        events.push(ProviderEvent::ToolCall(call("c9", "a.ts")));
+        events.push(ProviderEvent::Done { reason: Some("tool_calls".into()) });
+        events
+    }
+
+    #[tokio::test]
+    async fn reasoning_that_goes_round_in_circles_is_stopped_and_asked_again_with_less_effort() {
+        let circles = || {
+            reason((0..600).map(|i| {
+                // Longer than the 64 bytes the provider's own guard looks for, in pieces that don't line up with it.
+                let sentence = "Wait, let me reconsider whether the parser should handle the trailing comma in this case. ";
+                sentence.chars().cycle().skip(i * 31).take(31).collect()
+            }))
+        };
+        let provider =
+            Arc::new(ScriptedProvider::new(vec![circles(), circles(), use_tools(&[call("c1", "a.ts")]), say("Done.")]));
+        let h = history(vec![user("go")]);
+        let events = collect(options(provider.clone(), &h, plain())).await;
+        assert_eq!(text_loops(&events), [true, true]);
+        assert_eq!(end(&events), Some(StopReason::End));
+        // Stopped after about 4 KB of it each time, not after all 18 KB; its call never ran.
+        assert!(count(&events, |e| matches!(e, LoopEvent::ThinkingDelta(_))) < 2 * 250);
+        assert_eq!(starts(&events), ["c1"]);
+        let requests = provider.requests();
+        assert_eq!(requests[1].0.last(), Some(&user(&format!("go\n\n{REASONING_LOOP_NOTE}"))));
+        let caps: Vec<_> = requests.iter().map(|(_, o)| o.effort_cap).collect();
+        assert_eq!(caps, [None, Some(CUT_OFF_RETRY_EFFORT), Some(CUT_OFF_LAST_RETRY_EFFORT), None]);
+
+        let stuck = (0..5).map(|_| circles()).collect();
+        let events = collect(options(Arc::new(ScriptedProvider::new(stuck)), &history(vec![user("go")]), plain())).await;
+        assert_eq!(text_loops(&events), [true, true, false]);
+        assert_eq!(end(&events), Some(StopReason::Loop));
+    }
+
+    #[tokio::test]
+    async fn reasoning_through_many_similar_cases_is_left_alone() {
+        let cases = (0..200).map(|i| {
+            format!(
+                "Wait, let me reconsider whether the parser should handle case {i} of the grammar in this way. Yes, it should.\n"
+            )
+        });
+        // A short phrase it keeps coming back to, too.
+        let musing = (0..100).map(|i| format!("Hmm, wait. Let me think about it. What about token {i}?\n"));
+        let provider = Arc::new(ScriptedProvider::new(vec![reason(cases), reason(musing), say("Done.")]));
+        let events = collect(options(provider, &history(vec![user("go")]), plain())).await;
+        assert!(text_loops(&events).is_empty());
+        assert_eq!(end(&events), Some(StopReason::End));
+    }
+
     #[tokio::test]
     async fn varied_text_doesnt_trigger_a_text_loop() {
         let text = [
@@ -4860,7 +5090,7 @@ mod tests {
         let read = |id: String, path: &str| use_tools(&[read_call(&id, path, serde_json::json!({}))]);
         let mut script: Vec<_> = (1..=4).map(|i| read(format!("a{i}"), "a.ts")).collect();
         // Genuine progress: distinct calls that ran and succeeded.
-        script.extend((0..crate::repetition::TOOL_LOOP_PROGRESS).map(|i| read(format!("p{i}"), &format!("f{i}.ts"))));
+        script.extend((0..TOOL_LOOP_PROGRESS).map(|i| read(format!("p{i}"), &format!("f{i}.ts"))));
         script.extend((1..=4).map(|i| read(format!("b{i}"), "b.ts")));
         script.push(say("Done."));
         let events = collect(options(Arc::new(ScriptedProvider::new(script)), &history(vec![user("go")]), plain())).await;
@@ -5097,7 +5327,7 @@ mod tests {
         assert_eq!(tool_loops(&events), [true, true]);
         let texts = tool_texts(&history);
         assert_eq!(texts[..3], ["ENOENT: a.ts", "ENOENT: a.ts", "ENOENT: a.ts"]);
-        assert!(texts[3].starts_with("Marv: you have made this exact call 4 times in a row"), "{}", texts[3]);
+        assert!(texts[3].starts_with("Marv: you have made this exact call 4 times since anything changed"), "{}", texts[3]);
         assert!(!texts.iter().any(|t| t.contains("This exact call was refused")));
     }
 
@@ -5119,6 +5349,203 @@ mod tests {
         let events = collect(options(Arc::new(ScriptedProvider::new(script)), &history(vec![user("go")]), plain())).await;
         assert_eq!(tool_loops(&events), [true]);
         assert_eq!(end(&events), Some(StopReason::End)); // no more scripted steps after the warning
+    }
+
+    /// Runs `script` against the plain runner: the events and what the calls returned.
+    async fn reads(script: Vec<Vec<&str>>) -> (Vec<LoopEvent>, Vec<String>) {
+        let mut n = 0;
+        let mut script: Vec<_> = script
+            .into_iter()
+            .map(|step| {
+                let calls: Vec<ToolCall> = step
+                    .into_iter()
+                    .map(|path| {
+                        n += 1;
+                        let name = if path.starts_with("write:") { "write_file" } else { "read_file" };
+                        ToolCall { name: name.into(), ..read_call(&format!("c{n}"), path, serde_json::json!({})) }
+                    })
+                    .collect();
+                use_tools(&calls)
+            })
+            .collect();
+        script.push(say("Done."));
+        let history = history(vec![user("go")]);
+        let events = collect(options(Arc::new(ScriptedProvider::new(script)), &history, plain())).await;
+        (events, tool_texts(&history))
+    }
+
+    #[tokio::test]
+    async fn a_loop_over_three_reads_is_warned_about_in_the_fourth_round_and_ends_when_stuck() {
+        let (events, texts) = reads(["a", "b", "c"].repeat(4).into_iter().map(|p| vec![p]).collect()).await;
+        assert_eq!(tool_loops(&events), [true; 3]);
+        assert_eq!(end(&events), Some(StopReason::End));
+        // It ran (the result might have been new), and its result says how often it came back the same.
+        assert_eq!(texts[9], format!("contents of a\n\n{}", crate::repetition::same_result_note(4)));
+        assert!(!texts[8].contains("Marv:"));
+
+        let (events, _) = reads(["a", "b", "c"].repeat(20).into_iter().map(|p| vec![p]).collect()).await;
+        assert_eq!(tool_loops(&events), [true, true, true, true, true, true, false]);
+        assert_eq!(notes(&events, NoteKind::ToolLoop).iter().filter(|n| *n == REPEATS_FINAL_NOTE).count(), 1);
+        assert_eq!(end(&events), Some(StopReason::Loop));
+    }
+
+    #[tokio::test]
+    async fn a_loop_whose_steps_differ_in_size_is_warned_about() {
+        let round = || [vec!["a", "b"], vec!["c"]];
+        let (events, _) = reads((0..4).flat_map(|_| round()).collect()).await;
+        assert_eq!(tool_loops(&events), [true; 2]);
+        // A change in between: reading again is legitimate.
+        let (events, _) = reads((0..6).flat_map(|_| [vec!["a", "b"], vec!["c"], vec!["write:a"]]).collect()).await;
+        assert!(tool_loops(&events).is_empty());
+        // So is a repeated read next to a new one: told, never escalated.
+        let names: Vec<String> = (0..12).map(|i| format!("f{i}")).collect();
+        let (events, texts) = reads(names.iter().map(|f| vec!["a", f.as_str()]).collect()).await;
+        assert!(tool_loops(&events).is_empty());
+        assert!(texts[22].contains("Marv: this is the 12th time"), "{}", texts[22]);
+        assert_eq!(end(&events), Some(StopReason::End));
+    }
+
+    /// `edit_file` fails until `a.rs` was read since the runner started (never, when `never`); anything else is fine.
+    fn editing(never: bool) -> (Arc<AtomicUsize>, FakeRunner) {
+        let (edits, read) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let count = edits.clone();
+        let run: RunFn = Arc::new(move |c, _| {
+            let mut run = ok("ok", c.id.clone());
+            match c.name.as_str() {
+                "read_file" => _ = read.fetch_add(1, Ordering::SeqCst),
+                "edit_file" => {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    if never || read.load(Ordering::SeqCst) == 0 {
+                        run.result = ToolResult { output: "Can't edit a.rs".into(), summary: None, is_error: true };
+                    } else {
+                        run.changed = vec!["a.rs".into()];
+                    }
+                }
+                "bash" => run.result.output = "fn a() {}\n\n[exit code 0]".into(),
+                _ => {}
+            }
+            Box::pin(async move { Ok(run) })
+        });
+        (edits, FakeRunner { run, parallel: |_| false })
+    }
+    fn edit_call(i: usize) -> ToolCall {
+        ToolCall {
+            id: format!("e{i}"),
+            name: "edit_file".into(),
+            arguments: r#"{"path":"a.rs","old_string":"x","new_string":"y"}"#.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_same_failing_edit_is_told_then_gets_a_final_turn_then_ends_the_run() {
+        for between in [false, true] {
+            // Alone, and with the same read before each try.
+            let step = |i: usize| {
+                let read = read_call(&format!("r{i}"), "a.rs", serde_json::json!({}));
+                if between { vec![use_tools(&[read]), use_tools(&[edit_call(i)])] } else { vec![use_tools(&[edit_call(i)])] }
+            };
+            let (edits, runner) = editing(true);
+            let history = history(vec![user("go")]);
+            let script = Arc::new(ScriptedProvider::new((0..20).flat_map(step).collect()));
+            let events = collect(options(script, &history, runner)).await;
+            assert_eq!(end(&events), Some(StopReason::Loop), "{between}");
+            assert_eq!(tool_loops(&events), [true, true, true, true, true, true, false]);
+            assert!(edits.load(Ordering::SeqCst) <= 9);
+            let told = notes(&events, NoteKind::ToolLoop);
+            assert_eq!(told[0], crate::repetition::same_failure_note(3));
+            assert!(told.iter().any(|n| n == REPEATS_FINAL_NOTE));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_edit_refused_until_the_file_was_read_goes_through_with_no_note() {
+        let (edits, runner) = editing(false);
+        let read = read_call("r", "a.rs", serde_json::json!({}));
+        let script = vec![
+            use_tools(&[edit_call(1)]),
+            use_tools(&[edit_call(2)]),
+            use_tools(&[read]),
+            use_tools(&[edit_call(3)]),
+            say("Done."),
+        ];
+        let events = collect(options(Arc::new(ScriptedProvider::new(script)), &history(vec![user("go")]), runner)).await;
+        assert!(tool_loops(&events).is_empty() && notes(&events, NoteKind::ToolLoop).is_empty());
+        assert_eq!(edits.load(Ordering::SeqCst), 3);
+        assert_eq!(end(&events), Some(StopReason::End));
+    }
+
+    #[tokio::test]
+    async fn the_same_read_only_command_is_told_and_then_stopped() {
+        let cat = |i: usize| use_tools(&[bash_call(&format!("c{i}"), "cat src/a.rs")]);
+        let history = history(vec![user("go")]);
+        let script = Arc::new(ScriptedProvider::new((0..20).map(cat).collect()));
+        let events = collect(options(script, &history, editing(false).1)).await;
+        assert_eq!(tool_loops(&events), [true, true, true, true, true, true, false]);
+        assert_eq!(end(&events), Some(StopReason::Loop));
+        assert!(tool_texts(&history)[3].contains("the 4th time"));
+    }
+
+    /// Runs `calls`, one a step; the `n`th (from 1) returns what `output` says.
+    async fn one_by_one(
+        calls: Vec<ToolCall>,
+        output: impl Fn(usize) -> String + Send + Sync + 'static,
+    ) -> (Vec<LoopEvent>, usize) {
+        let ran = Arc::new(AtomicUsize::new(0));
+        let count = ran.clone();
+        let run: RunFn = Arc::new(move |c, _| {
+            let text = output(count.fetch_add(1, Ordering::SeqCst) + 1);
+            Box::pin(async move { Ok(ok(text, c.id.clone())) })
+        });
+        let mut script: Vec<_> = calls.iter().map(|c| use_tools(std::slice::from_ref(c))).collect();
+        script.push(say("Done."));
+        let runner = FakeRunner { run, parallel: |_| false };
+        let events = collect(options(Arc::new(ScriptedProvider::new(script)), &history(vec![user("go")]), runner)).await;
+        (events, ran.load(Ordering::SeqCst))
+    }
+    fn tool_call(i: usize, name: &str, args: serde_json::Value) -> ToolCall {
+        ToolCall { id: format!("t{i}"), name: name.into(), arguments: args.to_string() }
+    }
+
+    #[tokio::test]
+    async fn waiting_for_a_slow_job_is_not_a_loop() {
+        // A 35-minute build awaited with the default 300 s: the 4th wait was refused and the 6th ended the run.
+        let wait = |i| tool_call(i, "wait", serde_json::json!({"conditions": [{"type": "port", "port": 3000}]}));
+        let timed_out = |n: usize| if n < 7 { "Timed out after 300 s: none fired.".into() } else { "After 12 s: open.".into() };
+        let (events, ran) = one_by_one((1..=7).map(wait).collect(), timed_out).await;
+        assert!(tool_loops(&events).is_empty() && notes(&events, NoteKind::ToolLoop).is_empty());
+        assert_eq!((ran, end(&events)), (7, Some(StopReason::End)));
+
+        // A quiet build's log: every look runs, so the one with something new gets through.
+        let logs = |i| tool_call(i, "process", serde_json::json!({"action": "logs", "name": "build"}));
+        let quiet = |n: usize| if n < 8 { "Logs of build (running), last 1 line:\n...".into() } else { "built".into() };
+        let (events, ran) = one_by_one((1..=8).map(logs).collect(), quiet).await;
+        assert!(tool_loops(&events).is_empty());
+        assert_eq!(notes(&events, NoteKind::ToolLoop), (4..=7).map(crate::repetition::poll_note).collect::<Vec<_>>());
+        assert_eq!((ran, end(&events)), (8, Some(StopReason::End)));
+
+        // Reads between waits are looks at something that may have changed.
+        let mixed =
+            |i: usize| if i.is_multiple_of(2) { wait(i) } else { read_call(&format!("r{i}"), "log", serde_json::json!({})) };
+        let (events, ran) = one_by_one((1..=30).map(mixed).collect(), |n| format!("{}", n % 2)).await;
+        assert!(tool_loops(&events).is_empty() && notes(&events, NoteKind::ToolLoop).is_empty());
+        assert_eq!((ran, end(&events)), (30, Some(StopReason::End)));
+    }
+
+    #[tokio::test]
+    async fn waiting_for_what_never_happens_ends_in_the_end() {
+        let wait = |i| tool_call(i, "wait", serde_json::json!({"conditions": [{"type": "port", "port": 3000}]}));
+        let (events, ran) = one_by_one((1..=40).map(wait).collect(), |_| "Timed out after 300 s: none fired.".into()).await;
+        assert_eq!(tool_loops(&events), [true, true, true, true, true, true, false]);
+        assert_eq!((ran, end(&events)), (crate::repetition::WAIT_REPEATS + 6, Some(StopReason::Loop)));
+    }
+
+    #[tokio::test]
+    async fn the_loop_note_counts_that_calls_own_repeats() {
+        // Four other reads first: the note said 8 times in a row.
+        let (events, _) = reads(["w", "x", "y", "z", "a", "a", "a", "a"].map(|p| vec![p]).to_vec()).await;
+        let told = notes(&events, NoteKind::ToolLoop);
+        assert_eq!(told.len(), 1);
+        assert!(told[0].starts_with("Marv: you have made this exact call 4 times since anything changed"), "{}", told[0]);
     }
 
     #[tokio::test]
@@ -5225,6 +5652,64 @@ mod tests {
         assert!(tool_loops(&events).is_empty());
         assert_eq!((edits.load(Ordering::SeqCst), bash_runs.load(Ordering::SeqCst)), (1, 3));
         assert_eq!(end(&events), Some(StopReason::End));
+    }
+
+    #[tokio::test]
+    async fn a_failing_command_runs_again_when_the_person_says_so_or_a_background_agent_reports() {
+        // Refused before: "nothing changed in between", though the person had just started the server.
+        for person in [true, false] {
+            let (q, r) = (SendNow::new(), crate::background::BackgroundReports::default());
+            if !person {
+                r.started();
+            }
+            let ran = Arc::new(AtomicUsize::new(0));
+            let (queue, reports, count) = (q.clone(), r.clone(), ran.clone());
+            let run: RunFn = Arc::new(move |c, _| {
+                let n = count.fetch_add(1, Ordering::SeqCst) + 1;
+                // The third try was refused; then the word comes, during another call.
+                if c.name == "read_file" {
+                    if person {
+                        _ = queue.push("I started it, retry".into())
+                    } else {
+                        reports.finished("Fixed it.".into())
+                    }
+                    return Box::pin(async move { Ok(ok("text", c.id.clone())) });
+                }
+                let out = if n > 3 { "hi\n\n[exit code 0]" } else { "curl: (7) Failed to connect\n\n[exit code 7]" };
+                Box::pin(async move { Ok(ok(out, c.id.clone())) })
+            });
+            let curl = |i: usize| use_tools(&[bash_call(&format!("c{i}"), "curl localhost:3000")]);
+            let read = use_tools(&[read_call("r", "a", serde_json::json!({}))]);
+            let script = vec![curl(1), curl(2), curl(3), read, curl(4), say("It answers.")];
+            let h = history(vec![user("go")]);
+            let runner = FakeRunner { run, parallel: |_| false };
+            let provider = Arc::new(ScriptedProvider::new(script));
+            let events = collect(AgentOptions { send_now: Some(q), background: Some(r), ..options(provider, &h, runner) }).await;
+            assert_eq!(tool_loops(&events), [true], "only the third try, before the news");
+            assert_eq!(tool_texts(&h).last().map(String::as_str), Some("hi\n\n[exit code 0]"), "person: {person}");
+            assert_eq!(end(&events), Some(StopReason::End));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_runs_again_after_a_compaction_took_its_result_away() {
+        let read = |i: usize| use_tools(&[read_call(&format!("c{i}"), "a.ts", serde_json::json!({}))]);
+        let mut script: Vec<_> = (1..=4).map(read).collect();
+        script.push(say("Done."));
+        let h = history(vec![user("go")]);
+        let (steps, compacted) = (Arc::new(AtomicUsize::new(0)), h.clone());
+        let on_full: OnFull = Arc::new(move || {
+            let full = steps.fetch_add(1, Ordering::SeqCst) == 2;
+            if full {
+                *compacted.lock().unwrap() = vec![user("(summary)")];
+            }
+            Box::pin(async move { full })
+        });
+        let events =
+            collect(AgentOptions { on_full: Some(on_full), ..options(Arc::new(ScriptedProvider::new(script)), &h, plain()) })
+                .await;
+        assert!(tool_loops(&events).is_empty());
+        assert_eq!(tool_texts(&h), ["contents of a.ts"]);
     }
 
     #[tokio::test]

@@ -1478,6 +1478,9 @@ fn agents_text(agents: &[AgentType], problems: &[String], subagents: &[crate::ba
             if let Some(m) = &a.model {
                 details.push(format!("model: {m}"));
             }
+            if let Some(m) = &a.model_shorthand {
+                details.push(format!("model: {m} (when the session runs on Claude)"));
+            }
             let first = printable(a.description.lines().next().unwrap_or(""));
             let details = if details.is_empty() { String::new() } else { format!("\n  {}", details.join(" · ")) };
             format!("- `{}` *({})*: {first}{details}", a.name, a.source.label())

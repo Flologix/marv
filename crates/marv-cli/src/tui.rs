@@ -95,8 +95,6 @@ use tokio_util::sync::CancellationToken;
 
 /// How long the MCP servers get to shut down on the way out.
 const MCP_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
-/// Background processes get SIGTERM, then SIGKILL after 2 s (Marv #51).
-const PROCESSES_STOP_TIMEOUT: Duration = Duration::from_millis(2500);
 /// How long Herdr gets to hear that Marv left the pane.
 const HERDR_RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
 const WORKING: &str = "Marv is working: stop the current turn (Esc) before resuming another session.";
@@ -4232,14 +4230,14 @@ pub async fn run(
     // No wake-up from here on (the App's flush did this already, unless it failed first), then stop a turn still
     // running: its tools mustn't outlive the UI.
     bridge.close_mesh();
-    bridge.session().interrupt();
-    // Background processes stop with Marv (#51): SIGTERM, then SIGKILL after 2 s; their sandboxes also die with Marv
-    // if it's killed harder (bwrap's --die-with-parent).
-    let _ = tokio::time::timeout(PROCESSES_STOP_TIMEOUT, bridge.session().stop_processes()).await;
+    // Subagents too, which commit what they changed in their worktrees. Background processes stop with Marv (#51):
+    // SIGTERM, then SIGKILL after 2 s; their sandboxes also die with Marv if it's killed harder (bwrap's
+    // --die-with-parent). The user's sessionEnd hooks run.
+    let session = bridge.session();
+    let hurry = quit.signal().is_some();
     // Let servers shut down cleanly, but don't hang on one that won't.
-    {
-        let _ = tokio::time::timeout(MCP_CLOSE_TIMEOUT, tokio::spawn(async move { mcp.close().await })).await;
-    }
+    let servers = tokio::time::timeout(MCP_CLOSE_TIMEOUT, tokio::spawn(async move { mcp.close().await }));
+    let _ = tokio::join!(session.close_on_exit(hurry), servers);
     // Herdr stops showing an agent in this pane; no waiting on a Herdr that doesn't answer.
     if let Some(herdr) = herdr {
         let _ = tokio::time::timeout(HERDR_RELEASE_TIMEOUT, herdr.release()).await;

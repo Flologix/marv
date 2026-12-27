@@ -69,7 +69,12 @@ struct Server {
     sessions: Mutex<BTreeMap<String, Arc<Served>>>,
     /// One session built at a time, so two resumes of one saved session can't both go live.
     creating: tokio::sync::Mutex<()>,
+    /// Sessions a client closed that haven't finished it yet (a slow sessionEnd hook): the server's exit waits for them.
+    closing: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
+
+/// How long a request waits for a session to close.
+const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
 struct Served {
     session: MarvSession,
@@ -137,6 +142,7 @@ pub async fn run(options: ServeOptions, quit: crate::signals::Quit) -> i32 {
         default_cwd,
         sessions: Mutex::default(),
         creating: tokio::sync::Mutex::new(()),
+        closing: Mutex::default(),
     });
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     loop {
@@ -160,17 +166,44 @@ pub async fn run(options: ServeOptions, quit: crate::signals::Quit) -> i32 {
     }
     let all: Vec<Arc<Served>> =
         std::mem::take(&mut *server.sessions.lock().unwrap_or_else(|e| e.into_inner())).into_values().collect();
-    futures::future::join_all(all.iter().map(|served| close(served))).await;
+    let hurry = quit.signal().is_some();
+    futures::future::join_all(all.iter().map(|served| async move {
+        served.stop();
+        served.session.close_on_exit(hurry).await;
+        served.end_streams();
+    }))
+    .await;
+    let closing = std::mem::take(&mut *server.closing.lock().unwrap_or_else(|e| e.into_inner()));
+    let _ = tokio::time::timeout(CLOSE_WAIT, futures::future::join_all(closing)).await;
     0
 }
 
-/// Stops the session's turn, refuses what waits, saves and closes it, and ends its streams.
-async fn close(served: &Served) {
-    served.session.interrupt();
-    served.live.refuse_all();
-    let _ = tokio::time::timeout(Duration::from_secs(2), served.session.close()).await;
-    served.live.publish(json!({"type": "closed"}));
-    served.live.closed.cancel();
+impl Served {
+    /// Stops the session's turn and refuses what waits.
+    fn stop(&self) {
+        self.session.interrupt();
+        self.live.refuse_all();
+    }
+
+    fn end_streams(&self) {
+        self.live.publish(json!({"type": "closed"}));
+        self.live.closed.cancel();
+    }
+}
+
+impl Server {
+    /// Closes a session: the client waits [`CLOSE_WAIT`] at most, the closing goes on to its end.
+    async fn close(&self, served: &Served) {
+        served.stop();
+        let session = served.session.clone();
+        let mut closing = tokio::spawn(async move { session.close().await });
+        if tokio::time::timeout(CLOSE_WAIT, &mut closing).await.is_err() {
+            let mut all = self.closing.lock().unwrap_or_else(|e| e.into_inner());
+            all.retain(|task| !task.is_finished());
+            all.push(closing);
+        }
+        served.end_streams();
+    }
 }
 
 /// A response sent instead of going on (boxed: a `Response` is too big to be a cheap `Err`).
@@ -305,7 +338,7 @@ async fn session_route(
         (&Method::DELETE, []) => {
             let id = served.session.id();
             server.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-            close(served).await;
+            server.close(served).await;
             full(StatusCode::OK, json!({"closed": id}))
         }
         (&Method::POST, ["messages"]) => {
@@ -451,7 +484,7 @@ async fn create(server: &Arc<Server>, body: CreateBody) -> Response<Body> {
     };
     let id = session.id();
     if server.get(&id).is_some() {
-        let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
+        let _ = tokio::time::timeout(CLOSE_WAIT, session.close()).await;
         return error(StatusCode::CONFLICT, &format!("Session {id} is live already: use its id."));
     }
     session.run_start_hooks();

@@ -77,7 +77,7 @@ pub trait SessionMaker: Send + Sync {
 }
 
 /// `marv acp`: serves the editor on stdin/stdout until it closes stdin. Returns the exit code.
-pub async fn run() -> i32 {
+pub async fn run(quit: crate::signals::Quit) -> i32 {
     let (input, output) = match protocol_stdio() {
         Ok(io) => io,
         Err(e) => {
@@ -85,7 +85,7 @@ pub async fn run() -> i32 {
             return 1;
         }
     };
-    serve(input, output, Arc::new(ConfigMaker)).await;
+    serve(input, output, Arc::new(ConfigMaker), quit).await;
     0
 }
 
@@ -150,11 +150,12 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Serves one editor on `input`/`output` until `input` ends; then closes every session.
+/// Serves one editor on `input`/`output` until `input` ends or a signal says to quit; then closes every session.
 pub async fn serve(
     input: impl AsyncRead + Unpin + Send + 'static,
     output: impl AsyncWrite + Unpin + Send + 'static,
     maker: Arc<dyn SessionMaker>,
+    quit: crate::signals::Quit,
 ) {
     let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
     let writer = tokio::spawn(async move {
@@ -173,7 +174,12 @@ pub async fn serve(
         maker,
     });
     let mut lines = BufReader::new(input).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    loop {
+        let line = tokio::select! {
+            line = lines.next_line() => line,
+            () = quit.arrived() => break,
+        };
+        let Ok(Some(line)) = line else { break };
         if line.trim().is_empty() {
             continue;
         }
@@ -202,10 +208,8 @@ pub async fn serve(
     // The editor went away: questions waiting on it are answered no (their senders drop), sessions close.
     lock(&server.pending).clear();
     let sessions: Vec<Arc<AcpSession>> = lock(&server.sessions).drain().map(|(_, s)| s).collect();
-    for s in sessions {
-        s.session.interrupt();
-        let _ = tokio::time::timeout(Duration::from_secs(2), s.session.close()).await;
-    }
+    let hurry = quit.signal().is_some();
+    futures::future::join_all(sessions.iter().map(|s| s.session.close_on_exit(hurry))).await;
     drop(server);
     let _ = writer.await;
 }

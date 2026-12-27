@@ -66,6 +66,7 @@ pub mod sources;
 pub mod statusline;
 pub mod styles;
 pub mod subagent;
+mod subagent_compact;
 pub mod time;
 pub mod tool_draft;
 pub mod trajectory;

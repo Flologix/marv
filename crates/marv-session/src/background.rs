@@ -84,6 +84,8 @@ pub struct Launch {
     pub send_now: SendNow,
     pub cancel: CancellationToken,
     pub taint: Option<Arc<TaintState>>,
+    /// The follow-up this run is for; `None`: its first run.
+    pub message: Option<String>,
 }
 
 /// The answer to a follow-up: it went to a running subagent, or a finished one carries on.
@@ -102,6 +104,8 @@ pub struct Subagents {
     pub cancel: CancellationToken,
     /// A turn runs (the session sets it): a report that finishes outside one is announced through `on_notice`.
     turn_open: Arc<AtomicBool>,
+    /// One ended ([`Self::settled`]).
+    ended: Arc<tokio::sync::Notify>,
     on_change: Option<crate::session::Notify>,
     on_notice: Option<crate::session::Warn>,
 }
@@ -148,7 +152,7 @@ impl Subagents {
                 background,
                 line: String::new(),
             });
-            Launch { id, label: label.into(), input: input.clone(), history, send_now, cancel, taint: None }
+            Launch { id, label: label.into(), input: input.clone(), history, send_now, cancel, taint: None, message: None }
         };
         self.changed();
         launch
@@ -197,6 +201,7 @@ impl Subagents {
                 send_now,
                 cancel,
                 taint: entry.taint.clone(),
+                message: Some(message.to_string()),
             }
         };
         self.changed();
@@ -221,6 +226,11 @@ impl Subagents {
     /// waiting is dropped (it was answered by the report, which the main agent reads next), and a background one's
     /// `report` goes to [`Self::reports`].
     pub fn finished(&self, id: &str, taint: Arc<TaintState>, report: Option<String>) {
+        self.end(id, taint, report);
+        self.ended.notify_waiters();
+    }
+
+    fn end(&self, id: &str, taint: Arc<TaintState>, report: Option<String>) {
         let (label, stale) = {
             let mut kept = self.kept();
             let current = kept.conversation;
@@ -302,6 +312,28 @@ impl Subagents {
     /// Stops every background subagent (the session is closing).
     pub fn stop_all(&self) {
         self.cancel.cancel();
+    }
+
+    /// Whether any subagent, one the turn waits on or one in the background, is still running.
+    pub fn any_running(&self) -> bool {
+        self.kept().entries.iter().any(|e| e.running.is_some())
+    }
+
+    /// Once no subagent runs, or after `limit`. A stopped one still commits its worktree's changes: left alone, they
+    /// stay behind uncommitted.
+    pub async fn settled(&self, limit: std::time::Duration) {
+        let all = async {
+            loop {
+                let mut ended = std::pin::pin!(self.ended.notified());
+                // Before the look: one that ends in between is heard.
+                ended.as_mut().enable();
+                if !self.any_running() {
+                    return;
+                }
+                ended.await;
+            }
+        };
+        let _ = tokio::time::timeout(limit, all).await;
     }
 
     /// Every kept subagent, oldest first.

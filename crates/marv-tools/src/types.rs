@@ -300,6 +300,11 @@ pub trait Approver: Send + Sync {
 #[async_trait]
 pub trait BeforeChange: Send + Sync {
     async fn before_change(&self);
+    /// An edit's call is still being written: starts the slow part, whose result a [`Self::before_change`] that follows
+    /// uses. Nothing is said about it before that, and nothing needs it to come.
+    fn ahead(&self) {}
+    /// Something else ran first, or no edit came: what [`Self::ahead`] started no longer counts.
+    fn drop_ahead(&self) {}
 }
 
 /// The turn's checkpoint (marv-session's `checkpoints`): a snapshot of the project before the turn's first change, so

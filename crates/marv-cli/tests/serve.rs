@@ -221,3 +221,26 @@ fn a_session_is_driven_over_http_with_questions_and_approvals_answered_by_the_cl
     assert_eq!(status, 201, "{resumed}");
     assert_eq!(resumed["id"], id.as_str());
 }
+
+// The client gets its answer after 2 s, and the closing isn't dropped with it: a slow sessionEnd hook runs to its end,
+// even when the server is told to stop meanwhile.
+#[test]
+fn closing_a_session_with_a_slow_hook_answers_soon_and_still_finishes() {
+    let dirs = Dirs::new("slow-close");
+    let fake = FakeServer::start(vec![], Vec::new()).unwrap();
+    let mut settings = marv_oracle::runner::default_config(&fake.base_url());
+    let done = dirs.path().join("done");
+    settings.insert("hooks".into(), json!({"sessionEnd": [format!("sleep 3; touch '{}'", done.display())]}));
+    std::fs::write(dirs.path().join("config/config.json"), Value::Object(settings).to_string()).unwrap();
+    let mut served = start(&dirs);
+    let (status, created) = served.call("POST", "/sessions", Some(json!({})));
+    assert_eq!(status, 201, "{created}");
+    let asked = Instant::now();
+    let (status, _) = served.call("DELETE", &format!("/sessions/{}", created["id"].as_str().unwrap()), None);
+    assert_eq!(status, 200);
+    assert!(asked.elapsed() < Duration::from_millis(2900), "{:?}", asked.elapsed());
+    assert!(!done.exists());
+    assert!(Command::new("kill").arg(served.child.id().to_string()).status().unwrap().success());
+    served.child.wait().unwrap();
+    assert!(done.exists(), "the hook ran to its end");
+}

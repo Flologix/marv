@@ -557,6 +557,7 @@ impl<E: Clone + Send + Sync + 'static> Checker<E> {
             options,
             unavailable: AtomicBool::new(false),
             baseline: tokio::sync::Mutex::new(Baseline::NotTaken),
+            ahead: Mutex::default(),
         });
         let before = turn.clone();
         let kind = self.kind.clone();
@@ -636,6 +637,15 @@ struct Turn<E> {
     unavailable: AtomicBool,
     /// Held while the baseline is taken, so later callers wait for the same one, and while a step is checked.
     baseline: tokio::sync::Mutex<Baseline<E>>,
+    /// The baseline's command, started before the edit's call was all there ([`Turn::start_ahead`]).
+    ahead: Mutex<Option<Ahead>>,
+}
+
+/// A baseline's command already running: its result and how long it took, `None` when it couldn't run after all.
+/// Dropped, it stops.
+struct Ahead {
+    _stop: tokio_util::sync::DropGuard,
+    task: tokio::task::JoinHandle<Option<(CommandResult, u64)>>,
 }
 
 struct BaselineHook<E>(Arc<Turn<E>>);
@@ -651,6 +661,12 @@ impl<E: Clone + Send + Sync + 'static> marv_tools::BeforeChange for BaselineHook
         if let Baseline::NotTaken = *baseline {
             *baseline = Baseline::Taken(turn.take_baseline().await);
         }
+    }
+    fn ahead(&self) {
+        self.0.start_ahead();
+    }
+    fn drop_ahead(&self) {
+        locked(&self.0.ahead).take();
     }
 }
 
@@ -770,6 +786,65 @@ impl<E: Clone + Send + Sync + 'static> Turn<E> {
         });
     }
 
+    /// Runs the baseline's command now, for the [`Self::check`] that takes the baseline to use. Only the command: what it
+    /// says about the project, and everything the person hears of it, waits for an edit that really runs. A kind whose
+    /// cache isn't ready (cold, held by another session, low on space) starts nothing.
+    fn start_ahead(&self) {
+        let checker = &self.checker;
+        if self.unavailable.load(Ordering::SeqCst)
+            || checker.timeouts.load(Ordering::SeqCst) >= MAX_TIMEOUTS
+            || !self.baseline.try_lock().is_ok_and(|b| matches!(*b, Baseline::NotTaken))
+        {
+            return;
+        }
+        let cache = checker.cache.clone().filter(|_| checker.kind.cache());
+        if cache.is_some() && !matches!(locked(&checker.scope).warm, Warm::Done) {
+            return;
+        }
+        let stop = self.options.cancel.child_token();
+        let (kind, shared, run, root, timeout) =
+            (checker.kind.clone(), checker.shared.clone(), self.run.clone(), self.options.root.clone(), checker.timeout);
+        let cancel = stop.clone();
+        let task = tokio::spawn(async move {
+            if kind.hidden(&root).is_some() {
+                return None;
+            }
+            let mut held = None;
+            if let Some(cache) = cache {
+                let key = repo_key(&root);
+                if cache.low_on_space().is_some() {
+                    return None;
+                }
+                let lock = cache.lock(&key, super::cache::LOCK_GRACE, &cancel).await?;
+                let dir = cache.key_dir(&key).ok()?;
+                held = Some((cache, key, lock, dir));
+            }
+            let dir = held.as_ref().map(|(.., dir)| dir.clone());
+            let pass = kind.pass(&root, dir.as_deref(), None)?;
+            let run = run(
+                CheckRun {
+                    command: pass.command,
+                    root: root.clone(),
+                    read_only: pass.read_only,
+                    writable: dir.into_iter().collect(),
+                    timeout,
+                },
+                cancel.clone(),
+            );
+            let started = Instant::now();
+            let result = run.await;
+            let ms = started.elapsed().as_millis() as u64;
+            if result.aborted || cancel.is_cancelled() {
+                return None;
+            }
+            if let Some((cache, key, lock, _)) = held {
+                after_cache_run(&cache, &shared, &key, &root, lock);
+            }
+            Some((result, ms))
+        });
+        *locked(&self.ahead) = Some(Ahead { _stop: stop.drop_guard(), task });
+    }
+
     /// The warm-up, if it's running: waits up to `baseline_wait` for it. `false`: it's still running.
     async fn wait_for_warm_up(&self) -> bool {
         let waiting = match &locked(&self.checker.scope).warm {
@@ -818,6 +893,12 @@ impl<E: Clone + Send + Sync + 'static> Turn<E> {
     /// the key folder mounted writable for this run only.
     async fn check(&self, pass: &CheckPass<E>, at: Option<&CacheAt>, baseline: bool) -> Option<(Vec<E>, u64)> {
         let (checker, cancel) = (&self.checker, &self.options.cancel);
+        // Before the key's lock, which it holds while it runs.
+        let ahead = if baseline { locked(&self.ahead).take() } else { None };
+        let ahead = match ahead {
+            Some(Ahead { _stop, task }) => task.await.ok().flatten(),
+            None => None,
+        };
         let mut lock = None;
         let mut writable = Vec::new();
         if let (Some(at), Some(cache)) = (at, checker.cache.as_ref()) {
@@ -848,8 +929,6 @@ impl<E: Clone + Send + Sync + 'static> Turn<E> {
                 }
             }
         }
-        // The timeout starts here, once the lock is held: a wait for it never counts as one.
-        let started = Instant::now();
         let run = CheckRun {
             command: pass.command.clone(),
             root: self.options.root.clone(),
@@ -857,8 +936,15 @@ impl<E: Clone + Send + Sync + 'static> Turn<E> {
             writable,
             timeout: checker.timeout,
         };
-        let result = (self.run)(run, cancel.clone()).await;
-        let ms = started.elapsed().as_millis() as u64;
+        // The timeout starts here, once the lock is held: a wait for it never counts as one.
+        let started = Instant::now();
+        let (result, ms) = match ahead {
+            Some(done) => done,
+            None => {
+                let result = (self.run)(run, cancel.clone()).await;
+                (result, started.elapsed().as_millis() as u64)
+            }
+        };
         if let (Some(at), Some(cache), Some(lock)) = (at, checker.cache.as_ref(), lock.take()) {
             after_cache_run(cache, &checker.shared, &at.key, &self.options.root, lock);
         }
@@ -1103,6 +1189,12 @@ impl marv_tools::BeforeChange for Together {
     async fn before_change(&self) {
         futures::future::join_all(self.0.iter().map(|b| b.before_change())).await;
     }
+    fn ahead(&self) {
+        self.0.iter().for_each(|b| b.ahead());
+    }
+    fn drop_ahead(&self) {
+        self.0.iter().for_each(|b| b.drop_ahead());
+    }
 }
 
 /// What the transcript shows for a checker's result, by its label: tsc's words as before (#187 kept them), the same
@@ -1339,6 +1431,46 @@ mod tests {
 
     fn unreadable(r: &CheckResult) -> bool {
         matches!(r, CheckOutcome::Failed { reason: FailReason::Unreadable, notify: true, tool: None, .. })
+    }
+
+    // The baseline waited for the whole edit to be written, though its name came seconds before.
+    #[tokio::test]
+    async fn a_baseline_started_ahead_is_used_once_and_a_dropped_one_says_nothing() {
+        let dir = project();
+        let fake = Fake::answers(vec![ok(ERR_X), ok(ERR_X)]);
+        let checker = diagnostics(&fake, true);
+        let log = turn(&checker, &dir);
+        let hook = log.checks.as_ref().unwrap().before_change.clone();
+        let ran = async |n| {
+            for _ in 0..200 {
+                if fake.count() == n {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            false
+        };
+        hook.ahead();
+        assert!(ran(1).await);
+        // Another tool ran first: what it changed belongs in the baseline.
+        hook.drop_ahead();
+        hook.ahead();
+        assert!(ran(2).await);
+        log.before_change().await;
+        hook.ahead();
+        assert_eq!(log.after_step(vec![edited(Some("src/a.ts"))]).await, None, "nothing new");
+        assert_eq!(fake.count(), 3, "one ahead, dropped; one used; the step's own");
+
+        // Unreadable, and no edit came: not a word, and it doesn't count.
+        let fake = Fake::answers(vec![failed("Segmentation fault")]);
+        let checker = diagnostics(&fake, true);
+        let log = turn(&checker, &dir);
+        let hook = log.checks.as_ref().unwrap().before_change.clone();
+        hook.ahead();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        hook.drop_ahead();
+        assert_eq!((fake.count(), log.results().len(), log.statuses().len()), (1, 0, 0));
+        assert!(!checker.told_unreadable.load(Ordering::SeqCst));
     }
 
     // #81's pipe check is the bash tool's: a user's check like `grep -r TODO src | wc -l` keeps its exit code.

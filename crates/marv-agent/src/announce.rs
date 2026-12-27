@@ -1,7 +1,8 @@
 //! Detects a reply that announces its next step but makes no tool call ("Now checking issue
 //! #7 before commenting:"). The model ended the turn there, so the run stopped before doing
 //! what it said (`reason: end`) — 2 of 6 GLM runs of `mcp-comment` did this while opencode
-//! did none. Marv (#90) then sends one automatic continue per turn, like a user would.
+//! did none. Marv (#90) then sends an automatic continue, like a user would: again
+//! only after real work since the last, at most [`MAX_ANNOUNCED_CONTINUES`] times a turn.
 //!
 //! marv-rs only (no Marv TS counterpart); the agent.rs header records the wiring.
 //!
@@ -45,6 +46,9 @@ pub fn summarizes_itself(text: &str) -> bool {
     .iter()
     .any(|p| first.starts_with(p))
 }
+
+/// How many announced steps one turn continues past, however much work lies between them (marv-rs).
+pub const MAX_ANNOUNCED_CONTINUES: u32 = 3;
 
 /// What the model is told after a reply that announced a step but called no tool (#90).
 pub const ANNOUNCED_STEP_NOTE: &str = "(Automatic note from Marv, the program running you) Your last reply announced your next step but made no tool call, so the run stopped. Take the step you announced now.";

@@ -34,7 +34,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -210,6 +210,11 @@ impl CompactFailure {
         }
     }
 }
+
+/// How long a client on its way out waits for `close()` (`close_on_exit`), the user's sessionEnd hooks aside.
+const CLOSE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long `close()` itself waits for stopped subagents to commit their worktrees.
+const SUBAGENTS_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// marv-rs #144: after a failed automatic summary, the next one waits until the context (last prompt + completion) has
 /// grown this much past the size at which it failed.
@@ -971,7 +976,11 @@ struct State {
     hook_task: Option<tokio::task::JoinHandle<()>>,
     /// Notification hooks still running (#304): `close()` waits for them, briefly.
     notifications: Vec<tokio::task::JoinHandle<()>>,
-    /// The first turn's checkpoint prune (a `git gc` in Marv's own git dir, at most once a day): close() waits for it,
+    /// Finishing the worktrees a killed Marv left (`worktree::recover`).
+    recovery: Option<tokio::task::JoinHandle<()>>,
+    /// `close()`'s work, from its first call: cancelled when it's done.
+    closing: Option<CancellationToken>,
+    /// The first turn's checkpoint prune (a `git gc` in Marv's own git dir, at most once a day): close() ends it,
     /// so nothing still writes in the config folder once the session is closed.
     prune_task: Option<tokio::task::JoinHandle<()>>,
     /// This conversation offers `radio_tx` (#124): it started with the radio on. Fixed until `clear()`.
@@ -996,6 +1005,9 @@ struct State {
     /// Snapshots, numbered; `written` is the last one on disk, per session file: a write that lost the race to a newer
     /// one of the same file is skipped.
     save_seq: u64,
+    /// The newest snapshot on its way to disk, per session file: a background write whose turn comes later leaves it to
+    /// that one.
+    queued: HashMap<String, Arc<AtomicU64>>,
     /// Keeps other Marvs out of this conversation's file.
     file_lock: crate::session_lock::SessionLock,
     /// A save failed: the person was told, once.
@@ -1178,6 +1190,75 @@ fn factory_of(
     match choice {
         ProviderChoice::Factory(f) => f.clone(),
         ProviderChoice::Option(o) => crate::config::provider_factory(o.clone(), thinking, reasoning_effort),
+    }
+}
+
+/// Starts what a file change waits for, the checkpoint and the checks' baseline, as soon as the model names the tool: a
+/// file's worth of arguments takes seconds to arrive. Both stay silent until the call really runs.
+struct EarlyStart {
+    /// By name: only reads; takes a checkpoint.
+    tools: HashMap<String, (bool, bool)>,
+    checkpoint: Option<Arc<CheckpointTurn>>,
+    baseline: Option<Arc<dyn marv_tools::BeforeChange>>,
+    /// The calls of the reply being written.
+    seen: std::collections::HashSet<usize>,
+    /// One of them does more than read. What comes after it starts when it runs: this one's changes come first.
+    changing: bool,
+}
+
+impl EarlyStart {
+    fn event(&mut self, event: &LoopEvent) {
+        match event {
+            LoopEvent::ToolCallDelta { index, name, .. } if self.seen.insert(*index) => {
+                let &(reads, checkpoint) = self.tools.get(name).unwrap_or(&(false, false));
+                if reads || std::mem::replace(&mut self.changing, true) {
+                    return;
+                }
+                // These two may only look.
+                if checkpoint
+                    && !matches!(name.as_str(), "codemod" | "code")
+                    && let Some(turn) = &self.checkpoint
+                {
+                    turn.ahead();
+                }
+                if matches!(name.as_str(), "edit_file" | "write_file" | "apply_patch" | "notebook_edit")
+                    && let Some(baseline) = &self.baseline
+                {
+                    baseline.drop_ahead(); // an earlier reply's
+                    baseline.ahead();
+                }
+            }
+            LoopEvent::Assistant { .. } => {
+                self.seen.clear();
+                self.changing = false;
+            }
+            LoopEvent::ToolStart { call, .. } => {
+                self.seen.clear();
+                self.changing = false;
+                let Some(&(reads, checkpoint)) = self.tools.get(&call.name) else { return };
+                if reads {
+                    return;
+                }
+                if !checkpoint && let Some(turn) = &self.checkpoint {
+                    turn.outdated();
+                }
+                if !matches!(call.name.as_str(), "edit_file" | "write_file" | "apply_patch" | "notebook_edit")
+                    && let Some(baseline) = &self.baseline
+                {
+                    baseline.drop_ahead();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// However the turn ends: no edit came.
+impl Drop for EarlyStart {
+    fn drop(&mut self) {
+        if let Some(baseline) = &self.baseline {
+            baseline.drop_ahead();
+        }
     }
 }
 
@@ -1631,6 +1712,8 @@ impl MarvSession {
             hook_stop: None,
             hook_task: None,
             notifications: Vec::new(),
+            closing: None,
+            recovery: None,
             prune_task: None,
             radio_offered: init.radio == Some(true) && init.mesh.is_some(),
             added: init.added.clone(),
@@ -1641,6 +1724,7 @@ impl MarvSession {
             radio_turn: RadioTurnFacts::default(),
             turn_open: None,
             save_seq: 0,
+            queued: HashMap::new(),
             file_lock: Default::default(),
             save_failed: Arc::default(),
             written: Arc::default(),
@@ -1707,7 +1791,24 @@ impl MarvSession {
         let system = session.build_system();
         session.state().system = system;
         session.lookup();
+        session.recover_worktrees();
         Ok(session)
+    }
+
+    /// The changes of subagents a killed Marv left in their worktrees go on their branches, in the background; the
+    /// person is told which.
+    fn recover_worktrees(&self) {
+        let init = &self.inner.init;
+        let (Some(dir), Ok(handle)) = (init.worktrees_dir.clone(), tokio::runtime::Handle::try_current()) else { return };
+        let (root, tell) = (init.root.clone(), init.on_notice.clone().or_else(|| init.on_warning.clone()));
+        self.state().recovery = Some(handle.spawn(async move {
+            for line in crate::worktree::recover(&root, &dir).await {
+                match &tell {
+                    Some(tell) => tell(line),
+                    None => tracing::warn!("{line}"),
+                }
+            }
+        }));
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -2808,6 +2909,8 @@ impl MarvSession {
             web: init.web,
             factory: factory.clone(),
             provider: provider.clone(),
+            window: provider.context_length().or(info.as_ref().and_then(|i| i.context)),
+            compact_tokens: self.state().compact_tokens,
             approver: client.clone(),
             always: always.clone(),
             sink: sink.clone(),
@@ -2944,6 +3047,16 @@ impl MarvSession {
         if mode == SessionMode::Plan {
             ctx.plan_mode = Some(Arc::new(SessionPlanMode { session: self.clone(), retool: retool.clone() }));
         }
+        let mut early = EarlyStart {
+            tools: tools
+                .iter()
+                .map(|t| (t.name().to_string(), (t.kind() == marv_core::ToolKind::Read, t.checkpoint())))
+                .collect(),
+            checkpoint: lock(pair).clone(),
+            baseline: ctx.before_change.clone(),
+            seen: Default::default(),
+            changing: false,
+        };
         let mut runner = SessionToolRunner::new(ctx, Arc::new(tools));
         runner.retool = Some(retool.clone());
         if init.nested_instructions {
@@ -3082,6 +3195,9 @@ impl MarvSession {
                 }
                 self.state().note_changed(number, &event);
                 self.turn_progress(&event);
+                if !stop.is_cancelled() {
+                    early.event(&event);
+                }
                 // After a call's result, or the mesh inbox read before the turn or between steps: anything but a delta.
                 let check_taint =
                     !matches!(event, LoopEvent::TextDelta(_) | LoopEvent::ThinkingDelta(_) | LoopEvent::ToolCallDelta { .. });
@@ -3829,10 +3945,8 @@ impl MarvSession {
         emit: Option<&Emit>,
     ) -> (marv_agent::agent::OverflowOutcome, CompactResult) {
         use marv_agent::agent::OverflowOutcome;
-        use marv_agent::compact::{
-            DROPPED_NOTE, MIN_HISTORY_BUDGET, V2_OVERFLOW_TARGETS, apply_drop, fit_for_summary, plan_drop, summary_instructions,
-        };
-        use marv_core::{estimate_history_tokens, estimate_tokens, estimate_turn_tokens};
+        use marv_agent::compact::{DROPPED_NOTE, OverflowRoom, apply_drop, fit_for_summary, plan_drop, summary_instructions};
+        use marv_core::{estimate_tokens, estimate_turn_tokens};
         // One notice per recovery for pages that couldn't be saved, however many levels tried.
         let once: Option<Emit> = emit.map(|emit| {
             let (emit, noticed) = (emit.clone(), Arc::new(AtomicBool::new(false)));
@@ -3858,27 +3972,9 @@ impl MarvSession {
         };
         let history = lock(&self.state().conversation.clone()).clone();
         let tools = self.offered().0;
-        // What every retried step sends whatever the history: the system prompt and the tools (kept in recovery: some
-        // upstreams reject a history with tool calls when no tools are defined).
-        let fixed_step = estimate_tokens(&system) + estimate_tokens(&serde_json::to_string(&tools).unwrap_or_default());
-        // A refusal that says the prompt's size calibrates the estimates (as the adapter's `tokens_per_byte` does).
-        let refusal = marv_provider::errors::overflow_numbers(error);
-        let estimated = estimate_history_tokens(&history) + fixed_step;
-        let known = self.context_length().filter(|w| *w > 0).or(refusal.map(|r| r.0));
-        // Without numbers, the request was at least the window: the estimate can't have been more than that.
-        let ratio = match (refusal, known) {
-            (Some((_, input)), _) => input as f64 / estimated.max(1) as f64,
-            (None, Some(window)) => (window as f64 / estimated.max(1) as f64).max(1.0),
-            (None, None) => 1.0,
-        }
-        .clamp(0.25, 8.0);
-        let window = known.unwrap_or((estimated as f64 * ratio) as u64);
-        let reserve = 8192.min(window / 8);
-        // Budgets in estimated tokens (the history is measured by the estimate).
-        let est = |real: f64| (real / ratio).max(0.0);
-        let (window_est, reserve_est, fixed_est) = (est(window as f64), est(reserve as f64), fixed_step as f64);
+        let room = OverflowRoom::measure(&history, &system, &tools, self.context_length(), error);
         let kind = self.summary_kind();
-        let instruction = estimate_tokens(&summary_instructions(kind, None)) as f64;
+        let instruction = summary_instructions(kind, None);
         let keep = self.summary_head(&history);
         // The turn holding the person's latest message: the newest user turn that contains it (Marv's notes may
         // follow it, or be merged into it).
@@ -3897,36 +3993,16 @@ impl MarvSession {
                 },
             )
         };
-        let fixed_real = (fixed_step as f64 * ratio) as u64;
-        let no_room = || {
-            let left = window.saturating_sub(fixed_real + reserve);
-            format!(
-                "After the system prompt and tool definitions (about {fixed_real} tokens) and room for the reply, only about {left} tokens of this model's {window}-token window are left for the conversation, which is too little to go on. Pick a model with a larger window (/model), or turn off MCP servers or tools you don't need (/mcp)."
-            )
-        };
         loop {
             if level > 3 {
                 // Every level was tried in this step: nothing is left.
                 let last = self.state().overflow_last_attempt;
-                return failed(3, if last { no_room() } else { error.to_string() });
+                return failed(3, if last { room.no_room() } else { error.to_string() });
             }
             if level == 3 {
-                let at_35 = 0.35 * window_est - fixed_est - reserve_est;
-                let (budget, last) = if at_35 >= MIN_HISTORY_BUDGET as f64 {
-                    (at_35, false)
-                } else if fixed_real >= window {
-                    return failed(
-                        3,
-                        format!(
-                            "The system prompt and tool definitions alone (about {fixed_real} tokens) are larger than this model's context window ({window} tokens). Pick a model with a larger window (/model), or turn off MCP servers or tools you don't need (/mcp)."
-                        ),
-                    );
-                } else {
-                    let room = window_est - fixed_est - reserve_est;
-                    if room < MIN_HISTORY_BUDGET as f64 {
-                        return failed(3, no_room());
-                    }
-                    (room, true)
+                let (budget, last) = match room.drop_budget() {
+                    Ok(budget) => budget,
+                    Err(why) => return failed(3, why),
                 };
                 // What's kept, then what's dropped: saved first, and listed after the note (the summary message
                 // isn't rewritten at this level).
@@ -3934,20 +4010,21 @@ impl MarvSession {
                 // The note and the page list (capped) are budgeted with the turns kept.
                 let note_tokens =
                     estimate_tokens(DROPPED_NOTE) + marv_tools::swap::MAX_TABLE_CHARS as u64 / marv_core::CHARS_PER_TOKEN;
-                let plan = plan_drop(&history, budget as u64, keep, note_tokens, person);
+                let plan = plan_drop(&history, budget, keep, note_tokens, person);
                 // The person's own message is never dropped; one larger than the whole window can't be sent at all.
                 if let Some(u) = plan.user
                     && plan.user_tokens.is_some()
-                    && estimate_turn_tokens(&history[u]) as f64 > window_est - fixed_est - reserve_est
+                    && estimate_turn_tokens(&history[u]) as f64 > room.left()
                 {
-                    let size = (estimate_turn_tokens(&history[u]) as f64 * ratio) as u64;
+                    let size = room.real(estimate_turn_tokens(&history[u]));
                     // It's left out of the history, so the next message doesn't meet the same wall (the person still
                     // has it in their transcript).
                     self.drop_person_message(&history, u);
                     return failed(
                         3,
                         format!(
-                            "Your message (about {size} tokens) is larger than this model's context window ({window} tokens), so it can't be sent. Shorten it, or pick a model with a larger window (/model)."
+                            "Your message (about {size} tokens) is larger than this model's context window ({} tokens), so it can't be sent. Shorten it, or pick a model with a larger window (/model).",
+                            room.window
                         ),
                     );
                 }
@@ -4006,12 +4083,11 @@ impl MarvSession {
                 level = 3;
                 continue;
             }
-            let budget = V2_OVERFLOW_TARGETS[level as usize] * window_est - fixed_est - instruction - reserve_est;
-            if budget < MIN_HISTORY_BUDGET as f64 {
+            let Some(budget) = room.summary_budget(level, &instruction) else {
                 level += 1;
                 continue;
-            }
-            let request = fit_for_summary(&history, budget as u64, keep, person);
+            };
+            let request = fit_for_summary(&history, budget, keep, person);
             // The tail shrinks from the first level: the full one is what just overflowed.
             let level_tail = match level {
                 0 => tail / 2,
@@ -4537,19 +4613,49 @@ impl MarvSession {
             return Ok(());
         };
         let transcript = self.transcript();
-        let (saved, seq, written) = {
-            let mut s = self.state();
-            let saved = self.snapshot(&mut s, transcript);
-            s.save_seq += 1;
-            let _ = s.file_lock.hold(&store.file(&self.inner.init.root, &saved.id));
-            (saved, s.save_seq, s.written.clone())
-        };
-        let mut written = written.lock().await;
-        if written.get(&saved.id).is_none_or(|last| seq > *last) {
-            store.save(&saved).await?;
-            written.insert(saved.id.clone(), seq);
-        }
+        let write = self.queue_write(&mut self.state(), store, transcript, true);
+        // On its own task: older writes leave the file to this one, so it must land even if the caller stops waiting.
+        tokio::spawn(write).await.map_err(std::io::Error::other)??;
         Ok(())
+    }
+
+    /// Takes the snapshot now; the future writes it. An older snapshot never lands after a newer one (saves overlap,
+    /// #202: mid-turn ones). `always`: it's written even with a newer one on its way, so its caller knows that what it
+    /// saw is on disk; otherwise it isn't, or a disk slower than the turn would write each of them in full.
+    fn queue_write(
+        &self,
+        s: &mut State,
+        store: Arc<SessionStore>,
+        transcript: Option<Vec<Message>>,
+        always: bool,
+    ) -> impl Future<Output = std::io::Result<()>> + Send + 'static {
+        let saved = self.snapshot(s, transcript);
+        s.save_seq += 1;
+        // From its second save on (there's no file before the first); a conversation left for a new id lets its lock go.
+        let _ = s.file_lock.hold(&store.file(&self.inner.init.root, &saved.id));
+        let (seq, written) = (s.save_seq, s.written.clone());
+        let newest = s.queued.entry(saved.id.clone()).or_default().clone();
+        newest.store(seq, Ordering::SeqCst);
+        async move {
+            let mut written = written.lock().await;
+            let newer = !always && newest.load(Ordering::SeqCst) > seq;
+            if !newer && written.get(&saved.id).is_none_or(|last| seq > *last) {
+                let id = saved.id.clone();
+                store.save_owned(saved).await?;
+                written.insert(id, seq);
+            }
+            Ok(())
+        }
+    }
+
+    /// Said once: a full disk fails every save, and the person believed the conversation was kept.
+    fn save_failure(&self, s: &State) -> impl Fn(std::io::Error) + Send + 'static {
+        let (warn, failed) = (self.inner.init.on_warning.clone(), s.save_failed.clone());
+        move |e| {
+            if let Some(warn) = warn.as_ref().filter(|_| !failed.swap(true, Ordering::Relaxed)) {
+                warn(format!("This conversation couldn't be saved ({e}): /resume may not have its latest turns."));
+            }
+        }
     }
 
     /// #202: the open turn's progress (a reply, a call started or ended): saved soon.
@@ -4610,8 +4716,10 @@ impl MarvSession {
                 }
             }
         };
-        // `s.saved` keeps no conversation (nothing reads it there): cloning it doesn't copy the history again.
+        // `s.saved` keeps no conversation and only the first message of the transcript (`first_message`; nothing reads
+        // the rest there): cloning it doesn't copy them again.
         s.saved.conversation = Vec::new();
+        s.saved.transcript = Vec::new();
         let mut saved = s.saved.clone();
         saved.cut_off = cut_off;
         // #212 review: the process that saved a cut-off turn, so a resume elsewhere can tell it's still alive.
@@ -4632,10 +4740,10 @@ impl MarvSession {
         saved.taint = Some(self.inner.taint.sources());
         saved.radio_requests = (!s.radio_requests.is_empty()).then(|| s.radio_requests.clone());
         saved.rewind = (!s.rewind_points.is_empty()).then(|| s.rewind_points.clone());
-        let conversation = std::mem::take(&mut saved.conversation);
+        let (conversation, transcript) = (std::mem::take(&mut saved.conversation), std::mem::take(&mut saved.transcript));
         s.saved = saved.clone();
-        saved.conversation = conversation;
-        saved
+        s.saved.transcript = transcript.iter().find(|m| m.role == Role::User).cloned().into_iter().collect();
+        SavedSession { conversation, transcript, ..saved }
     }
 
     /// The waiting save, now: before the conversation is swapped (clear, resume), or the timer would save the new one.
@@ -4652,28 +4760,11 @@ impl MarvSession {
         let (Some(store), Ok(handle)) = (self.inner.init.sessions.clone(), tokio::runtime::Handle::try_current()) else {
             return;
         };
-        let saved = self.snapshot(s, transcript);
-        s.save_seq += 1;
-        // From its second save on (there's no file before the first); a conversation left for a new id lets its lock go.
-        let _ = s.file_lock.hold(&store.file(&self.inner.init.root, &saved.id));
-        let (seq, written) = (s.save_seq, s.written.clone());
-        let (warn, failed) = (self.inner.init.on_warning.clone(), s.save_failed.clone());
+        let (write, failed) = (self.queue_write(s, store, transcript, false), self.save_failure(s));
         s.flushing.retain(|h| !h.is_finished());
         s.flushing.push(handle.spawn(async move {
-            // Saves overlap now (#202: mid-turn ones): an older snapshot never lands after a newer one.
-            let mut written = written.lock().await;
-            if written.get(&saved.id).is_none_or(|last| seq > *last) {
-                match store.save(&saved).await {
-                    Ok(()) => {
-                        written.insert(saved.id.clone(), seq);
-                    }
-                    // Said once: a full disk fails every save, and the person believed the conversation was kept.
-                    Err(e) => {
-                        if let Some(warn) = warn.filter(|_| !failed.swap(true, Ordering::Relaxed)) {
-                            warn(format!("This conversation couldn't be saved ({e}): /resume may not have its latest turns."));
-                        }
-                    }
-                }
+            if let Err(e) = write.await {
+                failed(e);
             }
         }));
     }
@@ -4729,7 +4820,10 @@ impl MarvSession {
         if let Some(t) = timer {
             t.abort();
         }
-        let _ = self.save().await;
+        if let Err(SessionError::Io(e)) = self.save().await {
+            let failed = self.save_failure(&self.state());
+            failed(e);
+        }
         if let Some(log) = log {
             log.flush().await;
         }
@@ -4739,21 +4833,49 @@ impl MarvSession {
     }
 
     /// Stops what's running, waits for it to wind down, flushes, and closes the MCP servers the session started.
-    /// After it, `send()`, `compact()`, `clear()` and `resume()` fail; calling it again is fine.
+    /// After it, `send()`, `compact()`, `clear()` and `resume()` fail; calling it again waits for the same close.
+    ///
+    /// The work is its own task: every client waits for this only so long, and one that stops waiting used to drop it
+    /// halfway, with a subagent still running (and spending) in a session nobody could reach.
     pub async fn close(&self) {
-        // #304: the conversation ends (once: a second close() finds the session closed).
-        if !self.state().closed {
-            self.run_quiet_hooks(HookEvent::SessionEnd, crate::event_hooks::fields([("reason", "other".into())])).await;
-        }
-        let working = {
+        let done = {
             let mut s = self.state();
             s.closed = true;
+            match &s.closing {
+                Some(done) => done.clone(),
+                None => {
+                    let done = CancellationToken::new();
+                    s.closing = Some(done.clone());
+                    let (session, ended) = (self.clone(), done.clone().drop_guard());
+                    tokio::spawn(async move {
+                        let _ended = ended;
+                        session.close_all().await;
+                    });
+                    done
+                }
+            }
+        };
+        done.cancelled().await;
+    }
+
+    /// [`Self::close`] for a client that exits after it: waits at most [`CLOSE_LIMIT`], and without `hurry` (a signal)
+    /// as long again as the user's sessionEnd hooks may take. What isn't done by then ends with the process.
+    pub async fn close_on_exit(&self, hurry: bool) {
+        let hooks = self.inner.init.event_hooks.on(HookEvent::SessionEnd).iter().map(|h| h.hook.timeout).sum();
+        let limit = CLOSE_LIMIT + if hurry { std::time::Duration::ZERO } else { hooks };
+        let _ = tokio::time::timeout(limit, self.close()).await;
+    }
+
+    /// What must not be lost or left running comes first; the user's hooks, which may take a minute, last.
+    async fn close_all(&self) {
+        let (working, hook_stop, hook_task, prune_task, recovery) = {
+            let mut s = self.state();
             if let Some(stop) = &s.current {
                 stop.cancel();
             }
-            (s.working.take(), s.hook_stop.take(), s.hook_task.take(), s.prune_task.take())
+            (s.working.take(), s.hook_stop.take(), s.hook_task.take(), s.prune_task.take(), s.recovery.take())
         };
-        let (working, hook_stop, hook_task, prune_task) = working;
+        self.inner.subagents.stop_all();
         // The checkers' warm-ups belong to the session (#187).
         for (_, checker) in &self.inner.diagnostics {
             checker.stop();
@@ -4762,42 +4884,74 @@ impl MarvSession {
         if let Some(stop) = hook_stop {
             stop.cancel();
         }
-        // A backstop: the commands are bounded already (killed, then a short grace for their pipes).
-        if let Some(task) = hook_task {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
-        }
-        // Notification hooks (#304) still running get a moment to finish: a turn's last one may have just started.
-        let notifications = std::mem::take(&mut self.state().notifications);
-        for task in notifications {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
-        }
-        // A turn's end saves its conversation (and arms a save timer): waiting for it means that save is part of
-        // this flush, rather than one that lands after close() returned.
-        if let Some(done) = working {
-            done.cancelled().await;
-        }
-        // The checkpoint prune may be in a `git gc` (bounded at 120 s): one that outlived close() kept writing in the
-        // config folder after the caller had removed it (CI's leftover-folder check on the herdr guards, #142).
-        if let Some(task) = prune_task {
-            let _ = task.await;
-        }
-        self.flush().await;
-        if self.inner.init.owns_mcp
-            && let Some(mcp) = &self.inner.init.mcp
-        {
-            mcp.close().await;
-        }
-        if let Some(processes) = &self.inner.processes {
-            processes.close_all().await;
-        }
-        self.inner.lsp.shutdown_all().await;
-        // #324: a notification on its way (the last turn's end) gets a moment to arrive.
-        if let Some(notifier) = &self.inner.init.notify {
-            notifier.settle(std::time::Duration::from_millis(1500)).await;
-        }
-        self.inner.subagents.stop_all();
         self.inner.browser.close();
-        self.inner.python.close().await;
+        let backstop = std::time::Duration::from_secs(5);
+        let turn = async {
+            // Saved as it stands first: the turn may take longer to wind down than the caller waits.
+            if working.is_some() || self.inner.subagents.any_running() {
+                self.flush().await;
+            }
+            if let Some(done) = working {
+                done.cancelled().await;
+            }
+            // Each commits what it changed in its worktree, and its last tokens are counted.
+            self.inner.subagents.settled(SUBAGENTS_LIMIT).await;
+            // A turn's end saves its conversation (and arms a save timer): waiting for it means that save is part of
+            // this flush, rather than one that lands after close() returned.
+            self.flush().await;
+        };
+        // A backstop: the commands are bounded already (killed, then a short grace for their pipes).
+        let start_hooks = async {
+            if let Some(task) = hook_task {
+                let _ = tokio::time::timeout(backstop, task).await;
+            }
+        };
+        // The checkpoint prune may be in a `git gc` (bounded at 120 s): one that outlived close() kept writing in the
+        // config folder after the caller had removed it (CI's leftover-folder check on the herdr guards, #142). So it's
+        // stopped (its git dies with it) when it isn't done soon.
+        // Worktrees still being recovered the same: the next session goes on.
+        let bounded = |task: Option<tokio::task::JoinHandle<()>>| async move {
+            if let Some(mut task) = task
+                && tokio::time::timeout(std::time::Duration::from_secs(2), &mut task).await.is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
+        };
+        let mcp = async {
+            if self.inner.init.owns_mcp
+                && let Some(mcp) = &self.inner.init.mcp
+            {
+                mcp.close().await;
+            }
+        };
+        let processes = async {
+            if let Some(processes) = &self.inner.processes {
+                processes.close_all().await;
+            }
+        };
+        tokio::join!(
+            turn,
+            start_hooks,
+            bounded(prune_task),
+            bounded(recovery),
+            mcp,
+            processes,
+            self.inner.lsp.shutdown_all(),
+            self.inner.python.close()
+        );
+        // Notification hooks (#304) still running get a moment to finish: a turn's last one may have just started.
+        let running = std::mem::take(&mut self.state().notifications);
+        let notifications = tokio::time::timeout(backstop, futures::future::join_all(running));
+        // #324: a notification on its way (the last turn's end) gets a moment to arrive.
+        let settled = async {
+            if let Some(notifier) = &self.inner.init.notify {
+                notifier.settle(std::time::Duration::from_millis(1500)).await;
+            }
+        };
+        // #304: the conversation ended: it's saved, so the file the hooks are given has all of it.
+        let ended = self.run_quiet_hooks(HookEvent::SessionEnd, crate::event_hooks::fields([("reason", "other".into())]));
+        let _ = tokio::join!(notifications, settled, ended);
     }
 
     /// #321: where the python tool's figures go this turn: to the session's model as images when it reads them and
@@ -5319,16 +5473,20 @@ impl MarvSession {
     /// about its model when the turn started (another model's prices would make the estimate wrong).
     ///
     /// `model` is the one that served the request when it isn't the factory's own (a subagent's type named another
-    /// model); the per-model totals count it under that name, and without its prices the cost is only the reported one.
+    /// model); the per-model totals count it under that name, priced from Marv's own tables where they have it: elsewhere
+    /// the cost is only the reported one.
     pub(crate) fn count(&self, usage: &Usage, factory: &dyn ProviderFactory, info: Option<&ModelInfo>, model: Option<&str>) {
         let mut s = self.state();
         let served = model.unwrap_or_else(|| factory.model());
         let same = factory.id() == s.factory.id() && factory.model() == s.factory.model();
         let own_prices = model.is_none_or(|m| m == factory.model());
-        let prices = match info.or(if same { s.info.as_ref() } else { None }) {
-            Some(info) if own_prices => Prices::from(info),
-            _ => Prices::default(),
-        };
+        let prices = if own_prices {
+            info.or(if same { s.info.as_ref() } else { None }).map(Prices::from)
+        } else {
+            // Anthropic doesn't say what a request cost.
+            factory.known(served).as_ref().map(Prices::from)
+        }
+        .unwrap_or_default();
         let local = (s.totals.requests == 0 || s.totals.local == Some(true)) && factory.local();
         let mut totals = add_model_usage(&s.totals, served, usage, &prices);
         totals.local = Some(local);
@@ -5626,6 +5784,11 @@ mod tests {
         let totals = s.usage().totals;
         assert_eq!((totals.requests, totals.models[&own].requests, totals.models["other/model"].requests), (2, 1, 1));
         assert_eq!(totals.models["other/model"].cost, Some(0.5));
+        // Anthropic reports no cost: another Claude model is priced from Marv's table.
+        let option = ProviderOption::Anthropic { api_key: "k".into(), model: Some("claude-opus-4-8".into()) };
+        let claude = crate::config::provider_factory(option, true, None);
+        s.count(&Usage { cost: None, ..usage }, claude.as_ref(), None, Some("claude-haiku-4-5"));
+        assert!(s.usage().totals.models["claude-haiku-4-5"].cost.is_some_and(|c| c > 0.0));
         s.state().last =
             Some(Usage { prompt_tokens: 900, completion_tokens: 10, cached_tokens: None, cost: None, cache_write_tokens: None });
         assert!(s.nearly_full());
@@ -8055,6 +8218,55 @@ mod turn_tests {
         assert!(b.resume(ResumeTarget::Latest).await.unwrap().is_some());
     }
 
+    // Each waiting save was written in full, one after the other, on a disk slower than the turn.
+    #[tokio::test]
+    async fn saves_waiting_for_the_disk_write_only_the_newest_of_each_conversation() {
+        let dirs = Dirs::new();
+        let sessions = Arc::new(SessionStore::new(&dirs.dir));
+        let session = scripted(&dirs, &Scripted::new(vec![say("One.")]), |i| i.sessions = Some(sessions.clone()));
+        collect(go(&session, "one")).await;
+        session.flush().await;
+        let (first, before) = (session.id(), sessions.writes.load(Ordering::SeqCst));
+        assert_eq!(session.first_message(), "one");
+        let count = || sessions.writes.load(Ordering::SeqCst) - before;
+
+        let written = session.state().written.clone();
+        let disk = written.lock().await;
+        for i in 0..10 {
+            session.note(Role::Assistant, &format!("note {i}"));
+            session.save_at_once();
+        }
+        // Another conversation's save, meanwhile, isn't a newer one of this.
+        {
+            let mut s = session.state();
+            s.saved = new_session(&dirs.project, "test", "test-model", 1);
+        }
+        session.save_at_once();
+        let second = session.id();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(count(), 0);
+        let writes = std::mem::take(&mut session.state().flushing);
+        drop(disk);
+        for write in writes {
+            write.await.unwrap();
+        }
+        assert_eq!(count(), 2, "one per conversation");
+        let last = |saved: SavedSession| saved.transcript.last().unwrap().text.clone();
+        assert_eq!(last(sessions.load(&dirs.project, &first).await.unwrap()), "note 9");
+        assert!(sessions.load(&dirs.project, &second).await.is_some());
+
+        // A save whose caller gives up still lands: the ones before it left the file to it.
+        let disk = written.lock().await;
+        session.note(Role::Assistant, "waiting");
+        session.save_at_once();
+        session.note(Role::Assistant, "given up");
+        let gave_up = tokio::time::timeout(std::time::Duration::from_millis(20), session.save()).await;
+        assert!(gave_up.is_err());
+        drop(disk);
+        let saved = saved_when(&sessions, &dirs, &second, |s| s.transcript.last().unwrap().text == "given up").await;
+        assert_eq!(last(saved), "given up");
+    }
+
     #[tokio::test]
     async fn a_save_that_fails_is_said_once() {
         let dirs = Dirs::new();
@@ -9659,6 +9871,15 @@ mod turn_tests {
         })))
     }
 
+    /// [`routed`], with a subagent that works until it's stopped.
+    fn with_a_hanging_subagent(parent: &Scripted) -> TestFactory {
+        let (p, s) = (parent.clone(), Hanging::default());
+        fixed(Arc::new(Hook(move |history: &[ChatTurn], options: &StreamOptions| {
+            let is_sub = history.iter().any(|t| matches!(t, ChatTurn::User { text, .. } if text.contains("sub-task")));
+            if is_sub { s.stream(history, options.clone()) } else { p.stream(history, options.clone()) }
+        })))
+    }
+
     fn background_call(id: &str) -> ToolCall {
         call(
             id,
@@ -10700,6 +10921,162 @@ mod turn_tests {
         // close() again runs nothing more.
         session.close().await;
         assert_eq!(std::fs::read_to_string(&log).unwrap().lines().filter(|l| l.contains("SessionEnd")).count(), 1);
+    }
+
+    // Every client gives up on close() after a few seconds. A slow sessionEnd hook came first and took all of them:
+    // nothing was stopped or saved, and a deleted `marv serve` session kept a subagent working (and spending) unseen.
+    #[tokio::test]
+    async fn a_slow_session_end_hook_doesnt_keep_close_from_stopping_and_saving() {
+        let dirs = Dirs::new();
+        let store = SessionStore::new(&dirs.dir);
+        let parent = Scripted::new(vec![use_tools(vec![background_call("a1")]), say("Started it.")]);
+        let log = dirs.dir.join("hook");
+        let session = make(&dirs, with_a_hanging_subagent(&parent), |i| {
+            i.sessions = Some(Arc::new(store.clone()));
+            let slow = format!("sleep 3; echo done >> '{}'", log.display());
+            i.event_hooks = lifecycle(vec![(HookEvent::SessionEnd, None, slow)]);
+        });
+        collect(go(&session, "go")).await;
+        assert!(session.subagents()[0].running);
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(2), session.close()).await;
+        assert!(waited.is_err(), "the hook takes longer");
+        assert!(!session.subagents()[0].running, "the background subagent was stopped");
+        assert!(store.load(&dirs.project, &session.id()).await.is_some(), "saved");
+        // It wasn't dropped with the caller's patience: a second close() waits for the same one, hook and all.
+        session.close().await;
+        let said = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(said.matches("done").count(), 1, "the hook ran once, to its end: {said}");
+    }
+
+    // The first edit or command of a turn waited for the checkpoint after its call was all there, though the tool's name
+    // came seconds before.
+    #[tokio::test]
+    async fn the_checkpoint_is_taken_while_the_call_is_still_being_written() {
+        for (decision, first) in [(Decision::Yes, None), (Decision::No, None), (Decision::Yes, Some("bash"))] {
+            let dirs = Dirs::new();
+            crate::worktree::tests::init_repo(&dirs.project);
+            let (snapshots, early) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+            let (n, saw, asked) = (snapshots.clone(), early.clone(), AtomicBool::new(false));
+            let provider = Hook(move |_: &[ChatTurn], _: &StreamOptions| {
+                if asked.swap(true, Ordering::SeqCst) {
+                    return Box::pin(futures::stream::iter(say("Done."))) as EventStream;
+                }
+                let (n, saw) = (n.clone(), saw.clone());
+                let delta = |index, name: &str| ProviderEvent::ToolCallDelta { index, name: name.into(), text: String::new() };
+                let started = match first {
+                    // It runs before the edit: the checkpoint is its own.
+                    Some(first) => vec![delta(0, "read_file"), delta(1, first), delta(2, "write_file")],
+                    None => vec![delta(0, "read_file"), delta(1, "write_file")],
+                };
+                let rest = futures::stream::once(async move {
+                    saw.store(until(|| n.load(Ordering::SeqCst) == 1).await, Ordering::SeqCst);
+                    let write = serde_json::json!({"path": "b.txt", "content": "bee\n"});
+                    futures::stream::iter(use_tools(vec![call("w1", "write_file", write)]))
+                });
+                Box::pin(futures::stream::iter(started).chain(rest.flatten()))
+            });
+            let asks = decision.clone();
+            let session = make(&dirs, fixed(Arc::new(provider)), |i| {
+                i.approve = Some(answer(asks));
+                i.yolo = false;
+            });
+            let count = snapshots.clone();
+            lock(&session.inner.checkpoints.fake).snapshot = Some(Arc::new(move |kind| {
+                if kind == CheckpointKind::Before {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+                None
+            }));
+            let events = collect(go(&session, "go")).await;
+            assert!(early.load(Ordering::SeqCst), "before the call was all there");
+            assert_eq!(snapshots.load(Ordering::SeqCst), 1, "and only once");
+            let said = events
+                .iter()
+                .any(|e| matches!(e, SessionEvent::CheckpointFailed { .. } | SessionEvent::Status(TurnStatus::Checkpointing)));
+            assert!(!said);
+            let kept = session.inner.checkpoints.chain().await.unwrap().len();
+            assert_eq!(kept, if decision == Decision::Yes { 2 } else { 0 }, "a declined call leaves no checkpoint");
+        }
+    }
+
+    // Leaving Marv with one at work left its changes uncommitted in ~/.marv/worktrees, on an empty branch, unsaid.
+    #[tokio::test]
+    async fn close_commits_what_a_running_worktree_subagent_changed() {
+        for background in [true, false] {
+            let dirs = Dirs::new();
+            crate::worktree::tests::init_repo(&dirs.project);
+            let trees = dirs.dir.join("worktrees");
+            let start = serde_json::json!({
+                "description": "parser", "prompt": "sub-task: fix it", "isolation": "worktree", "run_in_background": background,
+            });
+            let parent = Scripted::new(vec![use_tools(vec![call("a1", "agent", start)]), say("Started it.")]);
+            let write = call("w1", "write_file", serde_json::json!({"path": "b.txt", "content": "bee\n"}));
+            let (sub, hang) = (Scripted::new(vec![use_tools(vec![write])]), Hanging::default());
+            let p = parent.clone();
+            let provider = Hook(move |history: &[ChatTurn], options: &StreamOptions| {
+                let is_sub = history.iter().any(|t| matches!(t, ChatTurn::User { text, .. } if text.contains("sub-task")));
+                match history.last() {
+                    _ if !is_sub => p.stream(history, options.clone()),
+                    Some(ChatTurn::Tool { .. }) => hang.stream(history, options.clone()),
+                    _ => sub.stream(history, options.clone()),
+                }
+            });
+            let session = make(&dirs, fixed(Arc::new(provider)), |i| {
+                i.worktrees_dir = Some(trees.clone());
+                i.approve = Some(answer(Decision::Yes));
+                i.yolo = true;
+            });
+            let turn = go(&session, "go");
+            let written = || std::fs::read_dir(&trees).into_iter().flatten().flatten().any(|e| e.path().join("b.txt").exists());
+            for _ in 0..500 {
+                if written() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(written());
+            session.close().await;
+            drop(turn);
+            let git = |args: &[&str]| crate::worktree::tests::sh_git(&dirs.project, args);
+            let branch = git(&["branch", "--list", "marv/*", "--format=%(refname:short)"]);
+            assert!(branch.starts_with("marv/parser-"), "{branch}");
+            assert_eq!(git(&["log", "-1", "--format=%s", &branch]), "marv: parser (interrupted)");
+            assert_eq!(git(&["show", &format!("{branch}:b.txt")]), "bee");
+            assert_eq!(std::fs::read_dir(&trees).unwrap().count(), 0, "neither the folder nor its record stays");
+        }
+    }
+
+    // A Marv that's killed can't commit: the next one in the project does, and says so.
+    #[tokio::test]
+    async fn a_new_session_finishes_the_worktrees_a_killed_marv_left() {
+        let dirs = Dirs::new();
+        crate::worktree::tests::init_repo(&dirs.project);
+        let trees = dirs.dir.join("worktrees");
+        let wt = crate::worktree::create_worktree(&dirs.project, &trees, "parser").await.unwrap();
+        let record = crate::worktree::record(&wt, "parser").unwrap();
+        std::fs::write(wt.dir.join("b.txt"), "bee\n").unwrap();
+        let said: Arc<Mutex<Vec<String>>> = Arc::default();
+        let start = || {
+            let heard = said.clone();
+            scripted(&dirs, &Scripted::new(vec![]), |i| {
+                i.worktrees_dir = Some(trees.clone());
+                i.on_notice = Some(Arc::new(move |t: String| lock(&heard).push(t)));
+            })
+        };
+        // Its lock is held: a subagent of another Marv is at work there.
+        start().close().await;
+        assert!(wt.dir.exists() && lock(&said).is_empty());
+        drop(record);
+        start().close().await;
+        assert!(!wt.dir.exists());
+        assert_eq!(
+            crate::worktree::tests::sh_git(&dirs.project, &["log", "-1", "--format=%s", &wt.branch]),
+            "marv: parser (interrupted)"
+        );
+        let told = lock(&said).join("\n");
+        assert!(told.contains("while a subagent was working (parser)") && told.contains(&wt.branch), "{told}");
+        start().close().await;
+        assert_eq!(lock(&said).len(), 1, "once");
     }
 
     #[tokio::test]
