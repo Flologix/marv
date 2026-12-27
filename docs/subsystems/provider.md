@@ -35,7 +35,7 @@ Try it: `OPENROUTER_API_KEY=… cargo run -p marv-provider --example chat -- "hi
 
 ## Port notes
 
-- **HTTP:** `reqwest` 0.12 with `rustls-tls`, `stream` and `json`, and no default features. That means no OpenSSL and a single static binary. `Response::bytes_stream()` feeds `sse::parse_sse` (OpenRouter) or `ollama::NdjsonDecoder` (Ollama). Build one `reqwest::Client` per provider and reuse it.
+- **HTTP:** `reqwest` 0.12 with `rustls-tls`, `stream` and `json`, and no default features. That means no OpenSSL and a single static binary. `Response::bytes_stream()` feeds `sse::parse_sse` (OpenRouter) or `ollama::NdjsonDecoder` (Ollama). Use `http::shared()`, one client (a connection pool) for every adapter and model list, so a provider remade after the list answers, and a subagent with its own model, reuse an open connection; keys go on each request, never on the client. Ollama has its own (no read timeout). After a reply's last event the rest of the body is read in the background (`http::read_to_end`): dropping it closed the connection, and every step opened a new one.
 - **Timeouts:**
   - OpenRouter keeps a timeout: 30 s to connect, 300 s per read (reqwest's `read_timeout`, not a total one). It sends keep-alives while it works, so the timeout only catches dead connections.
   - Ollama must not have a total timeout: it sends nothing while the model writes a tool call, and Bun's 300 s limit cut long calls off. A connect timeout is fine.

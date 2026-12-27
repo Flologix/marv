@@ -151,7 +151,7 @@ impl ProviderFactory for ConfigFactory {
         if self.config.provider == ProviderKind::Custom {
             let endpoint = self.config.endpoint.clone().filter(|e| e.problem.is_none())?;
             let model = self.config.model.clone();
-            return Some(Box::pin(async move { crate::endpoint::look_up(crate::models::client(), &endpoint, &model).await }));
+            return Some(Box::pin(async move { crate::endpoint::look_up(&crate::http::shared(), &endpoint, &model).await }));
         }
         // #276: Marv's price table (the session's cost estimate); the live list needs the key and adds no prices.
         if self.config.provider == ProviderKind::Anthropic {

@@ -604,12 +604,7 @@ pub struct ResponsesProvider {
 
 impl ResponsesProvider {
     pub fn new(options: ResponsesOptions) -> Self {
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(30))
-            // Per read, not for the whole reply.
-            .read_timeout(Duration::from_secs(300))
-            .build()
-            .unwrap_or_default();
+        let client = crate::http::shared();
         Self { options, client }
     }
 }
@@ -806,7 +801,10 @@ async fn read_reply(
         emit.forward(&mut out, &mut text);
         match flow {
             Flow::Continue => {}
-            Flow::Done => break,
+            Flow::Done => {
+                crate::http::read_to_end(data);
+                break;
+            }
             Flow::Stop => return Read::Finished,
             Flow::Broken => {
                 let cause = assembler.upstream.take().map_or(DropCause::Dropped, DropCause::Upstream);

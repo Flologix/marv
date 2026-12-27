@@ -235,12 +235,6 @@ pub fn per_million(per_token: Option<&str>) -> Option<f64> {
     Some((n * 1e6 * 1e6).round() / 1e6)
 }
 
-/// The client model lists are read with.
-pub(crate) fn client() -> &'static reqwest::Client {
-    static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(reqwest::Client::new);
-    &CLIENT
-}
-
 /// Reads a provider's model list. Errors are plain messages (`"<url> returned 503"`); the picker
 /// shows them.
 ///
@@ -249,7 +243,7 @@ pub(crate) fn client() -> &'static reqwest::Client {
 /// when given; Marv's lists need none (OpenRouter's is public, Ollama's local), so its callers pass
 /// `None`.
 pub async fn list_models(provider: ProviderKind, base_url: &str, api_key: Option<&str>) -> Result<Vec<ModelInfo>, String> {
-    list_models_with(client(), provider, base_url, api_key).await
+    list_models_with(&crate::http::shared(), provider, base_url, api_key).await
 }
 
 /// [`list_models`] through a given client (tests point it at a local server).

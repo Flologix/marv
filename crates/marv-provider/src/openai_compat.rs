@@ -903,7 +903,7 @@ impl ReplyAssembler {
 /// The OpenAI-compatible adapter.
 pub struct OpenAiCompatProvider {
     pub options: OpenAiCompatOptions,
-    /// Shared connection pool; built with rustls and the timeouts in the module notes.
+    /// The process-wide connection pool ([`crate::http`]), with the timeouts in the module notes.
     pub client: reqwest::Client,
     /// #96: the provider said it doesn't take `max_tokens`: later streams leave it out.
     max_tokens_refused: Arc<AtomicBool>,
@@ -913,12 +913,7 @@ pub struct OpenAiCompatProvider {
 
 impl OpenAiCompatProvider {
     pub fn new(options: OpenAiCompatOptions) -> Self {
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(30))
-            // Per read, not for the whole reply: keep-alives arrive while the model works.
-            .read_timeout(Duration::from_secs(300))
-            .build()
-            .unwrap_or_default();
+        let client = crate::http::shared();
         let room = Room { window: options.context_length, tokens_per_byte: None };
         Self { options, client, max_tokens_refused: Arc::default(), room: Arc::new(Mutex::new(room)) }
     }
@@ -1293,7 +1288,10 @@ async fn read_reply(
         emit.forward(&mut out, &mut text);
         match flow {
             Flow::Continue => {}
-            Flow::Done => break,
+            Flow::Done => {
+                crate::http::read_to_end(data);
+                break;
+            }
             Flow::Stop => return Read::Finished,
             Flow::Broken => {
                 assembler.release(&mut out);

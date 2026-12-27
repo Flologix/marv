@@ -575,3 +575,58 @@ async fn a_local_server_that_never_gets_ready_sends_nothing() {
     assert_eq!(events, [ProviderEvent::Error(why)]);
     assert!(server.requests().is_empty());
 }
+
+/// The model list and every provider share one connection pool: on OpenRouter the list and the chat are on one host, and
+/// opening a connection costs a few round trips. The server keeps connections open and counts them; the body's end comes
+/// a moment after `[DONE]`, as over a network.
+#[tokio::test]
+async fn the_list_and_every_provider_reuse_one_connection() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let opened = Arc::new(Mutex::new(0));
+    let count = opened.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            *count.lock().unwrap() += 1;
+            tokio::spawn(async move {
+                let mut seen = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while let Ok(n @ 1..) = socket.read(&mut chunk).await {
+                    seen.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&seen).into_owned();
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+                    let length = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length: ")?.parse().ok());
+                    if body.len() < length.unwrap_or(0) {
+                        continue;
+                    }
+                    seen.clear();
+                    if head.starts_with("GET") {
+                        let list = r#"{"data":[{"id":"acme/m","supported_parameters":["tools"],"context_length":1000}]}"#;
+                        let reply = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{list}", list.len());
+                        socket.write_all(reply.as_bytes()).await.unwrap();
+                        continue;
+                    }
+                    let events =
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
+                    socket.write_all(format!("{head}{:x}\r\n{events}\r\n", events.len()).as_bytes()).await.unwrap();
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    socket.write_all(b"0\r\n\r\n").await.unwrap();
+                }
+            });
+        }
+    });
+    let config = openrouter(&base, false);
+    let list = marv_provider::models::list_models(ProviderKind::OpenRouter, &base, None).await.unwrap();
+    for model in ["acme/m", "acme/m", "acme/other"] {
+        let provider = create_provider(&ProviderConfig { model: model.into(), ..config.clone() }, list.first(), None);
+        for _ in 0..2 {
+            let events: Vec<_> = provider.stream(&hi(), StreamOptions::default()).collect().await;
+            assert!(events.contains(&ProviderEvent::TextDelta("hi".into())), "{events:?}");
+            // The body's end is read in the background, as while a step's tools run.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+    assert_eq!(*opened.lock().unwrap(), 1);
+}

@@ -33,6 +33,7 @@ pub mod degenerate;
 pub mod endpoint;
 pub mod errors;
 pub mod factory;
+pub mod http;
 pub mod models;
 pub mod offered;
 pub mod ollama;
