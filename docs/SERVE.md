@@ -40,7 +40,7 @@ live), 400 (bad request).
 |---|---|---|
 | `GET /version` | | `{"marv": "0.17.0"}` |
 | `GET /sessions` | | The live sessions: `{"sessions": [{id, cwd, busy, provider, model, mode, thinking, subagents}]}` |
-| `POST /sessions` | `{"cwd"?: "/abs/path", "resume"?: "latest" \| "<id>", "mode"?: "default" \| "plan"}` | Starts a session (201, its info). `cwd` defaults to the folder `marv serve` started in; `resume` continues a saved one. 409 if that session is live already. |
+| `POST /sessions` | `{"cwd"?: "/abs/path", "resume"?: "latest" \| "<id>", "mode"?: "default" \| "plan"}` | Starts a session (201, its info). `cwd` defaults to the folder `marv serve` started in; `resume` continues a saved one. 409 if that session is live already, or still closing (try again in a moment). |
 | `GET /sessions/saved?cwd=/abs/path` | | Saved sessions for a project, newest first: `{id, title, updated_at, messages, model}` |
 | `GET /sessions/{id}` | | One live session's info |
 | `DELETE /sessions/{id}` | | Stops its turn, saves and closes it; its event streams end with `closed` |
