@@ -563,7 +563,7 @@ pub struct ToolRun {
     /// Display-only payload the loop never reads (marv-tools' `DiffShown`); the UI downcasts it.
     /// Never sent to the model.
     pub display: Option<Arc<dyn std::any::Any + Send + Sync>>,
-    /// #321: the python tool's figures, as images for a model that reads them (the session decides, and checks and
+    /// #321: the python tool's figures (a browser screenshot, an image file read_file read), as images for a model that reads them (the session decides, and checks and
     /// re-encodes them). The loop sends them after the step's results, in a user turn of Marv's ([`figures_note`]):
     /// a tool result carries text only on every wire.
     pub images: Vec<marv_core::ImagePart>,
@@ -588,11 +588,14 @@ impl ToolRun {
     }
 }
 
-/// #321: what goes with the figures a step's python calls drew, and #320's browser screenshots (the images follow it
-/// in the same user turn).
+/// #321: what goes with the figures a step's python calls drew, #320's browser screenshots and the image files
+/// read_file read (the images follow it in the same user turn).
 pub fn figures_note(images: &[marv_core::ImagePart]) -> String {
     let names: Vec<&str> = images.iter().map(|i| i.name.as_str()).collect();
-    format!("Marv: the images your tool calls made (python figures, browser screenshots), attached: {}.", names.join(", "))
+    format!(
+        "Marv: the images from your tool calls (python figures, browser screenshots, image files you read), attached: {}.",
+        names.join(", ")
+    )
 }
 
 /// How the loop runs tools. Implemented by `marv-session` (wrapping marv-tools' `run_tool` with

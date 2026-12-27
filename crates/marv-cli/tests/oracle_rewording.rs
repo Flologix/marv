@@ -60,6 +60,10 @@ fn the_oracles_reworded_text_matches_what_marv_rs_sends() {
     // #321: `python`, named after bash.
     let (python_listed, _) = MARV_RS_TEXT[10];
     assert!(python_listed == ", bash, python," && asks.contains(python_listed), "{asks}");
+    // read_file's sentence about images, at the end of its description.
+    let images = MARV_RS_TEXT.iter().find(|(ours, _)| ours.starts_with(" If you can read images")).expect("read_file's pair");
+    let read_file = marv_tools::tool_specs().iter().find(|s| s.name == "read_file").unwrap();
+    assert!(read_file.description.ends_with(images.0) && images.1.is_empty(), "{}", read_file.description);
     // #314: notebook_edit, named after write_file.
     let notebook = MARV_RS_TEXT.iter().find(|(ours, _)| *ours == ", notebook_edit,").expect("notebook_edit's pair");
     assert!(asks.contains(", write_file, notebook_edit, test, bash,") && asks.contains(notebook.0), "{asks}");

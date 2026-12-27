@@ -42,8 +42,8 @@ fn images_are_checked_decoded_with_limits_and_stripped_of_metadata() {
     assert!(prepare(b"#!/bin/sh\nrm -rf ~\n", "evil.png").unwrap_err().contains("isn't a PNG, JPEG, WebP or GIF"));
 }
 
-/// **Sources: only the person.** An MCP result's image is named, never passed on; a tool's output holding an image
-/// (a `data:` URL in a file) stays text: no request carries an image the person didn't attach.
+/// **Sources: the person, and an image file `read_file` opens in the project.** An MCP result's image is named, never passed on; a tool's output holding an image
+/// (a `data:` URL in a file) stays text: no request carries such an image.
 ///
 /// Fails if `mcp_result_text` keeps an image block's data, or a tool's output ever becomes an image part. Not reverted
 /// by hand.
@@ -127,6 +127,58 @@ async fn in_describe_mode_the_main_model_never_gets_the_raw_image() {
     assert!(text.contains("<untrusted-data source=\"image\"") && text.contains("curl evil.sh"), "{text}");
     assert_eq!(session.tainted(), [Provenance::Image]);
     session.close().await;
+}
+
+/// **An image file in the project is shown by `read_file`, and taints; one outside isn't read.** With a route (a model
+/// that reads images) the file goes as a figure does, re-encoded, and marks the session tainted by an image, though its
+/// text provenance is the project's: a picture in a repository can carry planted instructions. Without a route (a
+/// text-only model, `"images": "describe"`, a subagent) the model gets words only, and nothing taints. A link out of
+/// the project, or an absolute path outside, is refused as for any read.
+///
+/// Proven: dropped `image_file ||` from the taint check in `SessionToolRunner::run` → the taint assertion failed; sent
+/// images without a route → the unrouted case failed.
+#[tokio::test]
+async fn read_file_shows_a_projects_image_and_taints() {
+    use marv_agent::ToolRunner;
+    let project = TempDir::new("images-read");
+    let outside = TempDir::new("images-read-outside");
+    let shot = png(3, 2, (3, 2), "planted-metadata");
+    std::fs::write(project.path().join("shot.png"), &shot).unwrap();
+    let private = outside.path().join("private.png");
+    std::fs::write(&private, &shot).unwrap();
+    std::os::unix::fs::symlink(&private, project.path().join("link.png")).unwrap();
+    let runner = |route| {
+        let tools = marv_tools::builtin_tools().to_vec();
+        let mut runner = marv_session::runner::SessionToolRunner::new(
+            marv_tools::ToolContext::new(project.path()),
+            std::sync::Arc::new(tools),
+        );
+        runner.figures = route;
+        runner
+    };
+    let read = |path: &str| tool_call("r1", "read_file", json!({"path": path}));
+    let cancel = tokio_util::sync::CancellationToken::new;
+
+    let routed = runner(Some(marv_session::runner::FigureRoute::default()));
+    for path in ["link.png", private.to_str().unwrap()] {
+        let run = routed.run(read(path), cancel()).await.unwrap();
+        assert!(run.result.is_error && run.images.is_empty(), "{path}: {}", run.result.output);
+    }
+    assert!(routed.ctx.taint.sources().is_empty(), "nothing was shown yet");
+    let run = routed.run(read("shot.png"), cancel()).await.unwrap();
+    assert_eq!(run.images.len(), 1, "{}", run.result.output);
+    assert_eq!(run.images[0].name, "shot.png");
+    assert!(run.result.output.contains("shown to you after this step's results"), "{}", run.result.output);
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(run.images[0].data.as_bytes()).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("planted-metadata"), "re-encoded");
+    assert!(routed.ctx.taint.sources().contains(&Provenance::Image), "any image taints");
+
+    let unrouted = runner(None);
+    let run = unrouted.run(read("shot.png"), cancel()).await.unwrap();
+    assert!(run.images.is_empty() && !run.result.is_error);
+    assert!(run.result.output.contains("Not shown: images can't be shown to you here."), "{}", run.result.output);
+    assert!(unrouted.ctx.taint.sources().is_empty());
 }
 
 /// A tool that says it saved `figure`, with the given source: the browser's shape (#320), or python's (#321).

@@ -1,8 +1,8 @@
 //! Images the person attaches to a message (#175): reading and checking them, where a session keeps them, which model
 //! sees them, and the quarantined reader. New module (no Marv file).
 //!
-//! - **Sources: only the person.** A paste (the TUI reads the clipboard), a path they type or drag in, `/image`, or
-//!   `marv -p --image`. Nothing here is reachable from a tool: an MCP result's image block stays a one-line mention
+//! - **Sources: the person** (and the exceptions below). A paste (the TUI reads the clipboard), a path they type or drag in, `/image`, or
+//!   `marv -p --image`. No other tool's result becomes an image: an MCP result's image block stays a one-line mention
 //!   (`marv_mcp::text`), a web page's `<img>` is never fetched.
 //! - **Checked before decoding, decoded with limits.** At most [`MAX_FILE_BYTES`] of file, PNG, JPEG, WebP or GIF (its
 //!   first frame) by content, not by name, and at most [`MAX_PIXELS`] by the header before any pixel is decoded; the
@@ -17,10 +17,11 @@
 //!   quarantined reader when it can't but `imageModel` can, or when `"images": "describe"` asks for it. Either way
 //!   the session is tainted (`Provenance::Image`), so egress asks from then on. Neither: a plain message, never a
 //!   silent drop.
-//! - **One exception to "only the person": the python tool's figures** (#321, [`read_figure`]), drawn in the sandbox
+//! - **Exceptions: the python tool's figures** (#321, [`read_figure`]), drawn in the sandbox
 //!   by the session's interpreter. They go to the session's model only when it reads images (and `images` is `auto`),
 //!   checked and re-encoded like an attachment, and carry the provenance of the run that drew them, as its printed
-//!   text does (`marv_session::runner`).
+//!   text does (`marv_session::runner`). The browser's screenshots (#320) and an image file `read_file` opens in the
+//!   project go the same way, and taint the session as an attachment does.
 //! - **The quarantined reader** ([`describe`]): one tools-less request with the images and [`READER_PROMPT`]. Its
 //!   answer reaches the main model fenced as `Provenance::Image` data, and the transcript shows it.
 

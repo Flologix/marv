@@ -448,6 +448,8 @@ pub const MARV_RS_TEXT: &[(&str, &str)] = &[
     (", browser,", ","),
     // `codemod` (#326), after grep (and `code`, where offered) in the tool list the prompt names.
     (", codemod,", ","),
+    // read_file shows an image to a model that reads images (`marv_tools::read_file`).
+    (" If you can read images, a PNG, JPEG, WebP or GIF is shown to you.", ""),
     // #314: `notebook_edit`, after write_file in the tool list the prompt names.
     (", notebook_edit,", ","),
     // `wake_me` (#327), after wait in the tool list the prompt names (where the session offers it).

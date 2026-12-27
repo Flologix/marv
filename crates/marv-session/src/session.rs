@@ -8472,7 +8472,7 @@ mod turn_tests {
             if vision == Some(true) {
                 assert_eq!(images.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["figure-1.png"]);
                 assert!(
-                    matches!(sent.last(), Some(ChatTurn::User { text, .. }) if text.starts_with("Marv: the images your tool calls made"))
+                    matches!(sent.last(), Some(ChatTurn::User { text, .. }) if text.starts_with("Marv: the images from your tool calls"))
                 );
                 session.flush().await;
                 let resumed = make(&dirs, factory(), |i| i.sessions = Some(sessions.clone()));
