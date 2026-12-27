@@ -221,3 +221,57 @@ fn a_session_is_driven_over_http_with_questions_and_approvals_answered_by_the_cl
     assert_eq!(status, 201, "{resumed}");
     assert_eq!(resumed["id"], id.as_str());
 }
+
+/// The fake provider's settings in `dirs`' config, with `more` on top.
+fn configure(dirs: &Dirs, fake: &FakeServer, more: Value) {
+    let mut settings = marv_oracle::runner::default_config(&fake.base_url());
+    settings.extend(more.as_object().cloned().unwrap_or_default());
+    std::fs::write(dirs.path().join("config/config.json"), Value::Object(settings).to_string()).unwrap();
+}
+
+impl Served {
+    fn create(&self, body: Value) -> String {
+        let (status, created) = self.call("POST", "/sessions", Some(body));
+        assert_eq!(status, 201, "{created}");
+        created["id"].as_str().unwrap().to_string()
+    }
+    fn post(&self, id: &str, what: &str, body: Value) -> (u16, Value) {
+        self.call("POST", &format!("/sessions/{id}/{what}"), Some(body))
+    }
+}
+
+/// The main agent starts a background subagent, then both ask for a fetch (whichever request comes first). Returns the
+/// session, its events and the subagent's approval, both requests waiting.
+fn with_a_background_subagent_asking(dirs: &Dirs) -> (FakeServer, Served, String, std::sync::mpsc::Receiver<Value>, Value) {
+    let fetch =
+        |id: &str| reply(json!({"tool_calls": [{"id": id, "name": "web_fetch", "arguments": {"url": "https://example.com/"}}]}));
+    let agent =
+        json!({"type": "general-purpose", "description": "read the page", "prompt": "read it", "run_in_background": true});
+    let start_agent = reply(json!({"tool_calls": [{"id": "c1", "name": "agent", "arguments": agent}]}));
+    let fake = FakeServer::start(vec![start_agent, fetch("c2"), fetch("c3")], Vec::new()).unwrap();
+    configure(dirs, &fake, json!({}));
+    let served = start(dirs);
+    let id = served.create(json!({}));
+    let events = served.events(&id);
+    assert_eq!(served.post(&id, "messages", json!({"text": "read the page"})).0, 202);
+    let asked = [wait_for(&events, "approval_request"), wait_for(&events, "approval_request")];
+    let subagents = asked.iter().find(|a| a["agent"].is_string()).unwrap_or_else(|| panic!("{asked:?}")).clone();
+    assert!(asked.iter().any(|a| a["agent"].is_null()), "{asked:?}");
+    (fake, served, id, events, subagents)
+}
+
+/// #362: an interrupt is the turn's. The subagent isn't part of it, so its question isn't answered "no" for the person.
+#[test]
+fn an_interrupt_leaves_a_background_subagents_question_waiting() {
+    let dirs = Dirs::new("background");
+    let (_fake, served, id, events, asked) = with_a_background_subagent_asking(&dirs);
+    assert_eq!(served.post(&id, "interrupt", json!({})).0, 200);
+    let resolved = wait_for(&events, "approval_resolved");
+    assert_eq!(resolved["decision"], "interrupted");
+    assert_ne!(resolved["id"], asked["id"]);
+    wait_for(&events, "result");
+    let (_, pending) = served.call("GET", &format!("/sessions/{id}/pending"), None);
+    assert_eq!(pending["approvals"], json!([asked]), "still there to answer");
+    let (status, _) = served.post(&id, &format!("approvals/{}", asked["id"].as_str().unwrap()), json!({"decision": "no"}));
+    assert_eq!(status, 200);
+}

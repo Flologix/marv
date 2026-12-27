@@ -146,6 +146,13 @@ impl ProviderFactory for ConfigFactory {
                 ModelInfo { id: self.config.model.clone(), context: Some(context), tools: Some(true), ..Default::default() };
             return Some(Box::pin(async move { Some(found) }));
         }
+        // The user's own endpoint: its list, asked with its key and headers. Without a window the session can't compact
+        // early, and a small server refuses the default `max_tokens`. One whose key couldn't be read is never asked.
+        if self.config.provider == ProviderKind::Custom {
+            let endpoint = self.config.endpoint.clone().filter(|e| e.problem.is_none())?;
+            let model = self.config.model.clone();
+            return Some(Box::pin(async move { crate::endpoint::look_up(crate::models::client(), &endpoint, &model).await }));
+        }
         // #276: Marv's price table (the session's cost estimate); the live list needs the key and adds no prices.
         if self.config.provider == ProviderKind::Anthropic {
             let found = crate::anthropic::model_info(&self.config.model);

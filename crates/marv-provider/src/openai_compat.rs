@@ -157,7 +157,7 @@ static DEEPINFRA_REFUSAL: LazyLock<regex::Regex> = LazyLock::new(|| {
 pub fn window_refusal(detail: &str) -> Option<(u64, u64)> {
     // Marv #63 review: DeepInfra (through OpenRouter), and vLLM / older OpenAI ("(N in the messages, M in the
     // completion)"), say the same with their own words. A window of 0 says nothing.
-    for re in [&*DEEPINFRA_REFUSAL, &*MESSAGES_REFUSAL] {
+    for re in [&*DEEPINFRA_REFUSAL, &*MESSAGES_REFUSAL, &*VLLM_REFUSAL] {
         if let Some(caps) = re.captures(detail) {
             let number = |i: usize| caps.get(i)?.as_str().parse::<u64>().ok();
             return Some((number(1)?, number(2)?)).filter(|(window, input)| *window > 0 && *input > 0);
@@ -173,6 +173,22 @@ pub fn window_refusal(detail: &str) -> Option<(u64, u64)> {
 /// messages, O in the completion)."
 static MESSAGES_REFUSAL: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"(?is)maximum context length is (\d+) tokens.*?\((\d+) in the messages,").unwrap());
+
+/// Newer vLLM's: "'max_tokens' or 'max_completion_tokens' is too large: 32000. This model's maximum context length is N
+/// tokens and your request has I input tokens (…)."
+static VLLM_REFUSAL: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?is)maximum context length is (\d+) tokens and your request has (\d+) input tokens").unwrap()
+});
+
+/// The window alone, for a refusal of `max_tokens` that doesn't give the prompt's size ([`window_refusal`] is tried
+/// first): vLLM's "max_tokens=32000 cannot be greater than max_model_len=max_total_tokens=N".
+fn refused_window(detail: &str) -> Option<u64> {
+    static WINDOW: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?is)(?:maximum context length (?:is|of)|cannot be greater than max_model_len\b)[^\d.]{0,40}(\d+)")
+            .unwrap()
+    });
+    WINDOW.captures(detail)?.get(1)?.as_str().parse().ok().filter(|n| *n > 0)
+}
 
 /// #116: what the adapter has learned about the room in the window, shared by every stream of this provider (the
 /// session and its subagents use the same one), so one refusal lowers the cap for the rest of the session.
@@ -754,9 +770,10 @@ impl Provider for OpenAiCompatProvider {
         &self.options.name
     }
 
-    /// Not known from the stream: the session reads it from the model list (`lookup()`).
+    /// The session reads it from the model list (`lookup()`). Where no list said it, what a refusal said. Only there: one
+    /// of OpenRouter's upstreams may have a smaller window than the model, which is no reason to compact every session to it.
     fn context_length(&self) -> Option<u64> {
-        None
+        self.room().window.filter(|_| self.options.context_length.is_none())
     }
 
     fn stream(&self, history: &[ChatTurn], options: StreamOptions) -> EventStream {
@@ -1000,12 +1017,15 @@ async fn run(
             if NAMES_MAX_TOKENS.is_match(&detail) && UNSUPPORTED.is_match(&detail) {
                 shared.refused.store(true, Ordering::Relaxed);
             }
-            // #116: the refusal said the window and the prompt's size: remember both (for every later request too)
+            // #116: the refusal said the window and (mostly) the prompt's size: remember both (for every later request too)
             // and resend once with what's left, rather than without a cap.
-            if let Some((window, input)) = window_refusal(&detail).filter(|_| !refit) {
+            let said = window_refusal(&detail).map(|(window, input)| (window, Some(input)));
+            if let Some((window, input)) = said.or_else(|| Some((refused_window(&detail)?, None))).filter(|_| !refit) {
                 shared.update(|room| {
                     room.window = Some(window);
-                    room.record(input, bytes);
+                    if let Some(input) = input {
+                        room.record(input, bytes);
+                    }
                 });
                 refit = true;
                 // Never the cap that was just refused again (a cap of None leaves it out at once).

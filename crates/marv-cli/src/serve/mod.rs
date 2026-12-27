@@ -63,7 +63,7 @@ struct Server {
     port: u16,
     remote: bool,
     origins: Vec<String>,
-    timeout: Option<Duration>,
+    patience: live::Patience,
     /// Where a session starts when the request names no folder: where `marv serve` was started.
     default_cwd: PathBuf,
     sessions: Mutex<BTreeMap<String, Arc<Served>>>,
@@ -133,7 +133,7 @@ pub async fn run(options: ServeOptions, quit: crate::signals::Quit) -> i32 {
         port,
         remote: options.allow_remote,
         origins: options.allow_origins,
-        timeout: options.approval_timeout.map(Duration::from_secs),
+        patience: live::Patience::from_flag(options.approval_timeout),
         default_cwd,
         sessions: Mutex::default(),
         creating: tokio::sync::Mutex::new(()),
@@ -300,6 +300,7 @@ async fn session_route(
     rest: &[&str],
     req: Request<Incoming>,
 ) -> Response<Body> {
+    served.live.client_seen();
     match (&method, rest) {
         (&Method::GET, []) => full(StatusCode::OK, info(served)),
         (&Method::DELETE, []) => {
@@ -319,9 +320,8 @@ async fn session_route(
             }
         }
         (&Method::POST, ["interrupt"]) => {
-            // Interrupt first, so the refused approvals count as the stop they are, not as a "no" the model reads.
+            // What the turn asked is withdrawn with it (`live::Withdraw`); a background subagent's question stays.
             served.session.interrupt();
-            served.live.refuse_all();
             full(StatusCode::OK, json!({"interrupted": true}))
         }
         (&Method::GET, ["events"]) => {
@@ -444,7 +444,7 @@ async fn create(server: &Arc<Server>, body: CreateBody) -> Response<Body> {
     {
         return error(StatusCode::CONFLICT, "That session is live already: use its id.");
     }
-    let live = Live::new(server.timeout);
+    let live = Live::new(server.patience);
     let session = match build_session(&cwd, body.resume.as_deref(), mode, &live).await {
         Ok(session) => session,
         Err(e) => return error(StatusCode::BAD_REQUEST, &e),
