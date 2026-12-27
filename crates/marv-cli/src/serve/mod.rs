@@ -41,7 +41,7 @@ type Body = BoxBody<Bytes, Infallible>;
 pub const DEFAULT_PORT: u16 = 4096;
 /// The largest request body read.
 const MAX_BODY: usize = 1024 * 1024;
-/// The largest message: its images are in it, base64.
+/// The largest message with its images in it, base64. Its text alone is held to [`MAX_BODY`]: the log keeps it.
 const MAX_MESSAGE_BODY: usize = 32 * 1024 * 1024;
 /// Images in one message.
 const MAX_IMAGES: usize = 8;
@@ -639,6 +639,13 @@ async fn send(served: &Arc<Served>, message: Message) -> Response<Body> {
     use marv_session::session::SessionError;
     const BUSY: &str = "A turn is running: wait for its result, interrupt it, or send \"when_busy\": \"now\".";
     let Message { text, images, when_busy } = message;
+    if text.len() > MAX_BODY {
+        return error(StatusCode::PAYLOAD_TOO_LARGE, "The message's text is too large (1 MiB at most).");
+    }
+    // As an editor's: some providers refuse an empty message, and then every later request that carries it.
+    if text.trim().is_empty() && images.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "The message is empty.");
+    }
     // Decoding takes a moment: off the server's threads.
     let images = match tokio::task::spawn_blocking(move || read_images(&images)).await {
         Ok(Ok(images)) => images,

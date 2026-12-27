@@ -368,6 +368,22 @@ fn an_image_goes_with_a_message_and_taints() {
     assert!(first.contains("image_url") && first.contains("data:image/png;base64,"), "{first}");
 }
 
+/// The room for images isn't room for text, which the event log keeps; and an empty message starts no turn.
+#[test]
+fn a_message_needs_some_text_and_not_a_flood_of_it() {
+    let dirs = Dirs::new("size");
+    let fake = FakeServer::start(vec![reply(json!({"text": "Done."}))], Vec::new()).unwrap();
+    configure(&dirs, &fake, json!({}));
+    let served = start(&dirs);
+    let id = served.create(json!({}));
+    assert_eq!(served.post(&id, "messages", json!({"text": "x".repeat(1024 * 1024 + 1)})).0, 413);
+    assert_eq!(served.post(&id, "messages", json!({"text": " \n"})).0, 400);
+    let events = served.events(&id);
+    assert_eq!(served.post(&id, "messages", json!({"text": "go"})).0, 202);
+    wait_for(&events, "result");
+    assert_eq!(chats(&fake).len(), 1, "neither reached the model");
+}
+
 /// `"when_busy": "now"`: the running turn reads the message at its next step; one it never read comes back.
 #[test]
 fn a_message_can_go_into_the_running_turn() {
