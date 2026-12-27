@@ -110,9 +110,16 @@ impl Served {
             self.token
         );
         stream.write_all(head.as_bytes()).unwrap();
+        // The answer's head comes once the server has subscribed. Without waiting for it, a turn started right after
+        // could ask before anyone listened, and the test waited for an event already gone.
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        while stream.read_line(&mut line).unwrap() > 2 {
+            line.clear();
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            for line in BufReader::new(stream).lines() {
+            for line in stream.lines() {
                 let Ok(line) = line else { break };
                 // Chunked framing lines and comments are skipped; each `data:` line is one event.
                 if let Some(data) = line.strip_prefix("data: ")
