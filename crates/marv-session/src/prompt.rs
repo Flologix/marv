@@ -188,7 +188,7 @@ pub fn access_facts(input: &PromptInput) -> String {
     let (project, hidden) = if input.home_project {
         (
             format!(
-                "- Project: the user's home folder (or a folder that holds it). Sandboxed commands can read it but not change it; they can write only to {SCRATCH}{extra}. Change files with edit_file or write_file (the user is asked)."
+                "- Project: the user's home folder (or a folder that holds it). Sandboxed commands can read it but not change it; they can write only to {SCRATCH}{extra}. Change files with edit_file or write_file (the user may be asked)."
             ),
             HOME_HIDDEN,
         )
@@ -587,7 +587,9 @@ pub fn system_prompt(input: &PromptInput) -> String {
     let ending =
         if input.tools.iter().any(|t| matches!(t.as_str(), "edit_file" | "write_file" | "bash")) { ENDING_A_TURN } else { "" };
     let style = style.map(style_section).unwrap_or_default();
-    let git = if input.git_placeholder && input.tools.iter().any(|t| t == "bash") { GIT_PLACEHOLDER } else { "" };
+    // A home-folder session's sandbox shows the project read-only: no stand-in `.git`, and `git init` fails there.
+    let placeholder = input.git_placeholder && (input.unsandboxed || !input.home_project);
+    let git = if placeholder && input.tools.iter().any(|t| t == "bash") { GIT_PLACEHOLDER } else { "" };
     let outside = outside_section(&input.doors);
     let added = added_section(&input.added, input.added_instructions.as_deref());
     let situation = situation_section(
@@ -1197,7 +1199,7 @@ mod tests {
         let closed = "- Outside the sandbox: not in this session (nobody is here to approve each command), so hidden paths can't be read: say they're hidden from you, not missing, and give the user the command to run themselves.";
         let network = "- Network: none for sandboxed commands unless you set network: true (which may ask the user).";
         let home_line = format!(
-            "- Project: the user's home folder (or a folder that holds it). Sandboxed commands can read it but not change it; they can write only to {SCRATCH}. Change files with edit_file or write_file (the user is asked)."
+            "- Project: the user's home folder (or a folder that holds it). Sandboxed commands can read it but not change it; they can write only to {SCRATCH}. Change files with edit_file or write_file (the user may be asked)."
         );
         let project_line = format!("- Project: the working directory. Sandboxed commands can write only there and in {SCRATCH}.");
         let block = |lines: [&str; 4]| format!("\n\n{ACCESS_HEADING}\n{}", lines.join("\n"));
@@ -1230,6 +1232,9 @@ mod tests {
         // The rest of the text around it stays.
         assert!(home.contains("instead of trying another way. Commands run in a sandbox: "));
         assert!(home.contains(" Make focused changes and check your work.\n\nYour replies are rendered as Markdown"));
+        // No stand-in `.git` there, and nothing a sandboxed `git init` could write.
+        let bare = PromptInput { cwd: "~".into(), home_project: true, git_placeholder: true, ..input() };
+        assert_eq!(system_prompt(&bare), home);
         // A project folder, and an unsandboxed run, keep the text the oracle compares.
         for other in [input(), PromptInput { home_project: true, unsandboxed: true, ..input() }] {
             assert!(system_prompt(&other).contains(BASE_REST_TEXT));
