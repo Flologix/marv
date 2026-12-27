@@ -448,3 +448,60 @@ fn a_copied_file_that_breaks_out_of_its_argument_does_not_run() {
         assert_eq!(every_way(&Arc::new(Offer::new(tools(), None, &[read])), &reply).1.len(), 1);
     }
 }
+
+/// Replies put together at random from pieces of every format, prose and Markdown: the chunks never change the verdict, and
+/// a reply without a call arrives byte for byte.
+#[test]
+fn random_mixes_keep_their_bytes_and_their_verdict() {
+    let mut seed = 88_172_645_463_325_252u64;
+    let mut random = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    let mut bits =
+        vec!["\n", "\r\n", " ", "    ", "\t", "Hi.", "é", ":", "`", "```", "```xml\n", "~~~\n", "> ", "- ", "<", "<tool"];
+    bits.extend(["{", "}", "{}", "{\"name\":\"ls\"", ",\"arguments\":", "ls", "rm", "<tool_call>", "</tool_call>"]);
+    bits.extend([
+        "<function=ls>",
+        "</function>",
+        "<parameter=path>",
+        "</parameter>",
+        "<arg_key>a</arg_key>",
+        "<arg_value>b</arg_value>",
+    ]);
+    bits.extend([
+        "<|channel|>",
+        "<|start|>assistant",
+        " to=functions.ls",
+        "<|message|>",
+        "<|end|>",
+        "<|call|>",
+        "<｜",
+        "｜DSML｜",
+    ]);
+    let formats = formats();
+    bits.extend(formats.iter().map(|(_, markup, _)| *markup));
+    bits.extend(formats.iter().map(|(_, markup, _)| *markup));
+    let offer = offer();
+    let mut found = 0;
+    for _ in 0..5000 {
+        let reply: String = (0..=random(7)).map(|_| bits[random(bits.len())]).collect();
+        let whole = said(&offer, "", &[&reply], true);
+        found += whole.1.len();
+        assert!(if whole.1.is_empty() { whole.0 == reply } else { reply.starts_with(&whole.0) }, "{reply:?}");
+        let chars: Vec<char> = reply.chars().collect();
+        let mut pieces: Vec<String> = Vec::new();
+        let mut at = 0;
+        while at < chars.len() {
+            let end = (at + 1 + random(30)).min(chars.len());
+            pieces.push(chars[at..end].iter().collect());
+            at = end;
+        }
+        let pieces: Vec<&str> = pieces.iter().map(String::as_str).collect();
+        assert_eq!(said(&offer, "", &pieces, true), whole, "{pieces:?}");
+        assert_eq!(said(&offer, "", &pieces, false).0, reply, "{pieces:?}");
+    }
+    assert!(found > 500, "{found}");
+}
