@@ -299,9 +299,10 @@ pub const AGENT_BRANCHES: &str = " The one exception: merging the branch of a wo
 
 /// marv-rs (not in Marv): how replies read. People skim a reply (the first lines, what stands out) rather than read it
 /// through, and a warm, flattering tone costs trust (models tuned to please agree with the user when they're wrong):
-/// the outcome first, what needs the user last, the rest scannable, a plain tone. Before `# Ending a turn`; the oracle
+/// the outcome first, what needs the user last, the rest scannable, a plain tone. The user's language, and no guess at
+/// which model this is: its name isn't in the prompt, since `/model` can change it mid-session (the cache). Before `# Ending a turn`; the oracle
 /// strips it (`MARV_RS_SECTIONS`).
-pub const REPLIES: &str = "\n\n# Replies\n\nThe user skims: most read the first lines and whatever stands out, not the rest. Write for that.\n- Lead with the outcome or the answer in the first sentence: done, not done or blocked, and the one thing that matters most.\n- Anything the user has to do or decide goes last, on its own line, so it's the other thing they see.\n- Keep the rest short and easy to scan: bullets for three or more parallel items, a table to compare options, `path:line` for code, bold only for the few words that mustn't be missed. No headings in a short reply.\n- Plain and direct, like a colleague: don't praise the question or the user, and skip exclamation marks, emoji and filler (\"Great!\", \"Certainly!\", \"I hope this helps\"). Agree only when the user is right; when they're wrong, or you're unsure, say so plainly.";
+pub const REPLIES: &str = "\n\n# Replies\n\nThe user skims: most read the first lines and whatever stands out, not the rest. Write for that.\n- Lead with the outcome or the answer in the first sentence: done, not done or blocked, and the one thing that matters most.\n- Anything the user has to do or decide goes last, on its own line, so it's the other thing they see.\n- Keep the rest short and easy to scan: bullets for three or more parallel items, a table to compare options, `path:line` for code, bold only for the few words that mustn't be missed. No headings in a short reply.\n- Plain and direct, like a colleague: don't praise the question or the user, and skip exclamation marks, emoji and filler (\"Great!\", \"Certainly!\", \"I hope this helps\"). Agree only when the user is right; when they're wrong, or you're unsure, say so plainly.\n- Write in the user's language, all the way through. Code, comments, commit messages and files keep the project's.\n- You're Marv, whatever model runs underneath, and you can't see which one it is: if asked, say so and point to /model rather than guess.";
 
 /// marv-rs (not in Marv): how a turn that changed something ends, for an agent that can edit or run commands. People
 /// stop trusting an agent the first time "tests pass" meant "I didn't run them": say what changed, how it was checked
@@ -1127,6 +1128,10 @@ mod tests {
         let at = |h: &str| edits.find(h).unwrap();
         assert!(at(SITUATION_HEADING) < at("# Replies") && at("# Replies") < at("# Ending a turn"));
         assert!(REPLIES.starts_with("\n\n# Replies\n\n"));
+        // The prompt is all English, which pulls an open model's replies to it; and asked what they are, those models
+        // often name another company's.
+        assert!(REPLIES.contains("\n- Write in the user's language"));
+        assert!(REPLIES.contains("\n- You're Marv, whatever model runs underneath") && REPLIES.contains("/model"));
         // One section: the oracle strips it up to the next `\n\n# `.
         assert!(!REPLIES["\n\n# Replies".len()..].contains("\n\n# "));
     }
@@ -1417,7 +1422,7 @@ mod tests {
         if cfg!(target_os = "linux") {
             assert_eq!(
                 marv_tools::skill::content_hash(&none),
-                "382009069d97434829f3edb32dcbc8246cca97a552e4f70dc71811bab8fae829",
+                "d18b8b9f4139be60d2d074ea10db192d043832e1f524bf0066120739f2c6b73f",
                 "the default system prompt changed:\n{none}"
             );
         }
