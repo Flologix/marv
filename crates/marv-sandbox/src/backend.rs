@@ -263,6 +263,61 @@ pub fn wait_exited(pid: u32) -> bool {
     wait_exited_os(pid)
 }
 
+/// What still runs under `pid` (a command's sandbox program, or its shell outside the sandbox), as command lines, at
+/// most 5, whole (the caller takes secrets out of them before it cuts them short): for a timeout's note. A model that saw only "timed out" blamed the wrong process (its
+/// own `node shot.mjs`, kept alive by an open socket, read as Chromium lingering). Marv's own processes are left out:
+/// bwrap, the command's shell and the subshells it forks (`bash -c "exec 2>&1…"`), the port relay. Linux only (from
+/// `/proc`); elsewhere empty.
+pub fn still_running(pid: u32) -> Vec<String> {
+    still_running_os(pid)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn still_running_os(pid: u32) -> Vec<String> {
+    let mut seen = Vec::new();
+    let mut queue = vec![pid];
+    while let Some(p) = queue.pop() {
+        let Ok(tasks) = std::fs::read_dir(format!("/proc/{p}/task")) else { continue };
+        for task in tasks.flatten() {
+            let Ok(text) = std::fs::read_to_string(task.path().join("children")) else { continue };
+            for child in text.split_whitespace().filter_map(|c| c.parse::<u32>().ok()) {
+                if !seen.contains(&child) && seen.len() < 256 {
+                    seen.push(child);
+                    queue.push(child);
+                }
+            }
+        }
+    }
+    seen.sort_unstable();
+    seen.into_iter()
+        .filter_map(|p| std::fs::read(format!("/proc/{p}/cmdline")).ok())
+        .filter_map(|raw| shown_command(&raw))
+        .take(5)
+        .collect()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn still_running_os(_pid: u32) -> Vec<String> {
+    Vec::new()
+}
+
+/// A `/proc/<pid>/cmdline` as one line, or None for one of Marv's own processes (see [`still_running`]) or a zombie
+/// (an empty command line).
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+fn shown_command(raw: &[u8]) -> Option<String> {
+    let args: Vec<String> =
+        raw.split(|b| *b == 0).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+    let program = args.first()?.rsplit('/').next().unwrap_or_default();
+    let ours = program == "bwrap"
+        || args.iter().any(|a| a == "__relay")
+        || (args.get(1).is_some_and(|a| a == "-c") && args.get(2).is_some_and(|a| a.starts_with("exec 2>&1")));
+    if ours {
+        return None;
+    }
+    // One line, whatever the arguments hold: a `python -c` script's lines would read as the tool's own output.
+    Some(args.join(" ").split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn wait_exited_os(pid: i32) -> bool {
     use nix::sys::wait::{Id, WaitPidFlag, waitid};
@@ -317,6 +372,19 @@ pub(crate) fn send(pid: u32, signal: nix::sys::signal::Signal) {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn a_timeouts_still_running_list_leaves_out_marvs_own_processes() {
+        assert_eq!(shown_command(b"node\0shot.mjs\0"), Some("node shot.mjs".into()));
+        assert_eq!(
+            shown_command(b"python3\0-c\0import time\ntime.sleep(9)\0"),
+            Some("python3 -c import time time.sleep(9)".into())
+        );
+        assert_eq!(shown_command(b"/usr/bin/bwrap\0--die-with-parent\0"), None);
+        assert_eq!(shown_command(b"bash\0-c\0exec 2>&1\n\nnode shot.mjs\0"), None);
+        assert_eq!(shown_command(b"/opt/marv\0__relay\0"), None);
+        assert_eq!(shown_command(b""), None);
+    }
 
     /// A backend that only counts its clean-ups, its kills, and the kills there had been when it last cleaned up.
     #[derive(Debug)]

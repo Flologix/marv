@@ -130,6 +130,9 @@ pub struct CommandResult {
     /// (`cd dir && server > log 2>&1 &` backgrounds a subshell that keeps the pipe); the call returned without waiting
     /// for it, and what it prints from then on isn't shown.
     pub held_open: bool,
+    /// After a timeout: the command lines still running when it came ([`marv_sandbox::still_running`]), named in the
+    /// result with [`STILL_RUNNING_NOTE`].
+    pub running: Vec<String>,
 }
 
 /// One command to run.
@@ -343,9 +346,14 @@ pub async fn run_command(
     let swept: std::sync::Mutex<Option<Sweep>> = std::sync::Mutex::new(None);
     // Set by a kill sent before the program's exit was seen (a timeout, a stop, a resend).
     let killed = std::sync::atomic::AtomicBool::new(false);
+    // What still ran at the first kill, looked at just before it.
+    let running: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
     let kill = |child: &mut tokio::process::Child| {
         if !swept.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
             killed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        if let Some(pid) = pid {
+            running.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| marv_sandbox::still_running(pid));
         }
         match pid {
             Some(pid) if !sandboxed => marv_sandbox::kill_group(pid),
@@ -498,7 +506,8 @@ pub async fn run_command(
     if sandboxed && exit_code.is_some_and(|c| c != 0) && output.trim().is_empty() && !errors.trim().is_empty() {
         output = format!("[sandbox failed to start: {}]\n", errors.trim());
     }
-    CommandResult { output, exit_code, timed_out, aborted, timeout: Some(timeout), held_open }
+    let running = running.into_inner().unwrap_or_else(|e| e.into_inner()).filter(|_| timed_out).unwrap_or_default();
+    CommandResult { output, exit_code, timed_out, aborted, timeout: Some(timeout), held_open, running }
 }
 
 /// How long the output pipes are still read after a timeout or a stop killed the command: a process that left its
@@ -750,6 +759,23 @@ async fn wait_for_git_write(root: &Path, cancel: &tokio_util::sync::Cancellation
     }
 }
 
+/// After a timeout's list of what still ran: the usual cause, a program done with its work that never exits. Seen in
+/// a Nebula simulation (2026-11-08): a script printed "screenshot saved" and then held the command for its whole
+/// 120 s, its socket and server still open, and the model blamed Chromium.
+pub const STILL_RUNNING_NOTE: &str = "A program that has finished its work but keeps a server, socket or timer open never exits: close them or end it yourself (process.exit() in a Node script), so the command ends when the work does.";
+/// A still running program's command line, as the result shows it.
+const MAX_RUNNING_CHARS: usize = 100;
+
+/// Takes the secrets out of the still running programs' command lines (a shell expands `$MARV_SECRET_X` into them),
+/// before [`format_output_with`] cuts them: half a secret isn't recognised any more.
+fn redact_running(result: &mut CommandResult, ctx: &ToolContext) {
+    for line in &mut result.running {
+        ctx.secrets.redact_in(line);
+        ctx.user_secrets.redact_in(line);
+        *line = redact(line).text;
+    }
+}
+
 /// The command's result as the model sees it: output (start and end if long), then how it ended.
 pub fn format_output(result: &CommandResult) -> String {
     format_output_with(result, cut_for_model)
@@ -761,7 +787,17 @@ pub fn format_output_with(result: &CommandResult, cut: impl FnOnce(&str) -> Stri
     let text = if result.output.trim().is_empty() { "(no output)".to_string() } else { cut(trimmed) };
     let ending = if result.timed_out {
         // Math.round(ms / 1000), as Marv.
-        format!("[timed out after {}s]", result.timeout.map_or(0, |t| (t.as_millis() + 500) / 1000))
+        let ending = format!("[timed out after {}s]", result.timeout.map_or(0, |t| (t.as_millis() + 500) / 1000));
+        if result.running.is_empty() {
+            ending
+        } else {
+            let shown = |line: &String| match line.char_indices().nth(MAX_RUNNING_CHARS) {
+                Some((cut, _)) => format!("- {}…", &line[..cut]),
+                None => format!("- {line}"),
+            };
+            let list = result.running.iter().map(shown).collect::<Vec<_>>().join("\n");
+            format!("Marv: still running when the time ran out (now stopped):\n{list}\n{STILL_RUNNING_NOTE}\n\n{ending}")
+        }
     } else if result.aborted {
         "[stopped by the user]".to_string()
     } else {
@@ -1064,6 +1100,7 @@ impl Bash {
             // the cut, so the saved output (#61) is redacted too.
             let shown = redact(&result.output);
             result.output = shown.text;
+            redact_running(&mut result, ctx);
             let note = if shown.count > 0 { format!("\n{}", redacted_note(shown.count)) } else { String::new() };
             let redacted = if shown.count > 0 { format!(" · {} redacted", shown.count) } else { String::new() };
             let summary = format!("{} · on your machine{redacted}", command_summary(&result, timeout));
@@ -1074,7 +1111,8 @@ impl Bash {
             out.provenance = marv_core::Provenance::Network;
             return Ok(out);
         }
-        let (result, source, summary) = run_in_project(input, ctx, timeout).await?;
+        let (mut result, source, summary) = run_in_project(input, ctx, timeout).await?;
+        redact_running(&mut result, ctx);
         let text = format_output_with(&result, |t| cut_for_call(t, ctx, source));
         // A file the model was shown whole (`cat src/a.js`) counts as read, so its first edit isn't refused and retried.
         crate::shown::record_files_shown(ctx, &input.command, &text);
@@ -2034,6 +2072,36 @@ mod tests {
         }
         assert!(!root.path().join(".git-old").exists());
         assert_eq!(crate::test_support::git_output(root.path(), &["status", "--porcelain"]), "");
+    }
+
+    /// A Nebula simulation (2026-11-08): a script done with its work that never exited held the command for 120 s,
+    /// and "timed out" alone led the model to blame the wrong process. The timeout names what still ran.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_timeout_names_what_was_still_running() {
+        let root = TempDir::new("bash-still-running");
+        for sandbox in [false, true] {
+            if sandbox && !sandbox_available() {
+                continue;
+            }
+            let options = RunOptions {
+                sandbox,
+                timeout: Duration::from_millis(1000),
+                ..options("echo 'screenshot saved'; sleep 31 & sleep 32; echo never", root.path())
+            };
+            let result = run_command(options, &Sandbox::from_env(true), &CancellationToken::new()).await;
+            assert!(result.timed_out, "{result:?}");
+            assert!(result.running.iter().any(|r| r == "sleep 31"), "sandbox {sandbox}: {result:?}");
+            assert!(result.running.iter().any(|r| r == "sleep 32"), "sandbox {sandbox}: {result:?}");
+            assert!(!result.running.iter().any(|r| r.contains("bwrap") || r.contains("exec 2>&1")), "{result:?}");
+            let shown = format_output(&result);
+            assert!(shown.contains("Marv: still running when the time ran out (now stopped):\n- sleep 3"), "{shown}");
+            assert!(shown.ends_with(&format!("{STILL_RUNNING_NOTE}\n\n[timed out after 1s]")), "{shown}");
+        }
+        // A command that ended by itself names nothing.
+        assert!(run("echo ok", root.path()).await.running.is_empty());
+        let long = CommandResult { timed_out: true, running: vec!["x".repeat(200)], ..Default::default() };
+        assert!(format_output(&long).contains(&format!("\n- {}…\n", "x".repeat(100))));
     }
 
     #[tokio::test]
