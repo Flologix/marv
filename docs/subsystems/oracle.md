@@ -18,6 +18,8 @@ Spec: `tests/oracle/README.md`; Marv's `evals/run.ts` (the workspace setup), `ev
 | `evals/mcp/tracker.ts` | `tracker.rs` | **Done and tested:** all 25 tools, the specs byte for byte from the TypeScript's `tools/list`, answers as `JSON.stringify(…, null, 2)` in its key order, comments to `out.json` |
 | (new) | `lib.rs`, `main.rs`, `tests/oracle.rs` | **Done:** `check_all` (parallel), the `marv-oracle check\|record\|tracker` CLI, the ignored `oracle` test (`MARV_ORACLE_BIN`, `MARV_ORACLE_RECORD`, `MARV_ORACLE_TARGET`), and checks that every recording (`expect.marv-rs/` too) is complete, keeps the prefix rule and holds no `.gitignore` |
 
+**Out of date (2026-12-27):** the end-to-end run (`#[ignore]`d, and not in CI) fails all 30 scenarios, at 0.21.0 plus #379–#383 (`abadd68`) as much as after it: tool descriptions, `read_file`'s `pages` and the prompt changed since without the recordings or the declared differences following. The crate's own tests pass. The "passes" below is history until that is caught up.
+
 30 scenarios are recorded from TypeScript Marv 0.4.0 (`9bb4a34`), which passes all of them: all 17 of Marv's eval tasks, the loop edge cases, the MCP scenarios and `worktree-subagent` (#12). **marv-rs passes 30 of 30**; 15 scenarios declare a deliberate difference (`empty-reply` and `text-loop` for #63: the loop's note joins the user's message instead of a second user message, and the request after it starts the cache over; nine where the scripted model reads a file before it edits it, as the stale-write refusal requires) and have their own `expect.marv-rs/`. The `SECURITY.md` guards are in `tests/guards/` (#8, guards.md). TypeScript Marv passes all 30 against `expect/` (`MARV_ORACLE_TARGET=marv`).
 
 ## Port notes
