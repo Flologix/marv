@@ -201,15 +201,19 @@ pub async fn list_project_files(root: &Path, git_env: &[(String, String)], timeo
     if git.timed_out {
         return Err(ToolError::new("Listing the project's files timed out (a special file such as a FIFO may be blocking git)."));
     }
-    let mut paths: Vec<String> = if git.ok {
-        // --cached includes deleted-but-staged files.
-        git.out.split('\0').filter(|p| !p.is_empty() && root.join(p).exists()).map(str::to_string).collect()
-    } else {
-        let root = root.to_path_buf();
-        tokio::task::spawn_blocking(move || walk(&root)).await.unwrap_or_default()
-    };
-    paths.sort();
-    Ok(paths)
+    let root = root.to_path_buf();
+    // A look at every file: off the async thread, which other calls and Esc share.
+    let listed = tokio::task::spawn_blocking(move || {
+        let mut paths: Vec<String> = if git.ok {
+            // --cached includes deleted-but-staged files.
+            git.out.split('\0').filter(|p| !p.is_empty() && root.join(p).exists()).map(str::to_string).collect()
+        } else {
+            walk(&root)
+        };
+        paths.sort();
+        paths
+    });
+    Ok(listed.await.unwrap_or_default())
 }
 
 /// The project's files outside a git repo: everything but [`IGNORED_DIRS`] and special files.

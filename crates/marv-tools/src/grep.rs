@@ -19,10 +19,14 @@
 //!   usually needs, but no lookaround and no backreferences. The schema keeps Marv's words ("JavaScript syntax"),
 //!   so the requests match Marv's (the oracle, #11); the error for a pattern that uses them says so instead, and the
 //!   model rewrites it.
+//! - marv-rs: each listed file is checked and searched on worker threads ([`Scan`]), at most [`MAX_WORKERS`]: the checks
+//!   alone held the async thread for 0.4 s on 30,000 files, and with it Esc and every call running beside this one.
 //! - marv-rs: a CRLF line ends before its `\r`, for `$` and as shown ([`line_matcher`]); a pattern with a `\n` is an
 //!   error, since no match spans two lines.
 //! - marv-rs (#61): a `path` may also name one of the session's saved tool outputs, the one place outside the project
 //!   (`files::resolve_readable`), searched whatever its size; matches show its absolute path.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -33,8 +37,8 @@ use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{Searcher, SearcherBuilder, sinks};
 
 use crate::files::{
-    files_to_search, git_env_for, is_directory, is_regular_file, is_tool_output, looks_binary, project_path,
-    require_regular_file, resolve_in_project, resolve_readable, root_of, shown_under, with_saved_source,
+    files_to_search, git_env_for, is_directory, is_tool_output, looks_binary, project_path, require_regular_file,
+    resolve_in_project, resolve_readable, root_of, shown_under, with_saved_source,
 };
 use crate::glob::glob_matcher;
 use crate::repair::repair_path_field;
@@ -142,14 +146,7 @@ impl Tool for Grep {
         let files: Vec<String> = if is_directory(&target) {
             let listing = files_to_search(&root, &base, &git_env_for(ctx, &root)).await?;
             note = listing.note.map(|note| format!("\n\n{note}")).unwrap_or_default();
-            listing
-                .files
-                .into_iter()
-                .filter(|file| wanted(file))
-                .map(|file| shown_under(ctx, &root, file))
-                // A symlink in the project can point outside it; resolve_in_project refuses those, as read_file does.
-                .filter(|file| resolve_in_project(ctx, file).is_ok_and(|p| is_regular_file(&p)))
-                .collect()
+            listing.files.into_iter().filter(|file| wanted(file)).map(|file| shown_under(ctx, &root, file)).collect()
         } else {
             require_regular_file(&target, &base)?;
             if wanted(&base) { vec![shown_under(ctx, &root, base)] } else { Vec::new() }
@@ -171,9 +168,8 @@ impl Tool for Grep {
         } else {
             crate::read_file::MAX_READ_BYTES
         };
-        let root = ctx.root.clone();
-        let cancel = ctx.cancel.clone();
-        let found = tokio::task::spawn_blocking(move || search(&root, &files, &matcher, line_end, max_bytes, &cancel))
+        let scan = Scan { ctx: ctx.clone(), matcher, line_end, max_bytes, listed: is_directory(&target) };
+        let found = tokio::task::spawn_blocking(move || scan.run(&files))
             .await
             .map_err(|e| ToolError(format!("The search failed: {e}")))?;
 
@@ -232,50 +228,121 @@ struct Found {
     too_big: Vec<String>,
 }
 
-/// Searches the files (project-relative, or absolute: a saved output) one by one, skipping those over `max_bytes`;
-/// Esc stops between files.
-fn search(
-    root: &std::path::Path,
-    files: &[String],
-    matcher: &RegexMatcher,
+/// Files a worker takes at a time.
+const CHUNK: usize = 32;
+const MAX_WORKERS: usize = 8;
+
+/// One search. It runs on a blocking thread, and spreads over a few more.
+struct Scan {
+    ctx: ToolContext,
+    matcher: RegexMatcher,
     line_end: LineTerminator,
     max_bytes: u64,
-    cancel: &tokio_util::sync::CancellationToken,
-) -> Found {
-    let mut searcher: Searcher = SearcherBuilder::new().line_number(true).line_terminator(line_end).build();
-    let mut found = Found::default();
-    for file in files {
-        if cancel.is_cancelled() {
-            break;
-        }
-        let path = root.join(file);
-        match std::fs::metadata(&path) {
-            Ok(m) if m.len() > max_bytes => {
-                found.too_big.push(file.clone());
-                continue;
-            }
-            Ok(_) => {}
-            Err(_) => continue,
-        }
-        let Ok(bytes) = std::fs::read(&path) else { continue };
-        if looks_binary(&bytes) {
-            continue;
-        }
-        let before = found.count;
-        let sink = sinks::Lossy(|line_number, line| {
-            found.count += 1;
-            if found.lines.len() < MAX_MATCHES {
-                let line = line.strip_suffix('\n').map_or(line, |line| line.strip_suffix('\r').unwrap_or(line));
-                found.lines.push(format!("{file}:{line_number}:{}", shown_line(line, matcher)));
-            }
-            Ok(true)
+    /// The files come from a listing, so each is still to be checked; a file named by `path` was already.
+    listed: bool,
+}
+
+enum Content {
+    Text(Vec<u8>),
+    TooBig,
+    /// Not there, not allowed, not a regular file, or binary.
+    None,
+}
+
+impl Scan {
+    /// Counts the matches of every file in parallel, then shows the first [`MAX_MATCHES`] by searching the few files
+    /// they're in again: so no worker holds lines that won't be shown, and the output is in the files' order. Esc stops
+    /// it between files.
+    fn run(&self, files: &[String]) -> Found {
+        let workers = std::thread::available_parallelism().map_or(1, usize::from).min(MAX_WORKERS);
+        let next = AtomicUsize::new(0);
+        let mut results: Vec<(usize, Option<usize>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> =
+                (0..workers.min(files.len().div_ceil(CHUNK))).map(|_| scope.spawn(|| self.count(files, &next))).collect();
+            handles.into_iter().flat_map(|h| h.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
         });
-        let _ = searcher.search_slice(matcher, &bytes, sink);
-        if found.count > before {
+        results.sort_unstable();
+        let mut found = Found::default();
+        for (i, count) in results {
+            let Some(count) = count else {
+                found.too_big.push(files[i].clone());
+                continue;
+            };
+            found.count += count;
             found.files += 1;
+            if found.lines.len() < MAX_MATCHES {
+                self.show(&files[i], &mut found.lines);
+            }
+        }
+        found
+    }
+
+    /// One worker: takes files until none is left. Each file with matches and how many (None: too big), by index.
+    fn count(&self, files: &[String], next: &AtomicUsize) -> Vec<(usize, Option<usize>)> {
+        let mut searcher = self.searcher();
+        let mut results = Vec::new();
+        loop {
+            let start = next.fetch_add(CHUNK, Ordering::Relaxed);
+            for (i, file) in files.iter().enumerate().skip(start).take(CHUNK) {
+                if self.ctx.cancel.is_cancelled() {
+                    return results;
+                }
+                match self.content(file) {
+                    Content::TooBig => results.push((i, None)),
+                    Content::None => {}
+                    Content::Text(bytes) => {
+                        let mut count = 0;
+                        let sink = sinks::Bytes(|_, _| {
+                            count += 1;
+                            Ok(true)
+                        });
+                        let _ = searcher.search_slice(&self.matcher, &bytes, sink);
+                        if count > 0 {
+                            results.push((i, Some(count)));
+                        }
+                    }
+                }
+            }
+            if start >= files.len() {
+                return results;
+            }
         }
     }
-    found
+
+    /// Adds a file's matching lines to `lines`, up to [`MAX_MATCHES`] in all.
+    fn show(&self, file: &str, lines: &mut Vec<String>) {
+        let Content::Text(bytes) = self.content(file) else { return };
+        let sink = sinks::Lossy(|line_number, line| {
+            let line = line.strip_suffix('\n').map_or(line, |line| line.strip_suffix('\r').unwrap_or(line));
+            lines.push(format!("{file}:{line_number}:{}", shown_line(line, &self.matcher)));
+            Ok(lines.len() < MAX_MATCHES)
+        });
+        let _ = self.searcher().search_slice(&self.matcher, &bytes, sink);
+    }
+
+    fn searcher(&self) -> Searcher {
+        SearcherBuilder::new().line_number(true).line_terminator(self.line_end).build()
+    }
+
+    /// A file's bytes (project-relative, or absolute: a saved output), checked each time just before it's read.
+    fn content(&self, file: &str) -> Content {
+        // A symlink in the project can point outside it; resolve_in_project refuses those, as read_file does.
+        let path = match self.listed {
+            true => resolve_in_project(&self.ctx, file).ok(),
+            false => Some(self.ctx.root.join(file)),
+        };
+        let Some(path) = path else { return Content::None };
+        match std::fs::metadata(&path) {
+            Ok(m) if !m.is_file() => return Content::None,
+            Ok(m) if m.len() > self.max_bytes => return Content::TooBig,
+            Ok(_) => {}
+            Err(_) => return Content::None,
+        }
+        match std::fs::read(&path) {
+            Ok(bytes) if !looks_binary(&bytes) => Content::Text(bytes),
+            _ => Content::None,
+        }
+    }
 }
 
 /// A matching line as shown: whole up to [`MAX_LINE_CHARS`]; past that its start, or, when the match lies beyond the
@@ -459,6 +526,35 @@ mod tests {
         assert!(!out.output.contains("top secret"));
         assert!(!out.output.contains("notes.txt"));
         assert!(out.output.contains("src/greet.ts"));
+    }
+
+    /// The workers finish in any order; the result is the files' order, with every link out still skipped.
+    #[tokio::test]
+    async fn many_files_searched_at_once_read_as_one_search_in_order() {
+        let root = TempDir::new("grep-many");
+        let outside = TempDir::new("grep-many-out");
+        outside.write("secret.txt", "hit outside\n");
+        let mut expected = Vec::new();
+        for i in 0..400 {
+            let lines = i % 3;
+            root.write(&format!("d{}/f{i:03}.txt", i / 100), "hit\nmiss\n".repeat(lines));
+            expected.extend((0..lines).map(|n| format!("d{}/f{i:03}.txt:{}:hit", i / 100, 2 * n + 1)));
+            if i % 50 == 0 {
+                let link = root.path().join(format!("d{}/f{i:03}-link.txt", i / 100));
+                std::os::unix::fs::symlink(outside.path().join("secret.txt"), link).unwrap();
+            }
+        }
+        std::os::unix::fs::symlink(outside.path(), root.path().join("d1/out")).unwrap();
+        for in_git in [false, true] {
+            if in_git {
+                git(root.path(), &["init", "-q"]);
+            }
+            let out = run(&root, json!({"pattern": "hit"})).await.result;
+            assert_eq!(out.summary, format!("{} in 266 files", plural(expected.len(), "match")));
+            let more = expected.len() - MAX_MATCHES;
+            let lines = expected[..MAX_MATCHES].join("\n");
+            assert_eq!(out.output, format!("{lines}\n\n({more} more matches not shown; narrow the search.)"));
+        }
     }
 
     #[tokio::test]
