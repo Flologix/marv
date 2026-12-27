@@ -107,9 +107,12 @@
 //! - **#90 announced next step, no tool call**: a plain answer that ends by announcing what it
 //!   will do next ("Now checking issue #7 before commenting:") is how a turn dies halfway (2 of
 //!   6 GLM runs of `mcp-comment`; opencode: 0 of 6). When such an answer is about to end the
-//!   run, the loop says "continue" once per turn (an [`LoopEvent::AnnouncedStep`], a note, one
-//!   more step) — what a user would do. A second announcement ends the run as before, still
-//!   logged. The detector is [`crate::announce::announces_next_step`]; the tests pin the
+//!   run, the loop says "continue" (an [`LoopEvent::AnnouncedStep`], a note, one more step) — what a
+//!   user would do. A second announcement ends the run as before, still logged, unless
+//!   [`TOOL_LOOP_PROGRESS`] distinct calls ran and succeeded since the last (then it's another slip in
+//!   a long run, not a model that only announces), at most [`MAX_ANNOUNCED_CONTINUES`] times a turn. It
+//!   was once per turn, chosen when a turn stopped at 25 steps.
+//!   The detector is [`crate::announce::announces_next_step`]; the tests pin the
 //!   conservative side (questions, summaries and code blocks never fire).
 //!   The continue is an ordinary step: it counts toward `max_steps`, so at the limit the #59
 //!   wrap-up (or `on_limit`) comes next, and the wrap-up reply is never continued. The #81
@@ -126,7 +129,8 @@
 //! - **"Tests pass" with nothing run** (marv-rs): a plain answer that says the tests or the build pass
 //!   ([`crate::claims::claims_a_passing_check`]) when a call in this turn changed a file and no command
 //!   (`ToolKind::Execute`) ran after it gets [`crate::claims::UNCHECKED_CLAIM_NOTE`], or [`failed_claim_note`] when the
-//!   last one failed ([`Check`]; `git diff` or a look at a process checks nothing), and one more step, once per turn (a `Note` of kind `UncheckedClaim`, no event of its own). An answer that announces
+//!   last one failed ([`Check`]; `git diff` or a look at a process checks nothing), and one more step, once per turn
+//!   (a `Note` of kind `UncheckedClaim`, no event of its own). An answer that announces
 //!   its next step is continued as #90 first. Like #90's continue, it's an ordinary step toward `max_steps`.
 //! - **#58 parallel read-only tools**: Marv runs only consecutive `agent` calls together
 //!   (`isParallel`). Here [`ToolRunner::concurrent`] decides, defaulting to `ToolKind::Read`; the
@@ -211,13 +215,14 @@ use marv_provider::{EventStream, Provider, StreamOptions};
 use tokio_util::sync::CancellationToken;
 
 pub use crate::announce::{
-    ANNOUNCED_STEP_NOTE, MAX_SELF_SUMMARY_CONTINUES, SELF_SUMMARY_NOTE, announces_next_step, summarizes_itself,
+    ANNOUNCED_STEP_NOTE, MAX_ANNOUNCED_CONTINUES, MAX_SELF_SUMMARY_CONTINUES, SELF_SUMMARY_NOTE, announces_next_step,
+    summarizes_itself,
 };
 pub use crate::claims::{Check, UNCHECKED_CLAIM_NOTE, claims_a_passing_check, failed_claim_note};
 use crate::repetition::{
-    FailureLoopState, LoopVerdict, REASONING_BLOCK_BYTES, REASONING_WINDOW, ReadPages, RepeatState, ToolCallKey, ToolLoopState,
-    detect_block_repetition, detect_text_repetition, failed_unchanged, failing_command_note, make_tool_key, only_reads,
-    read_on_note, tool_loop_detected, waits, with_offset,
+    FailureLoopState, LoopVerdict, REASONING_BLOCK_BYTES, REASONING_WINDOW, ReadPages, RepeatState, TOOL_LOOP_PROGRESS,
+    ToolCallKey, ToolLoopState, detect_block_repetition, detect_text_repetition, failed_unchanged, failing_command_note,
+    make_tool_key, only_reads, read_on_note, tool_loop_detected, waits, with_offset,
 };
 pub use crate::send_now::{SendNow, at_step_boundary};
 
@@ -756,7 +761,7 @@ pub enum LoopEvent {
         continued: bool,
     },
     /// #90 (marv-rs): the reply announced its next step but made no tool call, so the run had
-    /// stopped halfway. `continued`: Marv said "continue" (once per turn); a second one ends
+    /// stopped halfway. `continued`: Marv said "continue"; a second one with little work since ends
     /// the run as before, still logged so the bench can count the turns that announced.
     AnnouncedStep {
         continued: bool,
@@ -1272,9 +1277,11 @@ pub struct LoopState {
     text_loops: u32,
     /// Degenerate replies the provider gave up on that this turn went on past (#96).
     degenerates: u32,
-    /// #90: whether this run already continued an announced next step (once per turn: the
-    /// first is rescued, a second announcement ends the run, still logged as an event).
-    announced: bool,
+    /// #90: how many announced next steps this turn continued past. Another is continued only after real work since
+    /// the last one, up to [`MAX_ANNOUNCED_CONTINUES`]; else it ends the run, still logged as an event.
+    announced: u32,
+    /// Distinct calls that ran and succeeded since the last announced step was continued.
+    since_announced: HashSet<ToolCallKey>,
     /// How many unasked self-summaries this turn continued past ([`summarizes_itself`]).
     summarized: u32,
     /// Whether this turn's last change was checked by a command since ([`crate::claims`]).
@@ -1352,7 +1359,8 @@ impl LoopState {
             empties: 0,
             text_loops: 0,
             degenerates: 0,
-            announced: false,
+            announced: 0,
+            since_announced: HashSet::new(),
             summarized: 0,
             check: Check::default(),
             claim_noted: false,
@@ -1968,13 +1976,15 @@ impl LoopState {
                 return self.finish(StopReason::End);
             }
             // #90: a plain answer that announces its next step ("Now checking issue #7 before
-            // commenting:") is how a turn dies halfway. Once per turn, say "continue" like a
-            // user would; a second announcement just ends the run, still logged.
+            // commenting:") is how a turn dies halfway. Say "continue" like a user would; a second announcement
+            // with no real work since just ends the run, still logged.
             if !aborted && announces_next_step(&reply.text) {
-                let continued = !self.announced;
-                self.announced = true;
+                let continued = self.announced == 0
+                    || (self.announced < MAX_ANNOUNCED_CONTINUES && self.since_announced.len() >= TOOL_LOOP_PROGRESS);
                 self.emit(LoopEvent::AnnouncedStep { continued });
                 if continued {
+                    self.announced += 1;
+                    self.since_announced.clear();
                     self.push_note(NoteKind::AnnouncedStep, ANNOUNCED_STEP_NOTE);
                     return self.next_step();
                 }
@@ -2200,7 +2210,11 @@ impl LoopState {
                     && !run.declined
                     && run.result.summary.as_deref() != Some("not run")
                 {
-                    self.tool_loop.progressed(make_tool_key(&call.name, &call.arguments));
+                    let key = make_tool_key(&call.name, &call.arguments);
+                    if self.announced > 0 && self.since_announced.len() < TOOL_LOOP_PROGRESS {
+                        self.since_announced.insert(key.clone());
+                    }
+                    self.tool_loop.progressed(key);
                 }
                 if ran {
                     self.read_pages.record(&call.name, &call.arguments, &run.result.output);
@@ -3359,7 +3373,7 @@ mod tests {
     }
 
     // A reply that announces its next step ("Now checking issue #7 before commenting:") but
-    // makes no tool call ends the run halfway (#90). The loop says "continue" once per turn,
+    // makes no tool call ends the run halfway (#90). The loop says "continue" (again only after real work),
     // like a user would.
 
     fn announced(text: &str) -> Vec<ProviderEvent> {
@@ -3560,6 +3574,26 @@ mod tests {
         let notes =
             snapshot(&h).iter().filter(|t| matches!(t, ChatTurn::User { text, .. } if text == ANNOUNCED_STEP_NOTE)).count();
         assert_eq!(notes, 1);
+    }
+
+    #[tokio::test]
+    async fn an_announced_step_after_real_work_is_continued_again_up_to_three_times() {
+        let work = |round: usize, n: usize| {
+            (0..n).map(move |i| use_tools(&[call(&format!("c{round}-{i}"), &format!("f{round}-{i}.ts"))]))
+        };
+        let run = async |n: usize| {
+            let mut script = Vec::new();
+            for round in 0..6 {
+                script.extend(work(round, n));
+                script.push(announced("Now running the tests:"));
+            }
+            collect(options(Arc::new(ScriptedProvider::new(script)), &history(vec![user("go")]), plain())).await
+        };
+        let events = run(TOOL_LOOP_PROGRESS).await;
+        assert_eq!(announced_steps(&events), [true, true, true, false]);
+        assert_eq!(end(&events), Some(StopReason::End));
+        // Too little work in between: the second ends the run, as before.
+        assert_eq!(announced_steps(&run(TOOL_LOOP_PROGRESS - 1).await), [true, false]);
     }
 
     #[tokio::test]
@@ -5056,7 +5090,7 @@ mod tests {
         let read = |id: String, path: &str| use_tools(&[read_call(&id, path, serde_json::json!({}))]);
         let mut script: Vec<_> = (1..=4).map(|i| read(format!("a{i}"), "a.ts")).collect();
         // Genuine progress: distinct calls that ran and succeeded.
-        script.extend((0..crate::repetition::TOOL_LOOP_PROGRESS).map(|i| read(format!("p{i}"), &format!("f{i}.ts"))));
+        script.extend((0..TOOL_LOOP_PROGRESS).map(|i| read(format!("p{i}"), &format!("f{i}.ts"))));
         script.extend((1..=4).map(|i| read(format!("b{i}"), "b.ts")));
         script.push(say("Done."));
         let events = collect(options(Arc::new(ScriptedProvider::new(script)), &history(vec![user("go")]), plain())).await;
