@@ -261,7 +261,9 @@ pub async fn recover(root: &Path, base_dir: &Path) -> Vec<String> {
         };
         let line = finish_worktree(&wt, &record.description, true).await;
         if !line.starts_with("No changes") {
-            lines.push(format!("Marv ended while a subagent was working ({}). {line}", record.description));
+            // The model wrote the description.
+            let what = marv_core::printable(&record.description);
+            lines.push(format!("Marv ended while a subagent was working ({what}). {line}"));
         }
     }
     lines
