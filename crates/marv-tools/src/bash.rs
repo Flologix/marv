@@ -830,6 +830,43 @@ pub fn unsandboxed_spec(mut spec: marv_core::ToolSpec) -> marv_core::ToolSpec {
     spec
 }
 
+/// Where a sandboxed command can write in a home-folder project, as a literal for `concat!`.
+#[cfg(not(target_os = "macos"))]
+macro_rules! scratch {
+    () => {
+        "/tmp"
+    };
+}
+#[cfg(target_os = "macos")]
+macro_rules! scratch {
+    () => {
+        "$TMPDIR"
+    };
+}
+
+/// marv-rs: bash's description in a session whose project is the home folder (`marv_sandbox::home_project`), where the
+/// built-in one says the opposite of what holds: there the sandbox shows the project read-only, with its private entries
+/// hidden, not a writable project beside an empty home.
+pub const HOME_DESCRIPTION: &str = concat!(
+    "Run a shell command in the project folder, e.g. to run tests, a build, git status, or wc -l. It runs in a sandbox: the project is the home folder, shown read-only with its private entries hidden, only ",
+    scratch!(),
+    " is writable, and there's no network unless you set network: true. The user may be asked to approve a command; they always are for network: true. Not interactive: commands can't prompt for input. To change a file, use write_file or edit_file. Output (stdout and stderr together) is cut in the middle if very long."
+);
+/// What the python and process tools say of the same sandbox, and what they say in a home-folder session.
+const PROJECT_WRITABLE: &str = "only the project folder is writable";
+const HOME_READ_ONLY: &str = concat!("the project (the home folder) is read-only, only ", scratch!(), " is writable");
+
+/// A spec as a sandboxed home-folder session reads it. The session's root and home are fixed, so the specs are too
+/// (the cache). Only the text changes; the parameters are the same.
+pub fn home_spec(mut spec: marv_core::ToolSpec) -> marv_core::ToolSpec {
+    spec.description = match spec.name.as_str() {
+        "bash" => HOME_DESCRIPTION.into(),
+        "python" | "process" => spec.description.replace(PROJECT_WRITABLE, HOME_READ_ONLY),
+        _ => return spec,
+    };
+    spec
+}
+
 #[async_trait]
 impl Tool for Bash {
     type Input = BashInput;
@@ -2264,6 +2301,20 @@ mod tests {
     /// #268: in a home-folder project, the note on a sandboxed look at a hidden entry ends with the step that reaches
     /// it, `sandbox: false`, where the host door is open (someone approves each command); nowhere else, since there
     /// `sandbox: false` is refused before anyone is asked.
+    /// In a home-folder session, no spec says the project is writable or the home an empty stand-in.
+    #[test]
+    fn a_home_folder_sessions_specs_say_the_project_is_read_only() {
+        let built = crate::tool_specs_for(false, true, false);
+        assert!(built.iter().filter(|s| s.description.contains(PROJECT_WRITABLE)).count() >= 2);
+        for (built, home) in built.iter().zip(built.iter().cloned().map(home_spec)) {
+            assert!(!home.description.contains("only the project folder"), "{}", home.description);
+            assert!(!home.description.contains("empty stand-in"), "{}", home.description);
+            assert_eq!((&home.name, &home.parameters), (&built.name, &built.parameters));
+            let changed = home.description != built.description;
+            assert_eq!(changed, matches!(built.name.as_str(), "bash" | "python" | "process"), "{}", built.name);
+        }
+    }
+
     #[tokio::test]
     async fn the_home_project_note_ends_with_the_next_step_only_where_the_host_door_is_open() {
         require_bwrap!();

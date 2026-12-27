@@ -1512,6 +1512,8 @@ impl MarvSession {
         // network is on and the sandbox off, not "off by default" (Terminal-Bench, 2026-11-06).
         if init.files_anywhere && !init.sandbox {
             specs = specs.into_iter().map(marv_tools::bash::unsandboxed_spec).collect();
+        } else if marv_sandbox::home_project(&init.root, &crate::paths::home_dir()) {
+            specs = specs.into_iter().map(marv_tools::bash::home_spec).collect();
         }
         // #320: the browser runs in the sandbox and reaches the servers through the process door's relay: with it only.
         specs.retain(|s| process_on || (s.name != "process" && s.name != marv_tools::browser::BROWSER));
@@ -5442,6 +5444,24 @@ mod tests {
         assert!(prompt(&mount).contains(crate::prompt::GIT_PLACEHOLDER));
         assert!(!prompt(&repo).contains(crate::prompt::GIT_PLACEHOLDER));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The prompt and the tool specs agree on a home-folder session's sandbox: the project is read-only, not a stand-in.
+    #[test]
+    fn a_session_in_the_home_folder_never_hears_of_a_writable_project_or_an_empty_home() {
+        let said = |root: std::path::PathBuf| {
+            let s = session(|i| i.root = root).unwrap();
+            let specs = s.offered().0.iter().map(|t| t.description.clone()).collect::<Vec<_>>().join("\n");
+            (s.system_prompt(), specs)
+        };
+        let (prompt, specs) = said(crate::paths::home_dir());
+        for text in [&prompt, &specs] {
+            assert!(!text.contains("only the project folder"), "{text}");
+            assert!(!text.contains("empty stand-in"), "{text}");
+        }
+        assert!(specs.contains(marv_tools::bash::HOME_DESCRIPTION));
+        let (_, specs) = said(std::env::temp_dir().join("marv-not-the-home"));
+        assert!(!specs.contains(marv_tools::bash::HOME_DESCRIPTION) && specs.contains("only the project folder"));
     }
 
     #[test]

@@ -256,6 +256,12 @@ const BASE_REST_TEXT: &str = "\n\nYou can change files with edit_file (replace e
 
 Your replies are rendered as Markdown in a terminal. Keep them concise and structured: short paragraphs, bullet or numbered lists for several items, `backticks` for file paths, identifiers and commands, and fenced code blocks with a language for code. Use a small table only when comparing things side by side. Point to code as path:line.";
 
+/// Where [`BASE_REST_TEXT`]'s sentences on the sandbox start and what follows them, on both platforms.
+const SANDBOX_START: &str = "Commands run in a sandbox: ";
+const SANDBOX_END: &str = " Make focused changes and check your work.";
+/// Those sentences in a home-folder session.
+const HOME_SANDBOX: &str = "Commands run in a sandbox: \"Your access\" above says what they can read and write. They can't change the project, a git repository in it included, and there's no network unless you set network: true.";
+
 /// How to fix a bug (marv-rs #147, not in Marv), only where the agent can change files. Marv's prompt said how to use
 /// the tools but not how to fix a bug; Codex's says to fix the root cause. On SWE-bench Verified (30 instances,
 /// GLM-5.3-flash) this text as a project AGENTS.md took Marv from 24 to 26 resolved, against Codex's 27; the fixes
@@ -484,13 +490,24 @@ fn base_section(input: &PromptInput) -> String {
         (STYLED_IDENTITY, "work with", STYLED_TOOLS_TEXT)
     };
     format!(
-        "{identity}\n\nWorking directory: {}\nToday's date: {}{}\n\nYou can {explore} these tools: {}. {tools_text}{}{BASE_REST_TEXT}",
+        "{identity}\n\nWorking directory: {}\nToday's date: {}{}\n\nYou can {explore} these tools: {}. {tools_text}{}{}",
         input.cwd,
         input.date,
         access_facts(input),
         input.tools.join(", "),
         if input.tools.iter().any(|t| t == "plan") { PLAN_SENTENCE } else { "" },
+        base_rest(input),
     )
+}
+
+/// [`BASE_REST_TEXT`], with its sandbox sentences replaced in a home-folder session: there the home is shown and the
+/// project is read-only, which [`access_facts`] says, and the model read both and believed the wrong one (#268).
+fn base_rest(input: &PromptInput) -> String {
+    let home = input.home_project && !input.unsandboxed && input.tools.iter().any(|t| t == "bash");
+    match BASE_REST_TEXT.split_once(SANDBOX_START).zip(BASE_REST_TEXT.split_once(SANDBOX_END)) {
+        Some(((before, _), (_, after))) if home => format!("{before}{HOME_SANDBOX}{SANDBOX_END}{after}"),
+        _ => BASE_REST_TEXT.into(),
+    }
 }
 
 /// The pieces of [`system_prompt`] that `/context` (#311) names on their own, made by the same helpers so they match
@@ -570,6 +587,8 @@ pub struct SubagentPromptInput {
     pub skills: Vec<Listed>,
     /// Set when it works in its own git worktree: (branch, base).
     pub worktree: Option<(String, String)>,
+    /// Its working directory is the user's home folder or holds it, as [`PromptInput::home_project`] (never a worktree).
+    pub home_project: bool,
     pub date: String,
 }
 
@@ -586,7 +605,9 @@ pub fn subagent_prompt(input: &SubagentPromptInput) -> String {
         ),
         None => String::new(),
     };
-    let sandbox = if has_bash {
+    let sandbox = if has_bash && input.home_project {
+        " Commands run in a sandbox: the working directory is the user's home folder, which they see read-only with its private entries hidden, and there's no network unless you set network: true."
+    } else if has_bash {
         " Commands run in a sandbox: only the working directory is writable, and there's no network unless you set network: true."
     } else {
         ""
@@ -1132,6 +1153,29 @@ mod tests {
         assert!(writable.contains(&format!("write only there and in {SCRATCH} (and the extra writable folders listed below).")));
         // Nothing runs in a sandbox without bash: no facts.
         assert_eq!(access_facts(&PromptInput { tools: vec!["read_file".into()], home_project: true, ..input() }), "");
+    }
+
+    /// In a home-folder session the later sandbox text used to say the opposite of the access facts: the home an empty
+    /// stand-in, the project writable.
+    #[test]
+    fn a_home_folder_session_is_told_one_story_about_its_sandbox() {
+        let home = system_prompt(&PromptInput { cwd: "~".into(), home_project: true, ..input() });
+        for wrong in ["empty stand-in", "only the project folder", "the home folder can't be read", "needs git_write"] {
+            assert!(!home.contains(wrong), "{wrong}: {home}");
+        }
+        assert!(home.contains("Sandboxed commands can read it but not change it"));
+        // The rest of the text around it stays.
+        assert!(home.contains("instead of trying another way. Commands run in a sandbox: "));
+        assert!(home.contains(" Make focused changes and check your work.\n\nYour replies are rendered as Markdown"));
+        // A project folder, and an unsandboxed run, keep the text the oracle compares.
+        for other in [input(), PromptInput { home_project: true, unsandboxed: true, ..input() }] {
+            assert!(system_prompt(&other).contains(BASE_REST_TEXT));
+        }
+        let sub = |home_project| {
+            subagent_prompt(&SubagentPromptInput { tools: vec!["bash".into()], home_project, ..Default::default() })
+        };
+        assert!(sub(false).contains("only the working directory is writable"));
+        assert!(!sub(true).contains("only the working directory is writable") && sub(true).contains("read-only"));
     }
 
     #[test]

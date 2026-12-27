@@ -583,6 +583,10 @@ async fn drive(
     if let Some(plug) = &plug {
         sub_ctx.sandbox = plug.sandbox(&sub_ctx.sandbox);
     }
+    // An unsandboxed run's subagents read bash's spec as the main agent does, and a home-folder session's too: both
+    // fixed for the run. A worktree is a folder of its own, never the home.
+    let unsandboxed = ctx.files_anywhere && !ctx.sandbox.enabled;
+    let home_project = !unsandboxed && marv_sandbox::home_project(&sub_ctx.root, &home_dir());
     let system = subagent_prompt(&SubagentPromptInput {
         cwd: worktree.map_or_else(|| host.cwd.clone(), |w| shorten_home(&w.work_dir, &home_dir())),
         tools: names.clone(),
@@ -594,14 +598,17 @@ async fn drive(
             Vec::new()
         },
         worktree: worktree.map(|w| (w.branch.clone(), w.base.clone())),
+        home_project,
         date: iso_date(now_ms()),
     });
     let mut available = available;
     available.extend(plug.iter().flat_map(|p| p.tools()));
-    // An unsandboxed run's subagents read bash's spec as the main agent does (fixed for the run).
-    let unsandboxed = ctx.files_anywhere && !ctx.sandbox.enabled;
-    let specs =
-        available.iter().map(|t| t.spec()).map(|s| if unsandboxed { marv_tools::bash::unsandboxed_spec(s) } else { s }).collect();
+    let as_read_here = |spec| match (unsandboxed, home_project) {
+        (true, _) => marv_tools::bash::unsandboxed_spec(spec),
+        (_, true) => marv_tools::bash::home_spec(spec),
+        _ => spec,
+    };
+    let specs = available.iter().map(|t| as_read_here(t.spec())).collect();
     let taint = sub_ctx.taint.clone();
     let child_taint = sub_ctx.taint.clone();
     // Kept current each step (a panic or a stop mid-run still reports it): a subagent that started from a tainted
