@@ -338,3 +338,51 @@ fn a_long_call_streams_in_linear_time() {
     assert_eq!(found.len(), 1);
     assert!(found[0].arguments.len() > 2_000_000);
 }
+
+/// A copy needn't keep the original's bytes: a model joins or breaks lines, indents anew, and undoes the escapes of the
+/// JSON or HTML it read. The words are still ones it was given.
+#[test]
+fn a_reflowed_or_unescaped_copy_is_text() {
+    let pretty = "<tool_call>\n{\n  \"name\": \"write_file\",\n  \"arguments\": {\n    \"path\": \"é.ts\",\n    \"content\": \"a\\nb 🙂\"\n  }\n}\n</tool_call>";
+    let compact = "<tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":\"é.ts\",\"content\":\"a\\nb 🙂\"}}</tool_call>";
+    let numbered = |separator: &str| {
+        pretty.lines().enumerate().map(|(i, line)| format!("{:>5}{separator}{line}\n", i + 1)).collect::<String>()
+    };
+    let json = json!({"body": compact}).to_string();
+    for given in [
+        pretty.to_string(),
+        compact.to_string(),
+        numbered("→"),
+        numbered("\t"),
+        numbered(":"),
+        // Go, GitHub and Python escape more than JSON asks for.
+        json.replace('<', "\\u003c").replace('>', "\\u003E").replace('é', "\\u00e9").replace('🙂', "\\ud83d\\ude42"),
+        compact.replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;"),
+        compact.replace('<', "&amp;lt;").replace('>', "&#62;").replace('"', "&#x22;"),
+    ] {
+        let tool = ChatTurn::Tool { call_id: "c".into(), name: "bash".into(), text: format!("x\n{given}\ny") };
+        let offer = Arc::new(Offer::new(tools(), None, &[tool]));
+        for reply in [pretty, compact] {
+            assert_eq!(said(&offer, "", &[reply], true), (reply.to_string(), vec![]), "{given}");
+        }
+        let other = compact.replace("é.ts", "b.ts");
+        assert_eq!(said(&offer, "", &[&other], true).1.len(), 1, "another call isn't a copy");
+    }
+}
+
+/// A file the model wrote itself, or a tool's description, may show a call too.
+#[test]
+fn a_copy_of_a_written_file_or_a_tools_description_is_text() {
+    let markup = "<tool_call>\n{\"name\": \"ls\", \"arguments\": {}}\n</tool_call>";
+    let call = ToolCall {
+        id: "c".into(),
+        name: "write_file".into(),
+        arguments: json!({"path": "format.md", "content": format!("# Format\n{markup}\n")}).to_string(),
+    };
+    let wrote = ChatTurn::Assistant { text: String::new(), tool_calls: vec![call], reasoning: None };
+    let mut described = tools();
+    described[0].description = format!("Call it like this: {markup}");
+    for offer in [Offer::new(tools(), None, &[wrote]), Offer::new(described, None, &[])] {
+        assert_eq!(said(&Arc::new(offer), "", &[markup], true), (markup.to_string(), vec![]));
+    }
+}

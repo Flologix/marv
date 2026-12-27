@@ -16,8 +16,9 @@
 //! - it starts a line (or directly follows a sentence's end, as GLM and DeepSeek write it), outside a fenced block, and
 //!   nothing but calls follows it. A quote closed by anything (a fence, a tag, a word) is therefore never one;
 //! - every call names an offered tool and is whole, with arguments that parse;
-//! - no call is a copy of something the model was given: the person's messages, tool results or the system prompt. This
-//!   is what stops a file, shown without a fence at the end of a reply, from running;
+//! - no call is a copy of something the model was given (the person's messages, tool results, the system prompt, a tool's
+//!   description) or wrote into a call itself, whatever happened to its line breaks, indentation and escapes. This is
+//!   what stops a file, shown without a fence at the end of a reply, from running;
 //! - **the first markup decides.** Once some outside a fence isn't a call, the rest of the reply is text, so a rejected
 //!   call can't expose one inside its arguments.
 //!
@@ -69,25 +70,56 @@ impl Offer {
         if tools.is_empty() {
             return Self::default();
         }
-        let given = history.iter().filter_map(|turn| match turn {
-            ChatTurn::User { text, .. } | ChatTurn::Tool { text, .. } => Some(text.clone()),
-            ChatTurn::Assistant { .. } => None,
-        });
-        Self { tools, given: system.map(str::to_string).into_iter().chain(given).collect() }
+        let mut given: Vec<String> = system.map(str::to_string).into_iter().collect();
+        given.extend(tools.iter().map(|tool| format!("{}\n{}", tool.description, tool.parameters)));
+        for turn in history {
+            match turn {
+                ChatTurn::User { text, .. } | ChatTurn::Tool { text, .. } => given.push(text.clone()),
+                // Not its words: it may make the same call again. But a file it wrote may show one.
+                ChatTurn::Assistant { tool_calls, .. } => given.extend(tool_calls.iter().map(|call| call.arguments.clone())),
+            }
+        }
+        Self { tools, given }
     }
 
     fn tool(&self, name: &str) -> Option<&ToolSpec> {
         self.tools.iter().find(|tool| tool.name == name)
     }
 
-    /// Whether every line of `call` is in one of the texts the model was given. By line, so a file shown with line
-    /// numbers or another indentation still matches; and as JSON escapes it, since a tool may answer with JSON.
-    fn gave(&self, call: &str) -> bool {
-        let lines: Vec<&str> = call.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
-        let escaped: Vec<String> = lines.iter().map(|line| Value::from(*line).to_string()).collect();
-        let has = |text: &str, i: usize| text.contains(lines[i]) || text.contains(escaped[i].trim_matches('"'));
-        self.given.iter().any(|text| (0..lines.len()).all(|i| has(text, i)))
+    /// Whether every line of one of `calls` is in one of the texts the model was given, as [`bare_text`]. By line,
+    /// so a file shown with line numbers still matches; and without those numbers, so one whose lines were joined does too.
+    fn gave<'t>(&self, calls: impl Iterator<Item = &'t str>) -> bool {
+        static NUMBER: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?m)^[ \t]*\d+[→\t:|]").unwrap());
+        let calls: Vec<Vec<String>> = calls.map(|call| call.lines().map(bare_text).collect()).collect();
+        let has = |text: &str| {
+            let text = bare_text(text);
+            calls.iter().any(|lines| lines.iter().all(|line| text.contains(line)))
+        };
+        self.given.iter().any(|text| has(text) || has(&NUMBER.replace_all(text, "")))
     }
+}
+
+/// `text` without what a copy of it may change: whitespace, and the escapes of JSON and HTML. Without emoji either: JSON
+/// may escape one as two halves.
+fn bare_text(text: &str) -> String {
+    static ESCAPE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"\\+(?:u([0-9a-fA-F]{4})|[nrt])|&(?:amp;)*(?:(lt|gt|quot|apos|amp);|#(\d{1,7});|#[xX]([0-9a-fA-F]{1,6});)",
+        )
+        .unwrap()
+    });
+    let plain = ESCAPE.replace_all(text, |c: &regex::Captures| {
+        let code = |i: usize, radix| c.get(i).and_then(|n| u32::from_str_radix(n.as_str(), radix).ok()).and_then(char::from_u32);
+        let named = c.get(2).map(|name| match name.as_str() {
+            "lt" => '<',
+            "gt" => '>',
+            "quot" => '"',
+            "apos" => '\'',
+            _ => '&',
+        });
+        named.or(code(1, 16)).or(code(3, 10)).or(code(4, 16)).map(String::from).unwrap_or_default()
+    });
+    plain.chars().filter(|c| !c.is_whitespace() && *c != '\\' && *c <= '\u{ffff}').collect()
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -169,7 +201,7 @@ impl TextCalls {
             self.next_look = (2 * self.held.len()).max(FIRST_LOOK);
             let mut parser = Parser::new(&self.held, &self.offer, ended);
             match parser.reply(bare) {
-                Ok(()) if !parser.calls.iter().any(|(_, at)| self.offer.gave(&self.held[at.clone()])) => {
+                Ok(()) if !self.offer.gave(parser.calls.iter().map(|(_, at)| &self.held[at.clone()])) => {
                     calls = parser.calls.into_iter().map(|(call, _)| call).collect();
                     self.held.clear();
                     break;
