@@ -542,3 +542,41 @@ async fn an_attached_image_goes_in_images_as_bare_base64() {
     say_hi(&p).await;
     assert_eq!(last_chat(&server)["messages"], json!([{"role": "user", "content": "hi"}]));
 }
+
+/// marv-rs: a model whose template Ollama has no thinking parser for leaves `<think>` in the content.
+#[tokio::test]
+async fn a_think_block_in_the_content_is_reasoning_and_comes_before_the_usage() {
+    let server = FakeServer::start(chat(|_| {
+        Reply::ndjson(&[
+            msg(json!({"content": "<think>Hm"})),
+            msg(json!({"content": "m.</think>"})),
+            msg(json!({"content": "\n\n<"})),
+            end(),
+        ])
+    }))
+    .await;
+    let events = say_hi(&provider(&server.url(), false)).await;
+    assert_eq!(
+        events[..3],
+        [
+            ProviderEvent::ThinkingDelta("Hm".into()),
+            ProviderEvent::ThinkingDelta("m.".into()),
+            ProviderEvent::TextDelta("<".into())
+        ]
+    );
+    assert!(matches!(events[3], ProviderEvent::Usage(..)), "{events:?}");
+}
+
+/// Text held back in case it opens a block is part of what a dropped stream keeps.
+#[tokio::test]
+async fn text_held_back_is_kept_when_the_stream_drops() {
+    let server = FakeServer::start(chat(|n| match n {
+        1 => Reply { end: End::Drop, ..Reply::ndjson(&[msg(json!({"content": "<th"}))]) },
+        2 => Reply::ndjson(&[msg(json!({"content": "<th"}))]),
+        _ => Reply::ndjson(&[msg(json!({"content": ">"})), end()]),
+    }))
+    .await;
+    let events = say_hi(&provider(&server.url(), false)).await;
+    assert_eq!(last_chat(&server)["messages"][1]["content"], "<th<th", "{events:?}");
+    assert_eq!(retries(&events), [true, true]);
+}

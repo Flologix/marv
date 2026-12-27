@@ -29,6 +29,7 @@
 //!   provider. Ollama numbers each step's calls from `call_0`: the agent loop de-duplicates ids.
 //! - Without its `done` line the reply is partial (a proxy closed the stream): retry.
 //! - #175: a user turn's images go in the message's `images` (bare base64, Ollama's format); absent without any.
+//! - marv-rs: a `<think>` block in the content is reasoning ([`crate::think`]).
 //! - A base URL with a trailing `/v1` (older configs) is accepted.
 //! - #57: Ollama has no reasoning round-trip to keep; #59: no `tool_choice` (the note alone).
 //! - #64 (marv-rs, not in Marv yet): a drop after text arrived, before any tool call, continues
@@ -55,6 +56,7 @@ use crate::openai_compat::{
     null_default, read_error, root_cause, status_wait, until_cancelled, with_continuation,
 };
 use crate::retry::{MAX_ATTEMPTS, RetryTiming, retriable_http_status, sleep_abortable};
+use crate::think::ThinkSplitter;
 use crate::{EventStream, Provider, StreamOptions};
 
 pub const LABEL: &str = "Ollama";
@@ -313,6 +315,8 @@ pub struct ChatOptions {
 #[derive(Debug, Default)]
 pub struct LineAssembler {
     calls: Vec<ToolCall>,
+    /// Takes a `<think>` block that opens the text out of it.
+    think: ThinkSplitter,
     reason: Option<String>,
     complete: bool,
     /// #90: the raw response lines, when debug recording is on (`with_debug`); sent on the
@@ -332,6 +336,11 @@ impl LineAssembler {
         Self { raw: debug_raw.then(Vec::new), ..Default::default() }
     }
 
+    /// The stream broke off or failed: text held back until more came is passed on, so it isn't lost.
+    pub fn release(&mut self, out: &mut Vec<ProviderEvent>) {
+        self.think.finish(out);
+    }
+
     /// Handles one line. Returns `false` when the stream must stop here (an error event was
     /// emitted). A line that isn't valid JSON is `Err` (treated like a dropped connection: retry).
     pub fn on_line(&mut self, line: &str, out: &mut Vec<ProviderEvent>) -> Result<bool, serde_json::Error> {
@@ -340,15 +349,17 @@ impl LineAssembler {
         }
         let line: Line = serde_json::from_str(line)?;
         if let Some(error) = line.error {
+            self.release(out);
             out.push(ProviderEvent::Error(format!("{LABEL}: {error}")));
             return Ok(false);
         }
         if let Some(message) = line.message {
             if let Some(t) = message.thinking.filter(|t| !t.is_empty()) {
+                self.think.off();
                 out.push(ProviderEvent::ThinkingDelta(t));
             }
             if let Some(t) = message.content.filter(|t| !t.is_empty()) {
-                out.push(ProviderEvent::TextDelta(t));
+                self.think.push(&t, out);
             }
             for call in message.tool_calls {
                 let id = call.id.unwrap_or_else(|| format!("call_{}", self.calls.len()));
@@ -362,6 +373,7 @@ impl LineAssembler {
             }
         }
         if line.done {
+            self.release(out);
             self.complete = true;
             self.reason = line.done_reason;
             self.prompt_eval_count = line.prompt_eval_count;
@@ -386,7 +398,8 @@ impl LineAssembler {
     }
 
     /// The body ended: the calls and `Done`, or [`Incomplete`] when the `done` line never came (retry).
-    pub fn finish(self, out: &mut Vec<ProviderEvent>) -> Result<(), Incomplete> {
+    pub fn finish(mut self, out: &mut Vec<ProviderEvent>) -> Result<(), Incomplete> {
+        self.release(out);
         if !self.complete {
             return Err(Incomplete);
         }
@@ -647,6 +660,8 @@ async fn read_reply(
             None => (std::mem::take(&mut decoder).finish().into_iter().collect(), true),
             // A connection drop mid-stream is retriable.
             Some(Err(_)) => {
+                assembler.release(&mut out);
+                emit.forward(&mut out, &mut text);
                 return Read::Dropped {
                     text,
                     tool_call_in_progress: assembler.tool_call_in_progress(),
@@ -666,6 +681,8 @@ async fn read_reply(
                 Ok(false) => return Read::Finished,
                 // Invalid JSON: like a drop (Marv's JSON.parse throws into the same catch).
                 Err(_) => {
+                    assembler.release(&mut out);
+                    emit.forward(&mut out, &mut text);
                     return Read::Dropped {
                         text,
                         tool_call_in_progress: assembler.tool_call_in_progress(),
@@ -680,10 +697,11 @@ async fn read_reply(
     }
     let tool_call_in_progress = assembler.tool_call_in_progress();
     let prompt_eval_count = assembler.prompt_eval_count;
-    match assembler.finish(&mut out) {
+    let finished = assembler.finish(&mut out);
+    emit.forward(&mut out, &mut text);
+    match finished {
         Ok(()) => {
             shared.update(|m| m.record(prompt_eval_count, chars));
-            emit.forward(&mut out, &mut text);
             Read::Finished
         }
         // Without its done line the reply is partial (a proxy closed the stream): retry.

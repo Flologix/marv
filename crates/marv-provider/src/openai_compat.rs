@@ -40,6 +40,7 @@
 //!   ([`server_mark`]); it goes back only to that server, since strict gateways refuse fields they don't know. With
 //!   [`OpenAiCompatOptions::needs_reasoning`] a turn without one gets [`REASONING_NOT_KEPT`]. `reasoning_details` leaves
 //!   out other providers' blocks (Anthropic's, the Responses API's), as those adapters do.
+//! - **`<think>` in the text** is reasoning ([`crate::think`]).
 //! - **#59 `tool_choice: "none"`** for the wrap-up reply at the step limit (tools still sent).
 //! - **#64 continue after a dropped stream**: a drop after text arrived, with no tool call
 //!   mid-stream ([`crate::retry::drop_recovery`]), sends the next attempt with the partial text as
@@ -75,6 +76,7 @@ use crate::retry::{
     retriable_failure, retriable_http_status, sleep_abortable,
 };
 use crate::sse::parse_sse;
+use crate::think::ThinkSplitter;
 use crate::{EventStream, Provider, StreamOptions};
 
 /// Marv #64: sent after the partial reply kept from a dropped stream. The same text as
@@ -632,6 +634,8 @@ pub struct ReplyAssembler {
     slots: BTreeMap<usize, usize>,
     /// The slot of the last fragment.
     last_slot: Option<usize>,
+    /// Takes a `<think>` block that opens the text out of it.
+    think: ThinkSplitter,
     reason: Option<String>,
     /// Whether the server said the reply was complete (`[DONE]` or a `finish_reason`).
     complete: bool,
@@ -669,6 +673,7 @@ impl ReplyAssembler {
             pending: BTreeMap::new(),
             slots: BTreeMap::new(),
             last_slot: None,
+            think: ThinkSplitter::default(),
             reason: None,
             complete: false,
             reasoning: Vec::new(),
@@ -691,6 +696,11 @@ impl ReplyAssembler {
     /// #64: a tool call is mid-stream (a drop now can't be continued).
     pub fn tool_call_in_progress(&self) -> bool {
         !self.pending.is_empty()
+    }
+
+    /// The stream broke off or failed: text held back until more came is passed on, so it isn't lost.
+    pub fn release(&mut self, out: &mut Vec<ProviderEvent>) {
+        self.think.finish(out);
     }
 
     /// The slot in `pending` a fragment belongs to. A fragment with a name and an id other than its index's call has is
@@ -742,6 +752,7 @@ impl ReplyAssembler {
         if let Some(error) = &chunk.error {
             // #159: a plan's limit, mid-stream: a hard stop with its own message.
             if let Some(message) = plan_limit_of(&self.label, error.code.as_ref(), error.message.as_deref()) {
+                self.release(out);
                 out.push(ProviderEvent::Error(message));
                 return Flow::Stop;
             }
@@ -754,6 +765,7 @@ impl ReplyAssembler {
                 self.upstream = Some(message);
                 return Flow::Broken;
             }
+            self.release(out);
             out.push(ProviderEvent::Error(message));
             return Flow::Stop;
         }
@@ -777,6 +789,9 @@ impl ReplyAssembler {
             self.reasoning_content.push_str(text);
         }
         let thinking = delta.reasoning.or(delta.reasoning_content).filter(|t| !t.is_empty());
+        if thinking.is_some() || delta.reasoning_details.as_ref().is_some_and(|blocks| !blocks.is_empty()) {
+            self.think.off();
+        }
         if thinking.is_none() {
             // #96: a model that reasons only in blocks would otherwise get past the degenerate guard.
             for block in delta.reasoning_details.iter().flatten() {
@@ -797,7 +812,7 @@ impl ReplyAssembler {
         }
         if let Some(text) = delta.content.filter(|t| !t.is_empty()) {
             self.text_received = true;
-            out.push(ProviderEvent::TextDelta(text));
+            self.think.push(&text, out);
         }
         for fragment in delta.tool_calls {
             let index = self.slot(&fragment);
@@ -828,6 +843,7 @@ impl ReplyAssembler {
     /// the usage with how the reply ended (#90), and `Done`. Not complete (no `[DONE]` nor
     /// `finish_reason`): [`Incomplete`], retry.
     pub fn finish(mut self, out: &mut Vec<ProviderEvent>) -> Result<(), Incomplete> {
+        self.release(out);
         if !self.complete {
             return Err(Incomplete);
         }
@@ -1216,6 +1232,8 @@ async fn read_reply(
             None => break,
             // #88: silent for too long. Retried like a drop: the partial reply is kept or continued (#64).
             Some(Err(BodyError::Stalled(idle))) => {
+                assembler.release(&mut out);
+                emit.forward(&mut out, &mut text);
                 return Read::Dropped {
                     text,
                     tool_call_in_progress: assembler.tool_call_in_progress(),
@@ -1238,6 +1256,8 @@ async fn read_reply(
             Flow::Done => break,
             Flow::Stop => return Read::Finished,
             Flow::Broken => {
+                assembler.release(&mut out);
+                emit.forward(&mut out, &mut text);
                 let cause = assembler.upstream.take().map_or(DropCause::Dropped, DropCause::Upstream);
                 return Read::Dropped { text, tool_call_in_progress: assembler.tool_call_in_progress(), cause };
             }

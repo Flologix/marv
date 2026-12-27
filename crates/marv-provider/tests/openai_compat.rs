@@ -1172,3 +1172,48 @@ async fn another_providers_reasoning_blocks_are_not_sent_as_reasoning_details() 
     assert_eq!(messages[3], json!({"role": "assistant", "content": "ok"}));
     assert_eq!(messages[5]["reasoning_details"], ours);
 }
+
+// marv-rs: `<think>` in the text (`marv_provider::think`).
+
+fn text_of(events: &[ProviderEvent]) -> String {
+    events.iter().filter_map(|e| if let ProviderEvent::TextDelta(t) = e { Some(t.as_str()) } else { None }).collect()
+}
+
+#[tokio::test]
+async fn a_think_block_in_the_text_is_reasoning() {
+    let server =
+        FakeServer::start(|_| Reply::sse(&[delta("<thi"), delta("nk>Let me check"), delta("</think>\n\nDone."), stop(), done()]))
+            .await;
+    let events = collect(provider(&v1(&server), None).stream(&hi(), StreamOptions::default())).await;
+    assert_eq!(
+        events,
+        vec![
+            ProviderEvent::ThinkingDelta("Let me check".into()),
+            text("Done."),
+            ProviderEvent::Done { reason: Some("stop".into()) }
+        ],
+        "and none of it is kept to be sent back"
+    );
+    // Where the server sends reasoning in its own field, the text is only text.
+    let server = FakeServer::start(|_| {
+        Reply::sse(&[json!({"choices": [{"delta": {"reasoning": "hm"}}]}), delta("<think> opens the block"), stop(), done()])
+    })
+    .await;
+    let events = collect(provider(&v1(&server), None).stream(&hi(), StreamOptions::default())).await;
+    assert_eq!(text_of(&events), "<think> opens the block");
+}
+
+/// What's held back in case it opens a block isn't lost when the stream breaks off: the next attempt continues it.
+#[tokio::test]
+async fn text_held_back_is_kept_when_the_stream_drops() {
+    let server = FakeServer::start(counting(|n| match n {
+        1 => Reply { end: End::Drop, ..Reply::sse(&[delta("<th")]) },
+        2 => Reply::sse(&[delta("<th")]),
+        _ => Reply::sse(&[delta(">"), stop(), done()]),
+    }))
+    .await;
+    let events = collect(provider(&v1(&server), None).stream(&hi(), StreamOptions::default())).await;
+    assert_eq!(text_of(&events), "<th<th>");
+    assert_eq!(server.last().json()["messages"][1]["content"], "<th<th");
+    assert_eq!(retries(&events), [true, true]);
+}
