@@ -6,6 +6,13 @@
 //!   and earlier text doesn't keep a busy reply from ever triggering. Sentences split on `. ! ?`
 //!   followed by whitespace or the end, and on newlines. Only "sentence-like" units count (≥ 20
 //!   characters, ≥ 2 words), so code fragments and list markers ("- milk") never trigger.
+//! - **Repeated blocks, and reasoning** (marv-rs): the check above needs one sentence many times in a row, so `A B C
+//!   A B C …` got through, and it never saw reasoning. The provider's guard (`marv_provider::degenerate`) does, but only
+//!   for a piece of at most 64 bytes, so a model going over the same paragraph ran to the output limit (minutes, up to
+//!   64k tokens). [`detect_block_repetition`] finds a cycle of 1 to [`MAX_BLOCK_UNITS`] sentences repeated back to back
+//!   [`TEXT_REPEATS`]+ times at the end, word for word, covering at least [`TEXT_BLOCK_BYTES`] of a reply or
+//!   [`REASONING_BLOCK_BYTES`] of reasoning: stricter there, because reasoning does repeat itself. A list of cases that
+//!   share a prefix, or rows of a grid, never count.
 //! - **Tool calls:** a period-1 (A,A,A) or period-2 (A,B,A,B,A) cycle across steps, from a short
 //!   history ([`TOOL_HISTORY`] = 8 steps). A step with a write-like tool (`edit_file`,
 //!   `write_file`, `bash`) resets it: a re-read after a change is legitimate. Only steps with the
@@ -72,6 +79,14 @@ pub const TEXT_REPEATS: usize = 8;
 pub const TEXT_WINDOW: usize = 4096;
 /// A unit shorter than this is never "sentence-like".
 pub const MIN_SENTENCE_CHARS: usize = 20;
+/// The longest cycle [`detect_block_repetition`] looks for, in sentences.
+pub const MAX_BLOCK_UNITS: usize = 6;
+/// How much of a reply's text a repeated block must cover to be a loop, in bytes.
+pub const TEXT_BLOCK_BYTES: usize = 1024;
+/// The same for reasoning.
+pub const REASONING_BLOCK_BYTES: usize = 4096;
+/// How much of the latest reasoning is looked at, in bytes: eight times a 2 KB paragraph.
+pub const REASONING_WINDOW: usize = 16 * 1024;
 /// Steps of tool calls remembered.
 pub const TOOL_HISTORY: usize = 8;
 /// Tools whose use resets the tool-loop history.
@@ -117,6 +132,9 @@ pub fn detect_text_repetition(text: &str) -> bool {
     } else {
         text
     };
+    if detect_block_repetition(tail, TEXT_BLOCK_BYTES) {
+        return true;
+    }
     let units: Vec<String> = split_sentences(tail).into_iter().map(|u| u.trim().to_lowercase()).collect();
     if units.len() < TEXT_REPEATS {
         return false;
@@ -133,6 +151,30 @@ pub fn detect_text_repetition(text: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether `tail` ends in the same block of 1 to [`MAX_BLOCK_UNITS`] sentences, [`TEXT_REPEATS`]+ times back to back
+/// over at least `min_bytes` (see the module notes). Its last sentence may still be streaming, so it's left out.
+pub fn detect_block_repetition(tail: &str, min_bytes: usize) -> bool {
+    if tail.len() < min_bytes {
+        return false;
+    }
+    let mut units: Vec<String> = split_sentences(tail).into_iter().map(|u| u.to_lowercase()).collect();
+    units.pop();
+    let n = units.len();
+    (1..=MAX_BLOCK_UNITS.min(n / TEXT_REPEATS)).any(|period| {
+        let same = (period..n).rev().take_while(|&i| units[i] == units[i - period]).count();
+        let cycle = &units[n - period - same..];
+        cycle.len() / period >= TEXT_REPEATS
+            && cycle.iter().map(String::len).sum::<usize>() >= min_bytes
+            && cycle[..period].iter().any(|unit| is_wordy(unit))
+    })
+}
+
+/// A sentence rather than a row of a grid or a table: at least 20 characters and 3 different words with a letter.
+fn is_wordy(unit: &str) -> bool {
+    let words: std::collections::HashSet<&str> = unit.split_whitespace().filter(|w| w.chars().any(char::is_alphabetic)).collect();
+    unit.chars().count() >= MIN_SENTENCE_CHARS && words.len() >= 3
 }
 
 /// At least 20 characters and at least 2 whitespace-separated words.
@@ -762,6 +804,26 @@ mod tests {
     #[test]
     fn a_sentence_repeated_50_times_without_newlines_is_caught() {
         assert!(detect_text_repetition(&"Fix the test scripts now. ".repeat(50)));
+    }
+
+    #[test]
+    fn a_block_of_sentences_repeated_is_caught_and_near_repeats_are_not() {
+        let block = "Let me check the parser again. The trailing comma is handled in one place.\nSo the test must be wrong. ";
+        assert!(detect_text_repetition(&block.repeat(12)));
+        assert!(detect_text_repetition(&format!("{}Let me check the par", block.repeat(12))), "mid-sentence");
+        assert!(!detect_text_repetition(&block.repeat(6)));
+        // The same shape with something new each time is an enumeration.
+        let cases: String =
+            (0..60).map(|i| format!("Case {i}: the parser should handle it. The result is the same.\n")).collect();
+        assert!(!detect_block_repetition(&cases, TEXT_BLOCK_BYTES));
+        // A grid, a table's rules, blank rows.
+        for row in [". . . . . # # . . . . . . . . .\n", "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n", "| x | x | x | x | x | x |\n"]
+        {
+            assert!(!detect_block_repetition(&row.repeat(300), TEXT_BLOCK_BYTES), "{row}");
+        }
+        // A loop the reply got out of isn't one.
+        let over = format!("{}Now the fix is clear. I will change the lexer. Then the tests.", block.repeat(12));
+        assert!(!detect_block_repetition(&over, TEXT_BLOCK_BYTES));
     }
 
     #[test]

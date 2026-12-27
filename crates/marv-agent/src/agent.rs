@@ -27,13 +27,18 @@
 //! - **Text loops** ([`crate::repetition`]): checked every [`TEXT_CHECK_EVERY`] characters while
 //!   streaming and once at the end. The reply is dropped entirely (none of it, nor its calls,
 //!   enters the history) and the model is told ([`TEXT_LOOP_NOTE`]); a second in a row ends the
-//!   run `Loop`. A step that answered resets the count.
+//!   run `Loop`. A step that answered resets the count. marv-rs: reasoning that goes round in circles is stopped the
+//!   same way ([`REASONING_LOOP_NOTE`]) and asked again with less effort, up to [`MAX_REASONING_LOOPS`] times in a row.
 //! - **Tool loops**: a period-1/2 cycle of identical calls *with identical results*: the first
 //!   time every call is answered with [`tool_loop_note`] instead of running; the second time the
 //!   calls are answered and the run ends `Loop`. marv-rs (#81): a bash command that already failed the same way
 //!   twice since the last change, whatever its tail, isn't run again ([`crate::repetition::FailureLoopState`]),
 //!   checked as each call is about to run, so an edit earlier in the same reply counts: the note the first time,
 //!   the run ends `Loop` (the step's remaining calls not run) the next. **marv-rs changes this** (below).
+//!   marv-rs: what that cycle check can't see (longer or uneven loops, the same failing edit, the same `cat`) is judged
+//!   by the calls' results ([`crate::repetition::RepeatState`]), and calls that wait are never in it
+//!   ([`crate::repetition::waits`]). The person's words, a background report and a compaction give every guard a fresh
+//!   start (`LoopState::fresh_start`).
 //! - **Repeated invalid calls** (marv-rs, #267): a call that failed validation (`ToolRun::invalid`: its arguments
 //!   aren't JSON or the tool's parse refused them, so it never ran) is remembered by tool and normalized arguments.
 //!   An identical call refused for the same reason is answered with [`refused_call_note`] from its 2nd try, not the
@@ -210,8 +215,9 @@ pub use crate::announce::{
 };
 pub use crate::claims::{UNCHECKED_CLAIM_NOTE, claims_a_passing_check};
 use crate::repetition::{
-    FailureLoopState, LoopVerdict, ReadPages, RepeatState, ToolCallKey, ToolLoopState, detect_text_repetition, failed_unchanged,
-    failing_command_note, make_tool_key, only_reads, read_on_note, tool_loop_detected, waits, with_offset,
+    FailureLoopState, LoopVerdict, REASONING_BLOCK_BYTES, REASONING_WINDOW, ReadPages, RepeatState, ToolCallKey, ToolLoopState,
+    detect_block_repetition, detect_text_repetition, failed_unchanged, failing_command_note, make_tool_key, only_reads,
+    read_on_note, tool_loop_detected, waits, with_offset,
 };
 pub use crate::send_now::{SendNow, at_step_boundary};
 
@@ -224,6 +230,8 @@ pub const SUBAGENT_MAX_STEPS: u32 = 50;
 pub const MAX_PARALLEL: usize = 4;
 /// How often (in characters of reply text) a streaming reply is checked for a text loop.
 pub const TEXT_CHECK_EVERY: usize = 400;
+/// The same for its reasoning, in bytes.
+pub const REASONING_CHECK_EVERY: usize = 2048;
 
 /// What the model is told about a call that never ran (Marv `NOT_RUN`).
 pub mod not_run {
@@ -274,6 +282,12 @@ pub const EMPTY_REPLY_NOTE: &str = "(Automatic note from Marv, the program runni
 
 /// Told to the model when its reply got stuck repeating one sentence. The reply is dropped entirely.
 pub const TEXT_LOOP_NOTE: &str = "(Automatic note from Marv, the program running you) Your last reply got stuck repeating one sentence and was stopped; nothing in it was used. Take the next concrete step.";
+
+/// Told to the model when its reasoning went round in circles (marv-rs). The reply is dropped entirely.
+pub const REASONING_LOOP_NOTE: &str = "(Automatic note from Marv, the program running you) Your reasoning repeated the same passage over and over and was stopped; nothing of that reply was used. Settle it with what you know now, and take the next concrete step.";
+
+/// How many replies in a row whose reasoning loops are asked for again, each with less effort, before the run ends.
+pub const MAX_REASONING_LOOPS: u32 = 2;
 
 /// How many characters of a repeated call's arguments its loop note shows.
 pub const LOOP_ARGS_SHOWN: usize = 300;
@@ -939,9 +953,15 @@ pub struct StepReply {
     pub reasoning: Option<Reasoning>,
     /// Stopped while streaming: stuck repeating itself (the rest isn't read).
     pub looped: bool,
+    /// It was the reasoning that did.
+    pub looped_in_reasoning: bool,
     /// The provider gave up on the reply for degenerating (#96): a `Discard` with cause `Degenerate`.
     pub degenerated: bool,
     checked_at: usize,
+    /// The latest reasoning, for the loop check only: about [`REASONING_WINDOW`].
+    reasoning_tail: String,
+    /// Reasoning streamed since the last check.
+    reasoning_unchecked: usize,
     /// marv-rs: text or a tool call has started streaming (the reply is acting, not only reasoning).
     wrote: bool,
 }
@@ -966,6 +986,11 @@ impl StepReply {
             }
             ProviderEvent::ThinkingDelta(text) => {
                 self.reasoned = true;
+                if self.reasoning_loops(&text) {
+                    self.looped = true;
+                    self.looped_in_reasoning = true;
+                    return None;
+                }
                 Some(LoopEvent::ThinkingDelta(text))
             }
             ProviderEvent::Usage(usage, end) => Some(LoopEvent::Usage(usage, end)),
@@ -1008,8 +1033,26 @@ impl StepReply {
         }
     }
 
+    /// Adds reasoning to the tail; whether it now goes round in circles.
+    fn reasoning_loops(&mut self, text: &str) -> bool {
+        self.reasoning_tail.push_str(text);
+        self.reasoning_unchecked += text.len();
+        if self.reasoning_unchecked < REASONING_CHECK_EVERY {
+            return false;
+        }
+        self.reasoning_unchecked = 0;
+        let mut from = self.reasoning_tail.len().saturating_sub(REASONING_WINDOW);
+        while !self.reasoning_tail.is_char_boundary(from) {
+            from += 1;
+        }
+        self.reasoning_tail.drain(..from);
+        detect_block_repetition(&self.reasoning_tail, REASONING_BLOCK_BYTES)
+    }
+
     /// Forgets this attempt's text, calls and reasoning.
     fn discard(&mut self) {
+        self.reasoning_tail.clear();
+        self.reasoning_unchecked = 0;
         self.text.clear();
         self.checked_at = 0;
         self.reasoned = false;
@@ -1263,9 +1306,9 @@ pub struct LoopState {
     margin: std::time::Duration,
     /// The wrap-up note went in (once a run).
     deadline_warned: bool,
-    /// The last reply was cut off while only reasoning: the next requests use at most [`CUT_OFF_RETRY_EFFORT`] until a
-    /// step finishes.
-    reasoning_cut_off: bool,
+    /// Replies in a row that were lost to their reasoning (cut off while only reasoning, or going round in circles): the
+    /// next requests use at most [`CUT_OFF_RETRY_EFFORT`], then [`CUT_OFF_LAST_RETRY_EFFORT`], until a step finishes.
+    effort_drops: u32,
     /// A repeated truncated `read_file` reads on ([`crate::repetition::ReadPages`]).
     read_pages: ReadPages,
     /// Calls that keep returning the same result, whatever the loop's shape ([`crate::repetition::RepeatState`]).
@@ -1292,7 +1335,7 @@ impl LoopState {
             user_cancel,
             margin,
             deadline_warned: false,
-            reasoning_cut_off: false,
+            effort_drops: 0,
             read_pages: ReadPages::default(),
             repeats: RepeatState::default(),
             final_turn: false,
@@ -1485,11 +1528,11 @@ impl LoopState {
                     cancel: request.clone(),
                     debug_raw: self.options.debug_raw,
                     // After a reply that reasoned until the output limit, the retry reasons less (the module doc).
-                    effort_cap: self.reasoning_cut_off.then_some(if self.cut_offs >= 2 {
-                        CUT_OFF_LAST_RETRY_EFFORT
-                    } else {
-                        CUT_OFF_RETRY_EFFORT
-                    }),
+                    effort_cap: match self.effort_drops {
+                        0 => None,
+                        1 => Some(CUT_OFF_RETRY_EFFORT),
+                        _ => Some(CUT_OFF_LAST_RETRY_EFFORT),
+                    },
                 };
                 // The host's permit first (a busy provider or machine makes the step wait here). A stop while it waits
                 // goes on to the provider, which sends nothing for a stopped request and ends the stream.
@@ -1524,6 +1567,7 @@ impl LoopState {
                         }
                         // A reply stuck repeating itself is stopped while it streams, not after it ran its course.
                         if reply.looped {
+                            request.cancel();
                             self.decide(reply, wrap_up);
                         } else {
                             self.phase = Phase::Streaming { stream, reply, wrap_up, request, permit };
@@ -1709,12 +1753,18 @@ impl LoopState {
             // model is told. Twice in a row ends the run.
             StepOutcome::TextLoop => {
                 self.text_loops += 1;
-                let continued = self.text_loops == 1;
+                // Reasoning that went round in circles gets a second try, each with less effort, like one that ran
+                // into the output limit.
+                let reasoning = reply.looped_in_reasoning;
+                let continued = self.text_loops == 1 || (reasoning && self.text_loops <= MAX_REASONING_LOOPS);
                 self.emit(LoopEvent::TextLoop { continued });
                 if !continued {
                     return self.finish(StopReason::Loop);
                 }
-                self.push_note(NoteKind::TextLoop, TEXT_LOOP_NOTE);
+                if reasoning {
+                    self.effort_drops += 1;
+                }
+                self.push_note(NoteKind::TextLoop, if reasoning { REASONING_LOOP_NOTE } else { TEXT_LOOP_NOTE });
                 self.next_step();
             }
             // The provider gave up on a reply that degenerated twice (#96): it was discarded, so nothing of it reaches
@@ -1772,7 +1822,7 @@ impl LoopState {
                     StepOutcome::CutOff => self.cut_off(reply),
                     _ => {
                         self.cut_offs = 0;
-                        self.reasoning_cut_off = false;
+                        self.effort_drops = 0;
                         self.run_calls(reply, aborted);
                     }
                 }
@@ -1833,7 +1883,7 @@ impl LoopState {
         // A reply that was all reasoning did nothing: up to MAX_REASONING_CUT_OFFS in a row get another try.
         let only_reasoning = reply.reasoned && reply.text.is_empty() && reply.calls.is_empty();
         let continued = self.cut_offs == 1 || (only_reasoning && self.cut_offs <= MAX_REASONING_CUT_OFFS);
-        self.reasoning_cut_off = only_reasoning && continued;
+        self.effort_drops = if only_reasoning && continued { (self.effort_drops + 1).max(self.cut_offs) } else { 0 };
         // The history first, so it's valid even if the consumer stops at one of the events below.
         for call in &reply.calls {
             self.push_result(call, not_run::CUT_OFF);
@@ -4769,6 +4819,57 @@ mod tests {
         ]));
         let events = collect(options(provider, &history(vec![user("go")]), plain())).await;
         assert_eq!(text_loops(&events), [true, true]);
+        assert_eq!(end(&events), Some(StopReason::End));
+    }
+
+    fn reason(pieces: impl Iterator<Item = String>) -> Vec<ProviderEvent> {
+        let mut events: Vec<_> = pieces.map(ProviderEvent::ThinkingDelta).collect();
+        events.push(ProviderEvent::ToolCall(call("c9", "a.ts")));
+        events.push(ProviderEvent::Done { reason: Some("tool_calls".into()) });
+        events
+    }
+
+    #[tokio::test]
+    async fn reasoning_that_goes_round_in_circles_is_stopped_and_asked_again_with_less_effort() {
+        let circles = || {
+            reason((0..600).map(|i| {
+                // Longer than the 64 bytes the provider's own guard looks for, in pieces that don't line up with it.
+                let sentence = "Wait, let me reconsider whether the parser should handle the trailing comma in this case. ";
+                sentence.chars().cycle().skip(i * 31).take(31).collect()
+            }))
+        };
+        let provider =
+            Arc::new(ScriptedProvider::new(vec![circles(), circles(), use_tools(&[call("c1", "a.ts")]), say("Done.")]));
+        let h = history(vec![user("go")]);
+        let events = collect(options(provider.clone(), &h, plain())).await;
+        assert_eq!(text_loops(&events), [true, true]);
+        assert_eq!(end(&events), Some(StopReason::End));
+        // Stopped after about 4 KB of it each time, not after all 18 KB; its call never ran.
+        assert!(count(&events, |e| matches!(e, LoopEvent::ThinkingDelta(_))) < 2 * 250);
+        assert_eq!(starts(&events), ["c1"]);
+        let requests = provider.requests();
+        assert_eq!(requests[1].0.last(), Some(&user(&format!("go\n\n{REASONING_LOOP_NOTE}"))));
+        let caps: Vec<_> = requests.iter().map(|(_, o)| o.effort_cap).collect();
+        assert_eq!(caps, [None, Some(CUT_OFF_RETRY_EFFORT), Some(CUT_OFF_LAST_RETRY_EFFORT), None]);
+
+        let stuck = (0..5).map(|_| circles()).collect();
+        let events = collect(options(Arc::new(ScriptedProvider::new(stuck)), &history(vec![user("go")]), plain())).await;
+        assert_eq!(text_loops(&events), [true, true, false]);
+        assert_eq!(end(&events), Some(StopReason::Loop));
+    }
+
+    #[tokio::test]
+    async fn reasoning_through_many_similar_cases_is_left_alone() {
+        let cases = (0..200).map(|i| {
+            format!(
+                "Wait, let me reconsider whether the parser should handle case {i} of the grammar in this way. Yes, it should.\n"
+            )
+        });
+        // A short phrase it keeps coming back to, too.
+        let musing = (0..100).map(|i| format!("Hmm, wait. Let me think about it. What about token {i}?\n"));
+        let provider = Arc::new(ScriptedProvider::new(vec![reason(cases), reason(musing), say("Done.")]));
+        let events = collect(options(provider, &history(vec![user("go")]), plain())).await;
+        assert!(text_loops(&events).is_empty());
         assert_eq!(end(&events), Some(StopReason::End));
     }
 
