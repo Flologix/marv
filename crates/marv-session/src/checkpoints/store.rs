@@ -9,6 +9,9 @@
 //! Every call goes through [`run_git_async`] (no hooks or fsmonitor, no inherited `GIT_*`, a timeout, a stop), and
 //! the store's writes (snapshot, `drop_to`, `prune`) run one at a time.
 //!
+//! Differs from Marv: the home folder gets none of Marv's own ([`HOME_OFF`]), and a folder whose listing times out is
+//! too large, so the next turn doesn't wait for it again.
+//!
 //! Port notes: paths come back from git as UTF-8 (lossy); a path that isn't UTF-8 keeps what `add -A` stored. The
 //! TS tests replaced `snapshot` and `chain` on the instance; here a test sets [`CheckpointStore::fake`].
 
@@ -109,8 +112,10 @@ pub struct Location {
 pub struct Limits {
     pub files: usize,
     pub bytes: u64,
+    /// How long listing the files may take.
+    pub listing: Duration,
 }
-pub const OWN_LIMITS: Limits = Limits { files: 20_000, bytes: 200 * 1024 * 1024 };
+pub const OWN_LIMITS: Limits = Limits { files: 20_000, bytes: 200 * 1024 * 1024, listing: crate::git::GIT_TIMEOUT };
 
 /// Marv's own identity on every checkpoint, so a repository without user.email works, and they're easy to tell apart.
 const IDENTITY: [(&str, &str); 4] = [
@@ -127,6 +132,18 @@ pub const NOT_A_REPOSITORY: &str = "the project isn't in a git repository";
 const STALE_LOCK: Duration = Duration::from_secs(10 * 60);
 /// A ref lock older than this was left by a killed git: update-ref holds one for milliseconds.
 const STALE_REF_LOCK: Duration = Duration::from_secs(60);
+
+/// Why a session in the home folder (or above it) has no checkpoints. Marv's own git dir would take every file the person
+/// has: seen in Nebula on macOS, over a minute of `git ls-files` across the home, a 378 MB shadow repository, red
+/// "Operation not permitted" lines for the privacy folders (Library, .Trash), and then a failed snapshot anyway, every
+/// turn.
+pub const HOME_OFF: &str = "checkpoints are off in your home folder, which holds too many files to snapshot: start Marv in a project folder to undo its turns";
+
+/// Whether `top` is the home folder or one of its parents (the disk's root), by real path where it can be found.
+fn covers_home(top: &Path, home: &Path) -> bool {
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    real(home).starts_with(real(top))
+}
 
 /// A checkpoint's commit message: "marv checkpoint: turn 3 before", then the turn's request on its own line.
 pub fn checkpoint_message(turn: u32, kind: CheckpointKind, label: &str) -> String {
@@ -470,6 +487,10 @@ impl CheckpointStore {
             }
             index
         } else {
+            if covers_home(&where_.top, &crate::paths::home_dir()) {
+                *lock(&self.off) = Some(HOME_OFF.to_string());
+                return fail(HOME_OFF, SnapshotFailure::TooLarge);
+            }
             let index = where_.git_dir.join("marv-index"); // Marv's own: kept, for its stat cache
             match self.too_large(&where_.top, &index, cancel).await {
                 Ok(found) => nested = found,
@@ -862,8 +883,13 @@ impl CheckpointStore {
     /// Outside a repository: why this project is too large to snapshot (files, or new content) as the error, else
     /// the nested repositories to leave out (see [`nested_repositories`]), found in the same listing.
     async fn too_large(&self, top: &Path, index: &Path, cancel: Option<&CancellationToken>) -> Result<Vec<String>, String> {
-        let Limits { files, bytes } = self.options.limits.unwrap_or(OWN_LIMITS);
-        let all = self.git(&["ls-files", "-z", "--cached", "--others", "--exclude-standard"], Some(index), cancel, None).await;
+        let Limits { files, bytes, listing } = self.options.limits.unwrap_or(OWN_LIMITS);
+        let list = ["ls-files", "-z", "--cached", "--others", "--exclude-standard"];
+        let all = self.git_with(&list, Some(index), cancel, None, listing).await;
+        if all.timed_out {
+            // `add -A` would take as long again, on every turn.
+            return Err("the project is too large for checkpoints outside a git repository (listing its files timed out)".into());
+        }
         if !all.ok {
             return Ok(Vec::new()); // add -A reports what's wrong
         }
@@ -1107,7 +1133,7 @@ mod tests {
         }
         let cp_own = temp("cp-own");
         let small = CheckpointStore::new(StoreOptions {
-            limits: Some(Limits { files: 5, bytes: 1_000_000_000 }),
+            limits: Some(Limits { files: 5, bytes: 1_000_000_000, ..OWN_LIMITS }),
             ..StoreOptions::new(&big.0, Some(cp_own.0.clone()), "s1")
         });
         let too_large = snap(&small, 1, CheckpointKind::Before, "").await;
@@ -1115,13 +1141,53 @@ mod tests {
         assert!(small.off().unwrap().contains("too large"));
         let own2 = temp("cp-own");
         let sized = CheckpointStore::new(StoreOptions {
-            limits: Some(Limits { files: 100, bytes: 3 }),
+            limits: Some(Limits { files: 100, bytes: 3, ..OWN_LIMITS }),
             ..StoreOptions::new(&big.0, Some(own2.0.clone()), "s1")
         });
         assert!(matches!(
             snap(&sized, 1, CheckpointKind::Before, "").await,
             SnapshotResult::Failed { reason: SnapshotFailure::TooLarge, .. }
         ));
+    }
+
+    #[test]
+    fn the_home_folder_and_its_parents_get_no_checkpoints_of_marvs_own() {
+        let home = Path::new("/no/such/home/me");
+        assert!(covers_home(home, home));
+        assert!(covers_home(Path::new("/no/such/home"), home));
+        assert!(covers_home(Path::new("/"), home));
+        assert!(!covers_home(Path::new("/no/such/home/me/project"), home));
+        assert!(!covers_home(Path::new("/no/such/elsewhere"), home));
+    }
+
+    #[tokio::test]
+    async fn in_the_home_folder_the_first_snapshot_says_so_and_no_git_runs() {
+        let own = temp("cp-own");
+        let s = store_in(&crate::paths::home_dir(), "s1", &own);
+        if s.locate().await.unwrap().kind == LocationKind::Repo {
+            return; // a home that is a repository keeps its checkpoints there
+        }
+        let result = snap(&s, 1, CheckpointKind::Before, "").await;
+        assert!(
+            matches!(&result, SnapshotResult::Failed { reason: SnapshotFailure::TooLarge, message, .. } if message == HOME_OFF),
+            "{result:?}"
+        );
+        assert_eq!(s.off().as_deref(), Some(HOME_OFF));
+        assert!(!own.0.join("git/marv-index").exists());
+    }
+
+    // The timeout was taken for git's own trouble: `add -A` then ran over the same folder, on every turn.
+    #[tokio::test]
+    async fn a_folder_that_takes_too_long_to_list_is_too_large() {
+        let (plain, own) = (temp("cp-plain"), temp("cp-own"));
+        write(plain.0.join("a.txt"), "a\n");
+        let s = CheckpointStore::new(StoreOptions {
+            limits: Some(Limits { listing: Duration::ZERO, ..OWN_LIMITS }),
+            ..StoreOptions::new(&plain.0, Some(own.0.clone()), "s1")
+        });
+        let result = snap(&s, 1, CheckpointKind::Before, "").await;
+        assert!(matches!(&result, SnapshotResult::Failed { reason: SnapshotFailure::TooLarge, .. }), "{result:?}");
+        assert!(s.off().unwrap().contains("timed out"));
     }
 
     // #203: other repositories in the folder are left out, so one with no commit no longer fails every snapshot.
