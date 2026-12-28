@@ -36,8 +36,9 @@ pub const SUBAGENT_TOOLS: [&str; 13] = [
     "bash",
 ];
 
-/// Claude Code's model shorthands: not ids on Marv's providers, so they mean the session's model, like `inherit`.
-const CLAUDE_CODE_MODELS: [&str; 4] = ["inherit", "sonnet", "opus", "haiku"];
+/// Claude Code's model shorthands. Not ids: on Claude the newest of that family (`ProviderFactory::shorthand`), anywhere
+/// else the session's model, like `inherit`.
+const CLAUDE_CODE_MODELS: [&str; 3] = ["sonnet", "opus", "haiku"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentSource {
@@ -69,6 +70,8 @@ pub struct AgentType {
     pub tools: Vec<String>,
     /// A model on the same provider; `None` means the session's model.
     pub model: Option<String>,
+    /// `sonnet`, `opus` or `haiku` in its file; `model` is `None` then.
+    pub model_shorthand: Option<String>,
     pub source: AgentSource,
 }
 
@@ -106,6 +109,7 @@ pub fn general_purpose() -> AgentType {
         body: String::new(),
         tools: SUBAGENT_TOOLS.iter().map(|t| t.to_string()).collect(),
         model: None,
+        model_shorthand: None,
         source: AgentSource::BuiltIn,
     }
 }
@@ -129,6 +133,7 @@ pub fn explore() -> AgentType {
         body: EXPLORE_BODY.into(),
         tools: EXPLORE_TOOLS.iter().map(|t| t.to_string()).collect(),
         model: None,
+        model_shorthand: None,
         source: AgentSource::BuiltIn,
     }
 }
@@ -181,8 +186,12 @@ pub fn parse_agent(text: &str, file: &str, source: AgentSource, shown: &str) -> 
         return Err(format!("{shown} needs a description: it's how the model knows when to use the agent."));
     }
     let tools = parse_tools(parsed.fields.get("tools"), shown)?;
-    let model = field("model").filter(|m| !m.is_empty() && !CLAUDE_CODE_MODELS.contains(&m.as_str()));
-    Ok(AgentType { name, description, body: cap_body(parsed.body, file), tools, model, source })
+    let model = field("model").filter(|m| !m.is_empty() && m != "inherit");
+    let (model_shorthand, model) = match model {
+        Some(m) if CLAUDE_CODE_MODELS.contains(&m.as_str()) => (Some(m), None),
+        other => (None, other),
+    };
+    Ok(AgentType { name, description, body: cap_body(parsed.body, file), tools, model, model_shorthand, source })
 }
 
 /// Built-in, then personal (under `home`), then project agents (under `root`; later wins). Sorted by name.

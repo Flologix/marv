@@ -15,6 +15,7 @@
 //!   `<common>/worktrees/`, and its `gitdir` file points back at this `.git`. Otherwise a planted
 //!   `gitdir: /home/me/.ssh` would show that folder to every command that runs without asking.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::paths::{is_inside, normalize};
@@ -79,6 +80,8 @@ pub struct GitWrite {
     pub read_only_on_top: Vec<PathBuf>,
     pub placeholders: Vec<PathBuf>,
     created: Vec<(PathBuf, &'static str)>,
+    /// The links in `writable` before the command ([`links_in`]): the new ones go when it has ended.
+    links: HashSet<(PathBuf, PathBuf)>,
     _lock: std::fs::File,
 }
 
@@ -141,7 +144,14 @@ pub fn git_write_guard(root: &Path) -> Result<GitWrite, GitWriteBlocked> {
         Err(std::fs::TryLockError::WouldBlock) => return Err(GitWriteBlocked::Busy),
         Err(_) => return Err(GitWriteBlocked::Unsupported),
     }
-    let mut guard = GitWrite { writable: git, read_only_on_top: Vec::new(), placeholders, created: Vec::new(), _lock: lock };
+    let mut guard = GitWrite {
+        links: links_in(&git),
+        writable: git,
+        read_only_on_top: Vec::new(),
+        placeholders,
+        created: Vec::new(),
+        _lock: lock,
+    };
     for (path, content) in create {
         // Locked, and nothing runs yet: it's still missing (create_new fails rather than write over anything).
         let made = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).and_then(|mut f| {
@@ -159,14 +169,43 @@ pub fn git_write_guard(root: &Path) -> Result<GitWrite, GitWriteBlocked> {
 }
 
 impl Drop for GitWrite {
-    /// Removes the stand-ins it made, still as made (they were read-only to the command), then the lock goes.
+    /// Removes the links the command left and the stand-ins it made, still as made (they were read-only to the command),
+    /// then the lock goes.
     fn drop(&mut self) {
+        for (link, _) in links_in(&self.writable).difference(&self.links) {
+            let _ = std::fs::remove_file(link);
+        }
         for (path, content) in &self.created {
             if std::fs::read_to_string(path).is_ok_and(|now| now == *content) {
                 let _ = std::fs::remove_file(path);
             }
         }
     }
+}
+
+/// Every symlink in a `.git`, with where it points. Git makes none itself, and follows one it finds outside the sandbox:
+/// with `logs/HEAD` a link to `~/.bashrc`, the person's next commit, rebase or merge wrote its line there, with the text
+/// of an agent's commit message in it. The one kind left out is a branch's HEAD as a link (`core.preferSymlinkRefs`, a
+/// setting the command can't change), which points into `refs/`.
+fn links_in(git: &Path) -> HashSet<(PathBuf, PathBuf)> {
+    let (mut found, mut folders) = (HashSet::new(), vec![git.to_path_buf()]);
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => folders.push(path),
+                Ok(kind) if kind.is_symlink() => {
+                    let to = std::fs::read_link(&path).unwrap_or_default();
+                    let plain = to.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+                    if !(entry.file_name() == "HEAD" && plain && to.starts_with("refs") && folder.join("refs").is_dir()) {
+                        found.insert((path, to));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    found
 }
 
 /// For a project whose `.git` is a worktree's file: its trusted git folders; else none.
@@ -214,6 +253,29 @@ mod tests {
         assert_eq!(git_guard(root.path()).placeholders, vec![root.path().join(".git")]);
         fs::create_dir(root.path().join(".git")).unwrap();
         assert_eq!(git_guard(root.path()).read_only, vec![root.path().join(".git")]);
+    }
+
+    #[test]
+    fn links_a_git_write_left_go_and_those_that_were_there_stay() {
+        let root = TempDir::new("write-links");
+        let git = root.path().join(".git");
+        for dir in ["logs/refs", "refs/heads", "objects/aa"] {
+            fs::create_dir_all(git.join(dir)).unwrap();
+        }
+        fs::write(git.join("config"), "").unwrap();
+        let link = |to: &str, at: &str| std::os::unix::fs::symlink(to, git.join(at)).unwrap();
+        link("/shared/objects", "objects/shared");
+        link("refs/heads/main", "HEAD");
+        let guard = git_write_guard(root.path()).unwrap();
+        link("/home/me/.bashrc", "logs/HEAD");
+        link("/home/me/.ssh", "logs/refs/heads");
+        link("../config", "FETCH_HEAD");
+        fs::remove_file(git.join("HEAD")).unwrap();
+        link("refs/heads/other", "HEAD");
+        drop(guard);
+        let left = |at: &str| fs::symlink_metadata(git.join(at)).is_ok();
+        assert!(!left("logs/HEAD") && !left("logs/refs/heads") && !left("FETCH_HEAD"));
+        assert!(left("objects/shared") && left("HEAD"));
     }
 
     #[test]

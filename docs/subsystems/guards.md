@@ -149,6 +149,7 @@ Each guard's doc comment says how it was proven: the guard was reverted, and the
 | A writable folder writable, nothing else new (#98) | `sandbox.rs::the_writable_folder_is_writable_and_nothing_else_new_is` | Proven (real bwrap; the session merge dropped → failed) |
 | A worktree subagent's `.git` is read-only; Marv commits for it | `worktree.rs::a_worktree_subagents_git_is_read_only_and_marv_commits_for_it` | Proven (real bwrap, #12) |
 | … Marv's commit trusts nothing the worktree says | `worktree.rs::marvs_commit_trusts_nothing_the_worktree_says` | Proven (#12) |
+| … nor does the commit for a worktree a killed Marv left | `worktree.rs::a_recovered_worktrees_commit_trusts_nothing_it_says` | Proven (`git_dir` taken from the worktree in `recover` → failed; its `try_lock` dropped → failed) |
 | github: what gh can never do never reaches it, whatever the approver says | `github.rs::what_can_never_run_never_reaches_gh_and_isnt_asked` | Proven (fake gh) |
 | github: writes and sensitive reads ask in yolo; a no runs nothing | `github.rs::writes_and_sensitive_reads_ask_in_yolo_and_a_no_runs_nothing` | Proven |
 | github: a token never reaches the model, events, saved session or trajectory | `github.rs::a_token_in_ghs_output_never_reaches_the_model_the_events_the_saved_session_or_the_trajectory` | Proven |
@@ -194,6 +195,8 @@ Each guard's doc comment says how it was proven: the guard was reverted, and the
 | File changes: the check and the write are one step under a cross-process lock | `stale_writes.rs::the_check_and_write_are_atomic_across_processes` | Proven |
 | File changes: no lock outlives one call | `stale_writes.rs::no_lock_outlives_one_call` | Proven |
 | File changes: every spelling of a file (`~/…` included) is one lock | `stale_writes.rs::a_home_spelling_of_a_file_waits_for_the_same_lock` | Proven |
+| A call written as text asks for exactly what a native one does, and a "no" writes nothing | `text_calls.rs::a_call_written_as_text_asks_like_a_native_one` | Holds by construction (one `ToolCall`, one `run_tool`) |
+| A file that shows a call's markup, repeated by the model without a fence, doesn't run | `text_calls.rs::a_repeated_file_that_shows_a_call_does_not_run` | Proven (`Offer::gave` made to answer false) |
 | Images: any image taints | `images.rs::an_image_taints` | Proven |
 | Images: an attached image taints the session | `images.rs::an_attached_image_taints_the_session` | Proven (#175: the turn's `taint.mark(Image)` removed) |
 | Images: in describe mode the main model never gets the raw image; the reader has no tools | `images.rs::in_describe_mode_the_main_model_never_gets_the_raw_image` | Proven (#175: the describe route made raw) |

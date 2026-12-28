@@ -23,6 +23,7 @@ use async_trait::async_trait;
 pub use marv_agent::ApprovalRecord;
 use marv_agent::{LoopEvent, ToolRun, ToolRunner};
 use marv_core::{MarvError, Provenance, ToolCall, ToolKind, Usage};
+use marv_provider::models::ModelInfo;
 use marv_provider::{Provider, ProviderFactory};
 use marv_tools::agent::AgentInput;
 use marv_tools::{
@@ -119,6 +120,12 @@ impl Retool {
     }
 }
 
+const READ_FILE: &str = "read_file";
+/// read_file's result for an image the model gets, after the step's results.
+const IMAGE_SHOWN: &str = " It's shown to you after this step's results.";
+/// read_file's result for an image where images don't go to the model.
+const IMAGE_NOT_SHOWN: &str = " Not shown: images can't be shown to you here. Ask the user what it shows, or examine it with a command (its size, colours or text).";
+
 /// The loop's tool runner for one turn (main agent or subagent).
 pub struct SessionToolRunner {
     /// The turn's context: root, approver ([`SessionApprover`]), sandbox, yolo, taint, agent host, before_change.
@@ -134,7 +141,7 @@ pub struct SessionToolRunner {
     pub retool: Option<Arc<Retool>>,
     /// The user's preToolUse and postToolUse hooks (#304), the main agent's and its subagents'. None: none run.
     pub hooks: Option<crate::event_hooks::EventHooks>,
-    /// #321: where the python tool's figures go. None: only named in its results (a subagent, a model that doesn't
+    /// #321: where the python tool's figures (the browser's screenshots, the images read_file read) go. None: only named in its results (a subagent, a model that doesn't
     /// read images).
     pub figures: Option<FigureRoute>,
 }
@@ -157,7 +164,7 @@ impl FigureRoute {
         for path in figures.iter().take(crate::images::MAX_FIGURES) {
             match crate::images::read_figure(path) {
                 Ok(image) => images.push(image),
-                Err(why) => output.push_str(&format!("\nMarv: a figure couldn't be shown to you: {why}")),
+                Err(why) => output.push_str(&format!("\nMarv: an image couldn't be shown to you: {why}")),
             }
         }
         if figures.len() > crate::images::MAX_FIGURES {
@@ -185,19 +192,27 @@ impl SessionToolRunner {
         self.retool.as_ref().and_then(|r| r.tools()).unwrap_or_else(|| self.tools.clone())
     }
 
+    /// `call` under the name of the tool that runs for it, for what goes by a tool's name around `run_tool`: a garbled
+    /// name (`functions.bash`) runs bash, so bash's hooks apply. `run_tool` gets the call as sent, and says so.
+    fn as_run(&self, call: &ToolCall) -> ToolCall {
+        let name = marv_tools::tool_called(&call.name, &self.tools()).map(|t| t.name().to_string());
+        ToolCall { name: name.unwrap_or_else(|| call.name.clone()), ..call.clone() }
+    }
+
     /// The user's preToolUse hooks on `call` (#304): `Err` with the model's result when one blocked it, else what they
     /// said about asking. The arguments go to the hooks parsed, never written back into the call (prompt cache).
     async fn pre_tool_use(
         &self,
         call: &ToolCall,
+        args: &serde_json::Value,
         cancel: &CancellationToken,
     ) -> Result<marv_tools::HookPermission, Box<ToolRun>> {
-        use crate::event_hooks::{blocked_call, fields, tool_input};
+        use crate::event_hooks::{blocked_call, fields};
         use crate::hooks::HookEvent;
         let Some(hooks) = self.hooks.as_ref().filter(|h| h.has(HookEvent::PreToolUse, Some(&call.name))) else {
             return Ok(marv_tools::HookPermission::None);
         };
-        let input = fields([("tool_name", call.name.clone().into()), ("tool_input", tool_input(&call.arguments))]);
+        let input = fields([("tool_name", call.name.clone().into()), ("tool_input", args.clone())]);
         let outcome = hooks.run(HookEvent::PreToolUse, Some(&call.name), input, cancel).await;
         hooks.tell(&outcome.notes);
         // `ask_user` and `exit_plan` put their question to the person themselves: an approval in front of it (ask), or
@@ -218,8 +233,8 @@ impl SessionToolRunner {
     }
 
     /// The user's postToolUse hooks after `call` ran (#304): what they said, for the model, after the result.
-    async fn post_tool_use(&self, call: &ToolCall, run: &mut ToolRun, cancel: &CancellationToken) {
-        use crate::event_hooks::{after_call, fields, tool_input};
+    async fn post_tool_use(&self, call: &ToolCall, args: &serde_json::Value, run: &mut ToolRun, cancel: &CancellationToken) {
+        use crate::event_hooks::{after_call, fields};
         use crate::hooks::HookEvent;
         let Some(hooks) = self.hooks.as_ref().filter(|h| h.has(HookEvent::PostToolUse, Some(&call.name))) else { return };
         // Only a call that ran: not one declined, stopped or invalid.
@@ -227,11 +242,7 @@ impl SessionToolRunner {
             return;
         }
         let response = serde_json::json!({"output": run.result.output, "is_error": run.result.is_error});
-        let input = fields([
-            ("tool_name", call.name.clone().into()),
-            ("tool_input", tool_input(&call.arguments)),
-            ("tool_response", response),
-        ]);
+        let input = fields([("tool_name", call.name.clone().into()), ("tool_input", args.clone()), ("tool_response", response)]);
         let outcome = hooks.run(HookEvent::PostToolUse, Some(&call.name), input, cancel).await;
         hooks.tell(&outcome.notes);
         let said: Vec<_> = outcome.context.iter().filter(|s| !s.text.trim().is_empty()).collect();
@@ -254,7 +265,7 @@ impl SessionToolRunner {
         {
             return None;
         }
-        let args: serde_json::Value = serde_json::from_str(&call.arguments).ok()?;
+        let args = marv_tools::arguments_as_read(call, &self.tools())?;
         let path = args.get("path")?.as_str()?;
         let (path, _) = marv_tools::repair::repair_project_path(&self.ctx.root, path);
         let touched = marv_sandbox::resolve_in_project(&self.ctx.root, &path, &self.ctx.home).ok()?;
@@ -291,7 +302,10 @@ impl ToolRunner for SessionToolRunner {
     async fn run(&self, call: ToolCall, cancel: CancellationToken) -> Result<ToolRun, MarvError> {
         let mut ctx = self.ctx.clone();
         // Whatever an earlier context said (a subagent's is copied from its `agent` call's): only this call's hooks.
-        ctx.hook_permission = match self.pre_tool_use(&call, &cancel).await {
+        let named = self.as_run(&call);
+        // Once, before it runs: what its run learns (a command that needs the network) is for the next call.
+        let args = self.hooks.as_ref().map(|_| crate::event_hooks::tool_input(&named, &self.tools(), &ctx)).unwrap_or_default();
+        ctx.hook_permission = match self.pre_tool_use(&named, &args, &cancel).await {
             Ok(permission) => permission,
             Err(blocked) => return Ok(*blocked),
         };
@@ -305,8 +319,9 @@ impl ToolRunner for SessionToolRunner {
             ctx.plan_mode = None;
         }
         let mut outcome = marv_tools::run_tool(&call, &ctx, &self.tools()).await;
-        // #321: only the python tool's figures (and #320's browser screenshots), only where they go as images; any other
-        // tool's never become one.
+        let call = named;
+        // #321: only the python tool's figures, #320's browser screenshots and an image file read_file read, only where
+        // they go as images; any other tool's never become one.
         let figures = std::mem::take(&mut outcome.result.figures);
         let mut note = self.rewritten.lock().unwrap_or_else(|e| e.into_inner()).remove(&call.id);
         if let Some(nested) = self.nested_note(&call, &outcome) {
@@ -316,18 +331,41 @@ impl ToolRunner for SessionToolRunner {
             });
         }
         let mut run = tool_run_from(outcome, note.as_deref());
-        if [marv_tools::python::PYTHON, marv_tools::browser::BROWSER].contains(&call.name.as_str())
+        let image_file = call.name == READ_FILE;
+        if [marv_tools::python::PYTHON, marv_tools::browser::BROWSER, READ_FILE].contains(&call.name.as_str())
             && let Some(route) = &self.figures
             && !figures.is_empty()
         {
-            run.images = route.images(&figures, &mut run.result.output);
-            // A figure carries its run's provenance; a screenshot is outside content (the page's pixels): sent, it
-            // taints as an image does (docs/SECURITY.md).
-            if !run.images.is_empty() && run.provenance.taints() {
+            let (route, paths) = (route.clone(), figures.clone());
+            let read = crate::images::decoding(move || {
+                let mut said = String::new();
+                (route.images(&paths, &mut said), said)
+            });
+            let (images, said) = read
+                .await
+                .unwrap_or_else(|| (Vec::new(), "\nMarv: the images couldn't be read, so they aren't shown to you.".into()));
+            run.images = images;
+            run.result.output.push_str(&said);
+            // A figure carries its run's provenance; a screenshot is outside content (the page's pixels), and an image
+            // file in the project can come from anywhere, as the person's attachment can: sent, they taint as an image
+            // does (docs/SECURITY.md).
+            if !run.images.is_empty() && (image_file || run.provenance.taints()) {
                 self.ctx.taint.mark(Provenance::Image);
             }
         }
-        self.post_tool_use(&call, &mut run, &cancel).await;
+        // read_file names the image; whether the model gets to see it is known only here.
+        if image_file && !figures.is_empty() {
+            for image in &mut run.images {
+                // Two files of one name in different folders, read in one step.
+                image.name = run.label.clone();
+            }
+            if !run.images.is_empty() {
+                run.result.output.push_str(IMAGE_SHOWN);
+            } else if self.figures.is_none() {
+                run.result.output.push_str(IMAGE_NOT_SHOWN);
+            }
+        }
+        self.post_tool_use(&call, &args, &mut run, &cancel).await;
         Ok(run)
     }
 }
@@ -482,6 +520,9 @@ pub struct SessionAgentHost {
     /// The turn's factory and provider: a type naming another model gets it from the same factory.
     pub factory: Arc<dyn ProviderFactory>,
     pub provider: Arc<dyn Provider>,
+    /// The turn's model's window, when known, and the user's `compactTokens`: when a subagent compacts.
+    pub window: Option<u64>,
+    pub compact_tokens: Option<u64>,
     /// The client's approver (unwrapped); each subagent gets its own scopes ([`AlwaysScopes::for_subagent`]).
     pub approver: Option<Arc<dyn Approver>>,
     pub always: AlwaysScopes,
@@ -499,12 +540,18 @@ pub struct SessionAgentHost {
 }
 
 impl SessionAgentHost {
-    /// The provider for a type's `model` (`None`: the turn's).
-    pub fn provider_for(&self, model: Option<&str>) -> Arc<dyn Provider> {
-        match model {
-            Some(m) => self.factory.make(Some(m), None),
-            None => self.provider.clone(),
+    /// The provider for a type, and what's known about its model: `None` for the turn's own.
+    pub async fn provider_for(&self, agent: &crate::agents::AgentType) -> (Arc<dyn Provider>, Option<ModelInfo>) {
+        if let Some(m) = &agent.model {
+            return (self.factory.make(Some(m), None), Some(ModelInfo { id: m.clone(), ..Default::default() }));
         }
+        if let Some(found) = agent.model_shorthand.as_deref().and_then(|family| self.factory.shorthand(family))
+            // A list that doesn't come (OpenRouter's is a request) doesn't hold the subagent up.
+            && let Ok(Some(info)) = tokio::time::timeout(crate::session::LOOKUP_WAIT, found).await
+        {
+            return (self.factory.make(Some(&info.id), Some(&info)), Some(info));
+        }
+        (self.provider.clone(), None)
     }
 }
 

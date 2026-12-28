@@ -33,6 +33,7 @@ pub mod degenerate;
 pub mod endpoint;
 pub mod errors;
 pub mod factory;
+pub mod http;
 pub mod models;
 pub mod offered;
 pub mod ollama;
@@ -40,6 +41,8 @@ pub mod openai_compat;
 pub mod responses;
 pub mod retry;
 pub mod sse;
+pub mod text_calls;
+pub mod think;
 
 pub use errors::ErrorHints;
 pub use factory::{ProviderFactory, ProviderOption};
@@ -344,6 +347,7 @@ fn custom_provider(
             idle_timeout: Some(openai_compat::STREAM_IDLE_TIMEOUT),
             max_tokens: Some(openai_compat::max_tokens_for(info.and_then(|m| m.max_output))),
             context_length,
+            needs_reasoning: false,
         })),
         endpoint::Wire::OpenAiResponses => Arc::new(responses::ResponsesProvider::new(responses::ResponsesOptions {
             name,
@@ -438,6 +442,7 @@ pub fn create_provider(config: &ProviderConfig, model: Option<&ModelInfo>, hints
                 max_tokens: Some(openai_compat::max_tokens_for_reasoning(model.and_then(|m| m.max_output), effort)),
                 // #116: so max_tokens is clamped to the room the prompt leaves in the window.
                 context_length: model.and_then(|m| m.context),
+                needs_reasoning: false,
             }))
         }
         // #159: the GLM Coding Plan on Z.ai's coding endpoint, with the plan's own key. Its models always reason
@@ -462,6 +467,7 @@ pub fn create_provider(config: &ProviderConfig, model: Option<&ModelInfo>, hints
                 idle_timeout: Some(openai_compat::STREAM_IDLE_TIMEOUT),
                 max_tokens: Some(openai_compat::max_tokens_for(info.and_then(|m| m.max_output))),
                 context_length: info.and_then(|m| m.context),
+                needs_reasoning: false,
             }))
         }
         // Kimi Code, DeepSeek and Qwen's Coding Plan: OpenAI-compatible, each with its own key, and nothing sent about
@@ -483,6 +489,8 @@ pub fn create_provider(config: &ProviderConfig, model: Option<&ModelInfo>, hints
                 idle_timeout: Some(openai_compat::STREAM_IDLE_TIMEOUT),
                 max_tokens: Some(openai_compat::max_tokens_for(info.and_then(|m| m.max_output))),
                 context_length: info.and_then(|m| m.context),
+                // Both refuse the next step of a tool loop when an assistant turn has no `reasoning_content`.
+                needs_reasoning: matches!(config.provider, ProviderKind::Kimi | ProviderKind::DeepSeek),
             }))
         }
         // #276: the person's Anthropic key, straight to the Messages API.
@@ -527,9 +535,8 @@ pub fn create_provider(config: &ProviderConfig, model: Option<&ModelInfo>, hints
             base_url: config.base_url.clone(),
             model: config.model.clone(),
             context_length: config.context_length,
-            // Only a model that lists the thinking capability: Ollama refuses `think` from one that doesn't, and
-            // thinking is on by default (0.15.0).
-            thinking: config.thinking && model.is_some_and(|m| m.reasoning.is_some()),
+            // The adapter sends it only to a model that lists the thinking capability (`/api/show`).
+            thinking: config.thinking,
             hints,
             timing: Default::default(),
         })),

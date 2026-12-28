@@ -449,10 +449,11 @@ pub fn prompt_context(said: &[&Said]) -> String {
     )
 }
 
-/// The common `tool_input`: the arguments as the model sent them, parsed (`{}` when they aren't JSON). Never written
-/// back into the call (prompt cache).
-pub fn tool_input(arguments: &str) -> Value {
-    serde_json::from_str(if arguments.trim().is_empty() { "{}" } else { arguments }).unwrap_or_else(|_| Value::Object(Map::new()))
+/// The common `tool_input`: the arguments parsed (`{}` when they aren't JSON), as they run: a hook that refuses by
+/// `command` sees the command of a call that sent `cmd`, and the `network: true` Marv adds to a command's retry
+/// (`marv_tools::arguments_as_run`). Never written back into the call (prompt cache).
+pub fn tool_input(call: &marv_core::ToolCall, tools: &[marv_tools::ToolRef], ctx: &marv_tools::ToolContext) -> Value {
+    marv_tools::arguments_as_run(call, tools, ctx).unwrap_or_else(|| Value::Object(Map::new()))
 }
 
 /// Builds a `fields` map.
@@ -679,8 +680,15 @@ mod tests {
 
     #[test]
     fn tool_input_is_the_models_arguments_parsed() {
-        assert_eq!(tool_input(r#"{"command":"ls"}"#), json!({"command": "ls"}));
-        assert_eq!(tool_input(""), json!({}));
-        assert_eq!(tool_input("not json"), json!({}));
+        let input = |arguments: &str| {
+            let call = marv_core::ToolCall { id: "c".into(), name: "bash".into(), arguments: arguments.into() };
+            tool_input(&call, marv_tools::builtin_tools(), &marv_tools::ToolContext::new("/p"))
+        };
+        assert_eq!(input(r#"{"command":"ls"}"#), json!({"command": "ls"}));
+        assert_eq!(input(""), json!({}));
+        assert_eq!(input("not json"), json!({}));
+        // What runs is what the hook sees: another agent's field name, and a raw newline in a string.
+        assert_eq!(input(r#"{"cmd":"rm -rf x"}"#), json!({"command": "rm -rf x"}));
+        assert_eq!(input("{\"command\":\"a\nrm -rf x\"}"), json!({"command": "a\nrm -rf x"}));
     }
 }

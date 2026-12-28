@@ -10,6 +10,8 @@
 //!   (Ollama may have been starting up). Concurrent streams (the session and its subagents share
 //!   the provider) ask only once. The configured value stays the upper bound: Ollama can't tell
 //!   what fits in VRAM. Past the trained length Ollama shifts the window and loses the prompt's start.
+//! - **`think`** (marv-rs): the same `/api/show` lists the model's `capabilities`; `/think` is sent as true only to one
+//!   that has `thinking`. The session looks nothing up for Ollama, so it used to be false for every model.
 //! - **`num_predict`** ([`reply_cap`]): a quarter of the window, at most 8192 (half / 16384 with
 //!   thinking on: the cap counts reasoning). Once a reply reported `prompt_eval_count`, also at
 //!   most the window minus the next prompt's estimate (its JSON characters × the **highest**
@@ -29,6 +31,8 @@
 //!   provider. Ollama numbers each step's calls from `call_0`: the agent loop de-duplicates ids.
 //! - Without its `done` line the reply is partial (a proxy closed the stream): retry.
 //! - #175: a user turn's images go in the message's `images` (bare base64, Ollama's format); absent without any.
+//! - marv-rs: a `<think>` block in the content is reasoning ([`crate::think`]), and a tool call written as text (a
+//!   model whose template Ollama has no parser for) is a call ([`crate::text_calls`]).
 //! - A base URL with a trailing `/v1` (older configs) is accepted.
 //! - #57: Ollama has no reasoning round-trip to keep; #59: no `tool_choice` (the note alone).
 //! - #64 (marv-rs, not in Marv yet): a drop after text arrived, before any tool call, continues
@@ -42,7 +46,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use futures::StreamExt;
-use marv_core::{ChatTurn, ProviderEvent, ReplyEnd, ToolCall, ToolSpec, Usage};
+use marv_core::{ChatTurn, ProviderEvent, ReplyEnd, RetryCause, ToolCall, ToolChoice, ToolSpec, Usage};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -52,9 +56,10 @@ use crate::degenerate::DegenerateGuard;
 use crate::errors::{ErrorHints, http_error, unreachable};
 use crate::openai_compat::{
     DropCause, Emit, Incomplete, Read, after_degenerate, backoff, channel_stream, is_network_failure, keep_or_restart,
-    read_error, root_cause, status_wait, until_cancelled, with_continuation,
+    null_default, read_error, root_cause, status_wait, until_cancelled, with_continuation,
 };
 use crate::retry::{MAX_ATTEMPTS, RetryTiming, retriable_http_status, sleep_abortable};
+use crate::text_calls::{Offer, ReplyText};
 use crate::{EventStream, Provider, StreamOptions};
 
 pub const LABEL: &str = "Ollama";
@@ -78,7 +83,8 @@ pub struct OllamaOptions {
     pub model: String,
     /// Window to load the model with; the upper bound (never past the trained length).
     pub context_length: u64,
-    /// Let thinking models reason first. Off makes them answer directly.
+    /// Let thinking models reason first. Off makes them answer directly. Sent only to a model that lists the `thinking`
+    /// capability ([`Measured::thinks`]).
     pub thinking: bool,
     pub hints: ErrorHints,
     pub timing: RetryTiming,
@@ -96,7 +102,7 @@ pub fn normalize_base_url(base_url: &str) -> String {
 pub struct Line {
     #[serde(default)]
     pub message: Option<LineMessage>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub done: bool,
     #[serde(default)]
     pub done_reason: Option<String>,
@@ -114,7 +120,7 @@ pub struct LineMessage {
     pub content: Option<String>,
     #[serde(default)]
     pub thinking: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub tool_calls: Vec<LineToolCall>,
 }
 
@@ -261,6 +267,9 @@ pub struct Measured {
     pub tokens_per_char: Option<f64>,
     /// The trained context length, once `/api/show` answered.
     pub trained: Option<u64>,
+    /// Whether the model lists the `thinking` capability, once `/api/show` said. Unknown counts as no: Ollama refuses
+    /// `think` from a model without it, and thinking is on by default.
+    pub thinks: Option<bool>,
 }
 
 impl Measured {
@@ -313,6 +322,8 @@ pub struct ChatOptions {
 #[derive(Debug, Default)]
 pub struct LineAssembler {
     calls: Vec<ToolCall>,
+    /// Takes reasoning and calls written as text out of it.
+    text: ReplyText,
     reason: Option<String>,
     complete: bool,
     /// #90: the raw response lines, when debug recording is on (`with_debug`); sent on the
@@ -332,6 +343,17 @@ impl LineAssembler {
         Self { raw: debug_raw.then(Vec::new), ..Default::default() }
     }
 
+    /// How this reply's text is read: with the tools it may call ([`ReplyText::new`]). Without it, no text is a call.
+    pub fn with_text(mut self, text: ReplyText) -> Self {
+        self.text = text;
+        self
+    }
+
+    /// The stream broke off or failed: text held back until more came is passed on, so it isn't lost.
+    pub fn release(&mut self, out: &mut Vec<ProviderEvent>) {
+        self.text.release(out);
+    }
+
     /// Handles one line. Returns `false` when the stream must stop here (an error event was
     /// emitted). A line that isn't valid JSON is `Err` (treated like a dropped connection: retry).
     pub fn on_line(&mut self, line: &str, out: &mut Vec<ProviderEvent>) -> Result<bool, serde_json::Error> {
@@ -340,25 +362,34 @@ impl LineAssembler {
         }
         let line: Line = serde_json::from_str(line)?;
         if let Some(error) = line.error {
+            self.release(out);
             out.push(ProviderEvent::Error(format!("{LABEL}: {error}")));
             return Ok(false);
         }
         if let Some(message) = line.message {
             if let Some(t) = message.thinking.filter(|t| !t.is_empty()) {
+                self.text.reasoned();
                 out.push(ProviderEvent::ThinkingDelta(t));
             }
             if let Some(t) = message.content.filter(|t| !t.is_empty()) {
-                out.push(ProviderEvent::TextDelta(t));
+                self.text.push(&t, out);
             }
             for call in message.tool_calls {
                 let id = call.id.unwrap_or_else(|| format!("call_{}", self.calls.len()));
-                let arguments = call.function.arguments.unwrap_or_else(|| Value::Object(Default::default())).to_string();
+                let arguments = match call.function.arguments {
+                    None => "{}".to_string(),
+                    // A server speaking Ollama's API with OpenAI's arguments: already JSON text.
+                    Some(Value::String(text)) => text,
+                    Some(object) => object.to_string(),
+                };
                 self.calls.push(ToolCall { id, name: call.function.name, arguments });
             }
         }
         if line.done {
+            let written = self.text.finish(line.done_reason.as_deref(), !self.calls.is_empty(), out);
             self.complete = true;
-            self.reason = line.done_reason;
+            self.reason = if written.is_empty() { line.done_reason.clone() } else { Some("tool_calls".into()) };
+            self.calls.extend(written);
             self.prompt_eval_count = line.prompt_eval_count;
             out.push(ProviderEvent::Usage(
                 Usage {
@@ -369,7 +400,7 @@ impl LineAssembler {
                     cost: None,
                 },
                 // The done line carries usage and done_reason together (#90); the raw lines join them.
-                ReplyEnd { finish_reason: self.reason.clone(), raw_response: self.raw.take().as_ref().map(|raw| raw.join("\n")) },
+                ReplyEnd { finish_reason: line.done_reason, raw_response: self.raw.take().as_ref().map(|raw| raw.join("\n")) },
             ));
         }
         Ok(true)
@@ -377,11 +408,12 @@ impl LineAssembler {
 
     /// #64: a tool call already arrived (they're sent only with `done`, so a drop now starts over).
     pub fn tool_call_in_progress(&self) -> bool {
-        !self.calls.is_empty()
+        !self.calls.is_empty() || self.text.writing_call()
     }
 
     /// The body ended: the calls and `Done`, or [`Incomplete`] when the `done` line never came (retry).
-    pub fn finish(self, out: &mut Vec<ProviderEvent>) -> Result<(), Incomplete> {
+    pub fn finish(mut self, out: &mut Vec<ProviderEvent>) -> Result<(), Incomplete> {
+        self.release(out);
         if !self.complete {
             return Err(Incomplete);
         }
@@ -442,9 +474,11 @@ struct ShowRequest<'a> {
 struct ShowResponse {
     #[serde(default)]
     model_info: Option<serde_json::Map<String, Value>>,
+    #[serde(default)]
+    capabilities: Option<Vec<String>>,
 }
 
-/// Asked before the first request so num_ctx is right from the start and never changes (a
+/// The trained context length, and whether the model can think. Asked before the first request so num_ctx is right from the start and never changes (a
 /// different num_ctx reloads the model). A successful answer is kept; a failed or empty one is
 /// asked again on the next stream (Ollama may have been starting up). A server that never
 /// answers changes nothing.
@@ -460,11 +494,14 @@ async fn ask_trained(client: &reqwest::Client, shared: &Shared, base_url: &str, 
             return None;
         }
         // No /api/show (an old Ollama, a proxy that only forwards /api/chat): run at the configured window.
-        trained_context(&response.json::<ShowResponse>().await.ok()?.model_info?)
+        response.json::<ShowResponse>().await.ok()
     };
     // The stream's cancel stops this request too; that just leaves the window as configured.
-    if let Some(Some(trained)) = until_cancelled(cancel, ask).await {
-        shared.update(|m| m.trained = Some(trained));
+    if let Some(Some(show)) = until_cancelled(cancel, ask).await {
+        shared.update(|m| {
+            m.trained = show.model_info.as_ref().and_then(trained_context);
+            m.thinks = show.capabilities.map(|c| c.iter().any(|c| c == "thinking")).or(m.thinks);
+        });
     }
 }
 
@@ -481,7 +518,13 @@ impl Provider for OllamaProvider {
 
     fn stream(&self, history: &[ChatTurn], options: StreamOptions) -> EventStream {
         // Copied now, so the caller can append to its history while the reply streams.
-        let outgoing = Outgoing { history: history.to_vec(), system: options.system, tools: options.tools, note: None };
+        let outgoing = Outgoing {
+            history: history.to_vec(),
+            system: options.system,
+            tools: options.tools,
+            tool_choice: options.tool_choice,
+            note: None,
+        };
         let debug_raw = options.debug_raw;
         let (client, shared, adapter, cancel) = (self.client.clone(), self.shared.clone(), self.options.clone(), options.cancel);
         channel_stream(move |emit| run(client, shared, adapter, outgoing, cancel, debug_raw, emit))
@@ -493,6 +536,8 @@ struct Outgoing {
     history: Vec<ChatTurn>,
     system: Option<String>,
     tools: Vec<ToolSpec>,
+    /// Not sent (Ollama has none): a call written as text isn't read as one when calls aren't wanted.
+    tool_choice: ToolChoice,
     /// #96: sent after the history once a reply degenerated.
     note: Option<&'static str>,
 }
@@ -501,22 +546,23 @@ impl Outgoing {
     /// The body of the next attempt and its prompt's size in characters (what [`reply_cap`] and
     /// [`Measured::record`] measure). #64: with the kept partial reply and the note, if any.
     fn body(&mut self, o: &OllamaOptions, measured: Measured, kept: &str) -> (Vec<u8>, usize) {
-        let Self { history, system, tools, note } = self;
+        let Self { history, system, tools, note, .. } = self;
         with_continuation(history, *note, kept, |history| {
             let prompt = Prompt::new(history, system.as_deref(), tools);
             // UTF-16 units, as Marv's `JSON.stringify(prompt).length` counts them.
             let chars = serde_json::to_string(&prompt).expect("a prompt is plain JSON").encode_utf16().count();
             let window = measured.window(o.context_length);
+            let think = o.thinking && measured.thinks == Some(true);
             let body = ChatRequest {
                 model: &o.model,
                 stream: true,
-                think: o.thinking,
+                think,
                 options: ChatOptions {
                     num_ctx: window,
                     // A cap on each reply. Without one, a model that loses its way can generate for minutes (11k
                     // tokens were measured), and Ollama sends nothing while it writes a tool call. It changes per
                     // request, but it's an option, not part of the prompt: the cache holds.
-                    num_predict: reply_cap(window, o.thinking, measured.tokens_per_char, chars),
+                    num_predict: reply_cap(window, think, measured.tokens_per_char, chars),
                     presence_penalty: 0,
                 },
                 prompt: &prompt,
@@ -537,6 +583,8 @@ async fn run(
     debug_raw: bool,
     emit: Emit,
 ) {
+    let tools = if outgoing.tool_choice == ToolChoice::Auto { outgoing.tools.clone() } else { Vec::new() };
+    let offer = Arc::new(Offer::new(tools, outgoing.system.as_deref(), &outgoing.history));
     let base_url = normalize_base_url(&o.base_url);
     // The trained context length is fetched once, before the first chat request, so num_ctx is right from the start.
     ask_trained(&client, &shared, &base_url, &o.model, &cancel).await;
@@ -546,12 +594,13 @@ async fn run(
     let mut conn_retries = 0;
     let mut degenerate_retries = 0;
     let mut announce = false;
+    let mut cause = RetryCause::Dropped;
     for attempt in 1.. {
         if cancel.is_cancelled() {
             return;
         }
         if announce {
-            emit.retry(LABEL, conn_retries, !kept.is_empty(), Default::default());
+            emit.retry(LABEL, conn_retries, !kept.is_empty(), std::mem::take(&mut cause));
             announce = false;
         }
 
@@ -577,7 +626,8 @@ async fn run(
         let status = response.status().as_u16();
         if response.status().is_success() {
             // Stream the NDJSON body. If the connection drops mid-stream, retry (#64: or continue).
-            match read_reply(response, &shared, chars, &cancel, debug_raw, &emit).await {
+            let assembler = LineAssembler::with_debug(debug_raw).with_text(ReplyText::new(offer.clone(), &kept));
+            match read_reply(response, assembler, &shared, chars, &cancel, &emit).await {
                 Read::Finished => return,
                 Read::Degenerate { discarded } => {
                     if !after_degenerate(LABEL, discarded, &mut degenerate_retries, &mut kept, &mut outgoing.note, &emit) {
@@ -585,7 +635,7 @@ async fn run(
                     }
                     continue;
                 }
-                Read::Dropped { text, tool_call_in_progress, cause } => {
+                Read::Dropped { text, tool_call_in_progress, cause: dropped } => {
                     keep_or_restart(&mut kept, &text, tool_call_in_progress);
                     if conn_retries < MAX_ATTEMPTS - 1 {
                         conn_retries += 1;
@@ -595,7 +645,7 @@ async fn run(
                         }
                         continue;
                     }
-                    emit.send(ProviderEvent::Error(cause.final_message(LABEL)));
+                    emit.send(ProviderEvent::Error(dropped.final_message(LABEL)));
                     return;
                 }
             }
@@ -603,6 +653,7 @@ async fn run(
 
         // HTTP-level error.
         if retriable_http_status(status) && conn_retries < MAX_ATTEMPTS - 1 {
+            cause = RetryCause::of_status(status);
             conn_retries += 1;
             announce = true;
             if sleep_abortable(status_wait(&response, o.timing, conn_retries), &cancel).await {
@@ -623,13 +674,12 @@ async fn run(
 /// Parses the NDJSON body, sending events as they come.
 async fn read_reply(
     response: reqwest::Response,
+    mut assembler: LineAssembler,
     shared: &Shared,
     chars: usize,
     cancel: &CancellationToken,
-    debug_raw: bool,
     emit: &Emit,
 ) -> Read {
-    let mut assembler = LineAssembler::with_debug(debug_raw);
     let mut guard = DegenerateGuard::default();
     let mut decoder = NdjsonDecoder::default();
     let mut text = String::new();
@@ -642,6 +692,8 @@ async fn read_reply(
             None => (std::mem::take(&mut decoder).finish().into_iter().collect(), true),
             // A connection drop mid-stream is retriable.
             Some(Err(_)) => {
+                assembler.release(&mut out);
+                emit.forward(&mut out, &mut text);
                 return Read::Dropped {
                     text,
                     tool_call_in_progress: assembler.tool_call_in_progress(),
@@ -661,6 +713,8 @@ async fn read_reply(
                 Ok(false) => return Read::Finished,
                 // Invalid JSON: like a drop (Marv's JSON.parse throws into the same catch).
                 Err(_) => {
+                    assembler.release(&mut out);
+                    emit.forward(&mut out, &mut text);
                     return Read::Dropped {
                         text,
                         tool_call_in_progress: assembler.tool_call_in_progress(),
@@ -675,10 +729,11 @@ async fn read_reply(
     }
     let tool_call_in_progress = assembler.tool_call_in_progress();
     let prompt_eval_count = assembler.prompt_eval_count;
-    match assembler.finish(&mut out) {
+    let finished = assembler.finish(&mut out);
+    emit.forward(&mut out, &mut text);
+    match finished {
         Ok(()) => {
             shared.update(|m| m.record(prompt_eval_count, chars));
-            emit.forward(&mut out, &mut text);
             Read::Finished
         }
         // Without its done line the reply is partial (a proxy closed the stream): retry.
@@ -847,6 +902,27 @@ mod tests {
         let mut assembler = LineAssembler::default();
         assert!(!assembler.on_line(r#"{"error":"model 'x' not found"}"#, &mut out).unwrap());
         assert_eq!(out.last(), Some(&ProviderEvent::Error("Ollama: model 'x' not found".into())));
+    }
+
+    /// An Ollama-compatible server that sends `null` for a field it doesn't use, or the arguments as OpenAI's string.
+    #[test]
+    fn null_fields_read_as_absent_and_arguments_may_be_a_string() {
+        let mut assembler = LineAssembler::default();
+        let mut out = Vec::new();
+        for line in [
+            r#"{"message":{"content":"hi","tool_calls":null},"done":null}"#,
+            r#"{"message":{"tool_calls":[{"function":{"name":"glob","arguments":"{\"p\": 1}"}},{"function":{"name":"ls","arguments":null}}]}}"#,
+            r#"{"message":null,"done":true,"done_reason":"stop"}"#,
+        ] {
+            assert!(assembler.on_line(line, &mut out).expect(line));
+        }
+        assembler.finish(&mut out).unwrap();
+        assert_eq!(out[0], ProviderEvent::TextDelta("hi".into()));
+        let call = |id: &str, name: &str, args: &str| {
+            ProviderEvent::ToolCall(ToolCall { id: id.into(), name: name.into(), arguments: args.into() })
+        };
+        assert!(out.contains(&call("call_0", "glob", r#"{"p": 1}"#)), "{out:?}");
+        assert!(out.contains(&call("call_1", "ls", "{}")), "{out:?}");
     }
 
     #[test]

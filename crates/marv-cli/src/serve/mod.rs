@@ -9,11 +9,11 @@
 //!   `question`/`_resolved`, `warning` and `closed` (`live`). A turn ends with stream-json's `result` line.
 //! - Who may call it is `guard`'s: loopback unless `--allow-remote`, a bearer token from a 0600 file on every request,
 //!   `Host` and `Origin` checked.
-//! - Sessions are built like `marv -p`'s (the user's config, user + project sources, saved so they can be resumed),
-//!   but with a person at the other end: what the TUI would ask goes to the clients (`live::ServeApprover`,
-//!   `live::ServeAsker`), the web tools are offered, and there's no unattended-run note in the system prompt.
+//! - Sessions are built from the user's config like an editor's (`session_setup`, `Attended::Yes`), saved so they can
+//!   be resumed: what the TUI would ask goes to the clients (`live::ServeApprover`, `live::ServeAsker`).
 //! - SIGTERM, SIGHUP or Ctrl-C stops the turns and closes every session (each saved), then exits.
 
+mod controls;
 mod guard;
 mod live;
 
@@ -41,6 +41,10 @@ type Body = BoxBody<Bytes, Infallible>;
 pub const DEFAULT_PORT: u16 = 4096;
 /// The largest request body read.
 const MAX_BODY: usize = 1024 * 1024;
+/// The largest message with its images in it, base64. Its text alone is held to [`MAX_BODY`]: the log keeps it.
+const MAX_MESSAGE_BODY: usize = 32 * 1024 * 1024;
+/// Images in one message.
+const MAX_IMAGES: usize = 8;
 /// Connections served at once.
 const MAX_CONNECTIONS: usize = 64;
 /// How long a client has to send its request head.
@@ -63,18 +67,32 @@ struct Server {
     port: u16,
     remote: bool,
     origins: Vec<String>,
-    timeout: Option<Duration>,
+    patience: live::Patience,
     /// Where a session starts when the request names no folder: where `marv serve` was started.
     default_cwd: PathBuf,
     sessions: Mutex<BTreeMap<String, Arc<Served>>>,
     /// One session built at a time, so two resumes of one saved session can't both go live.
     creating: tokio::sync::Mutex<()>,
+    /// Sessions a client closed that haven't finished it yet (a slow sessionEnd hook): the server's exit waits for them,
+    /// and they can't be resumed.
+    closing: Mutex<Vec<Closing>>,
 }
+
+struct Closing {
+    id: String,
+    cwd: PathBuf,
+    task: tokio::task::JoinHandle<()>,
+}
+
+/// How long a request waits for a session to close.
+const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
 struct Served {
     session: MarvSession,
     live: Arc<Live>,
     cwd: PathBuf,
+    /// The undo shown last and its id (`controls::undo_plan`).
+    undo: Mutex<Option<(String, marv_session::UndoPlan)>>,
 }
 
 impl Server {
@@ -133,10 +151,11 @@ pub async fn run(options: ServeOptions, quit: crate::signals::Quit) -> i32 {
         port,
         remote: options.allow_remote,
         origins: options.allow_origins,
-        timeout: options.approval_timeout.map(Duration::from_secs),
+        patience: live::Patience::from_flag(options.approval_timeout),
         default_cwd,
         sessions: Mutex::default(),
         creating: tokio::sync::Mutex::new(()),
+        closing: Mutex::default(),
     });
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     loop {
@@ -160,17 +179,56 @@ pub async fn run(options: ServeOptions, quit: crate::signals::Quit) -> i32 {
     }
     let all: Vec<Arc<Served>> =
         std::mem::take(&mut *server.sessions.lock().unwrap_or_else(|e| e.into_inner())).into_values().collect();
-    futures::future::join_all(all.iter().map(|served| close(served))).await;
+    let hurry = quit.signal().is_some();
+    futures::future::join_all(all.iter().map(|served| async move {
+        served.stop();
+        served.session.close_on_exit(hurry).await;
+        served.end_streams();
+    }))
+    .await;
+    let closing = std::mem::take(&mut *server.closing());
+    let _ = tokio::time::timeout(CLOSE_WAIT, futures::future::join_all(closing.into_iter().map(|c| c.task))).await;
     0
 }
 
-/// Stops the session's turn, refuses what waits, saves and closes it, and ends its streams.
-async fn close(served: &Served) {
-    served.session.interrupt();
-    served.live.refuse_all();
-    let _ = tokio::time::timeout(Duration::from_secs(2), served.session.close()).await;
-    served.live.publish(json!({"type": "closed"}));
-    served.live.closed.cancel();
+impl Served {
+    /// Stops the session's turn and refuses what waits.
+    fn stop(&self) {
+        self.session.interrupt();
+        self.live.refuse_all();
+    }
+
+    fn end_streams(&self) {
+        self.live.publish(json!({"type": "closed"}));
+        self.live.closed.cancel();
+    }
+}
+
+impl Server {
+    /// Closes a session: the client waits [`CLOSE_WAIT`] at most, the closing goes on to its end.
+    async fn close(&self, served: &Served) {
+        served.stop();
+        let (id, session) = (served.session.id(), served.session.clone());
+        let task = tokio::spawn(async move { session.close().await });
+        // Before it leaves the live ones: a resume always finds it in one of the two.
+        self.closing().push(Closing { id: id.clone(), cwd: served.cwd.clone(), task });
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        if tokio::time::timeout(CLOSE_WAIT, served.session.close()).await.is_ok() {
+            self.closing().retain(|c| c.id != id);
+        }
+        served.end_streams();
+    }
+
+    fn closing(&self) -> std::sync::MutexGuard<'_, Vec<Closing>> {
+        let mut all = self.closing.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|c| !c.task.is_finished());
+        all
+    }
+
+    /// Whether what `resume` names may be a session still closing. Its last save would land on top of the resumed one's.
+    fn still_closing(&self, resume: &str, cwd: &std::path::Path) -> bool {
+        self.closing().iter().any(|c| c.id == resume || (resume == "latest" && c.cwd == cwd))
+    }
 }
 
 /// A response sent instead of going on (boxed: a `Response` is too big to be a cheap `Err`).
@@ -228,9 +286,16 @@ async fn handle(server: Arc<Server>, req: Request<Incoming>) -> Result<Response<
 }
 
 async fn read_json<T: for<'de> Deserialize<'de>>(req: Request<Incoming>) -> Result<T, Refusal> {
-    let bytes = match Limited::new(req.into_body(), MAX_BODY).collect().await {
+    read_json_up_to(req, MAX_BODY).await
+}
+
+async fn read_json_up_to<T: for<'de> Deserialize<'de>>(req: Request<Incoming>, most: usize) -> Result<T, Refusal> {
+    let bytes = match Limited::new(req.into_body(), most).collect().await {
         Ok(collected) => collected.to_bytes(),
-        Err(_) => return Err(Box::new(error(StatusCode::PAYLOAD_TOO_LARGE, "The request body is too large (1 MiB at most)."))),
+        Err(_) => {
+            let why = format!("The request body is too large ({} MiB at most).", most / (1024 * 1024));
+            return Err(Box::new(error(StatusCode::PAYLOAD_TOO_LARGE, &why)));
+        }
     };
     let bytes = if bytes.is_empty() { Bytes::from_static(b"{}") } else { bytes };
     serde_json::from_slice(&bytes).map_err(|e| Box::new(error(StatusCode::BAD_REQUEST, &format!("Not the JSON expected: {e}"))))
@@ -300,28 +365,46 @@ async fn session_route(
     rest: &[&str],
     req: Request<Incoming>,
 ) -> Response<Body> {
+    served.live.client_seen();
     match (&method, rest) {
         (&Method::GET, []) => full(StatusCode::OK, info(served)),
         (&Method::DELETE, []) => {
-            let id = served.session.id();
-            server.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-            close(served).await;
-            full(StatusCode::OK, json!({"closed": id}))
+            server.close(served).await;
+            full(StatusCode::OK, json!({"closed": served.session.id()}))
         }
-        (&Method::POST, ["messages"]) => {
+        (&Method::POST, ["messages"]) => match read_json_up_to::<Message>(req, MAX_MESSAGE_BODY).await {
+            Ok(m) => send(served, m).await,
+            Err(r) => *r,
+        },
+        (&Method::POST, ["settings"]) => match read_json(req).await {
+            Ok(asked) => controls::settings(served, asked),
+            Err(r) => *r,
+        },
+        (&Method::POST, ["compact"]) => {
             #[derive(Deserialize)]
-            struct Message {
-                text: String,
+            struct Compact {
+                focus: Option<String>,
             }
-            match read_json::<Message>(req).await {
-                Ok(m) => send(served, m.text),
+            match read_json::<Compact>(req).await {
+                Ok(c) => controls::compact(served, c.focus),
                 Err(r) => *r,
             }
         }
+        (&Method::GET, ["undo"]) => controls::undo_plan(served).await,
+        (&Method::POST, ["undo"]) => {
+            #[derive(Deserialize)]
+            struct Undo {
+                id: String,
+            }
+            match read_json::<Undo>(req).await {
+                Ok(u) => controls::undo(served, &u.id).await,
+                Err(r) => *r,
+            }
+        }
+        (&Method::GET, ["usage"]) => controls::usage(served),
         (&Method::POST, ["interrupt"]) => {
-            // Interrupt first, so the refused approvals count as the stop they are, not as a "no" the model reads.
+            // What the turn asked is withdrawn with it (`live::Withdraw`); a background subagent's question stays.
             served.session.interrupt();
-            served.live.refuse_all();
             full(StatusCode::OK, json!({"interrupted": true}))
         }
         (&Method::GET, ["events"]) => {
@@ -348,6 +431,10 @@ async fn session_route(
                 Err(r) => *r,
             }
         }
+        (&Method::POST, ["subagents", id, "stop"]) => match served.session.stop_subagent(id) {
+            true => full(StatusCode::OK, json!({"stopped": id})),
+            false => error(StatusCode::NOT_FOUND, "No running subagent has that id."),
+        },
         (&Method::POST, ["questions", id]) => {
             #[derive(Deserialize)]
             struct Answer {
@@ -385,7 +472,33 @@ fn info(served: &Served) -> Value {
         "provider": provider,
         "model": model,
         "mode": served.session.mode().as_str(),
+        "thinking": served.session.thinking(),
+        "subagents": subagents(served),
     })
+}
+
+fn subagents(served: &Served) -> Value {
+    let list = served.session.subagents();
+    list.iter()
+        .map(|a| json!({"id": a.id, "label": a.label, "running": a.running, "background": a.background, "line": a.line}))
+        .collect()
+}
+
+/// Publishes the subagents whenever they change, turn or no turn, until the session closes. A task of its own, since
+/// `on_change` comes from inside the session; what changes while it reads is one more round.
+async fn watch_subagents(served: Arc<Served>) {
+    let mut shown = json!([]);
+    loop {
+        tokio::select! {
+            () = served.live.changed.notified() => {}
+            () = served.live.closed.cancelled() => return,
+        }
+        let now = subagents(&served);
+        if now != shown {
+            served.live.publish(json!({"type": "subagents", "subagents": now}));
+            shown = now;
+        }
+    }
 }
 
 /// `POST /sessions`' body.
@@ -426,6 +539,10 @@ async fn saved(server: &Server, cwd: Option<&String>) -> Response<Body> {
     full(StatusCode::OK, json!({"cwd": dir, "sessions": list}))
 }
 
+fn no_mode(name: &str) -> Response<Body> {
+    error(StatusCode::BAD_REQUEST, &format!("No mode named \"{}\" (default or plan).", printable(name)))
+}
+
 async fn create(server: &Arc<Server>, body: CreateBody) -> Response<Body> {
     let cwd = match project_dir(server, body.cwd.as_ref()) {
         Ok(dir) => dir,
@@ -435,7 +552,7 @@ async fn create(server: &Arc<Server>, body: CreateBody) -> Response<Body> {
         None => marv_session::session::SessionMode::Default,
         Some((_, Some(mode))) => mode,
         Some((name, None)) => {
-            return error(StatusCode::BAD_REQUEST, &format!("No mode named \"{}\" (default or plan).", printable(name)));
+            return no_mode(name);
         }
     };
     let _one_at_a_time = server.creating.lock().await;
@@ -444,63 +561,39 @@ async fn create(server: &Arc<Server>, body: CreateBody) -> Response<Body> {
     {
         return error(StatusCode::CONFLICT, "That session is live already: use its id.");
     }
-    let live = Live::new(server.timeout);
+    if body.resume.as_deref().is_some_and(|resume| server.still_closing(resume, &cwd)) {
+        return error(StatusCode::CONFLICT, "That session is still closing: try again in a moment.");
+    }
+    let live = Live::new(server.patience);
     let session = match build_session(&cwd, body.resume.as_deref(), mode, &live).await {
         Ok(session) => session,
         Err(e) => return error(StatusCode::BAD_REQUEST, &e),
     };
     let id = session.id();
     if server.get(&id).is_some() {
-        let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
+        let _ = tokio::time::timeout(CLOSE_WAIT, session.close()).await;
         return error(StatusCode::CONFLICT, &format!("Session {id} is live already: use its id."));
     }
     session.run_start_hooks();
-    let served = Arc::new(Served { session, live, cwd });
+    let served = Arc::new(Served { session, live, cwd, undo: Mutex::default() });
+    tokio::spawn(watch_subagents(served.clone()));
     server.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(id, served.clone());
     full(StatusCode::CREATED, info(&served))
 }
 
-/// A session as `marv -p` builds one (the user's config, user + project sources, saved), with a person at the clients.
+/// A session from the user's config (`session_setup`), with a person at the clients.
 async fn build_session(
     root: &std::path::Path,
     resume: Option<&str>,
     mode: marv_session::session::SessionMode,
     live: &Arc<Live>,
 ) -> Result<MarvSession, String> {
-    use marv_session::config::{ConfigStore, default_config_dir, resolve_config};
-    let env: marv_session::config::Env = std::env::vars().collect();
-    let home = marv_session::paths::home_dir();
-    let config_dir = default_config_dir(&env, &home);
-    let file =
-        ConfigStore::new(&config_dir).load().map_err(|e| format!("{e}. Fix the file, or delete it to run setup again."))?;
-    let config = resolve_config(file.as_ref(), &env);
-    let provider = crate::headless::provider_option(&config)?;
-    // The config's pre-approved scopes (#98) seed "always"; an unknown name is left out, as the TUI does.
-    let seeds: Vec<String> = config
-        .approve
-        .iter()
-        .filter(|name| marv_session::approvals::parse_approvals(std::slice::from_ref(name)).is_ok())
-        .cloned()
-        .collect();
-    let (writable, problems) = marv_sandbox::resolve_writable(
-        &config.writable,
-        &home,
-        root,
-        &marv_sandbox::runtime_paths(&marv_sandbox::runtime_env()),
-        Some(&config_dir),
-    );
-    for problem in problems {
+    use crate::session_setup::{Attended, builder, load};
+    let setup = builder(&load(&[])?, root, Vec::new(), Attended::Yes).await?;
+    for problem in setup.problems {
         live.publish(json!({"type": "warning", "text": problem}));
     }
-    let mut builder = marv_session::SessionBuilder::new(root.to_path_buf(), provider)
-        .sources(&[marv_session::sources::Source::User, marv_session::sources::Source::Project])
-        .max_steps(config.max_steps)
-        .yolo(config.yolo)
-        .persist(marv_session::sdk::Store::Default)
-        .trajectories(if config.trajectories { marv_session::sdk::Store::Default } else { marv_session::sdk::Store::Off })
-        .pre_approve(&seeds)
-        .writable(writable)
-        .approve(Arc::new(live::ServeApprover(live.clone())));
+    let mut builder = setup.builder.approve(Arc::new(live::ServeApprover(live.clone())));
     if let Some(target) = resume {
         builder = builder.resume(if target == "latest" {
             marv_session::ResumeTarget::Latest
@@ -508,50 +601,103 @@ async fn build_session(
             marv_session::ResumeTarget::Id(target.to_string())
         });
     }
-    let user_config = ConfigStore::new(&config_dir).path;
     let o = &mut builder.options;
     o.ask = Some(Arc::new(live::ServeAsker(live.clone())));
     o.mode = mode;
-    (o.sandbox, o.thinking, o.diagnostics, o.checks, o.mcp_tools) =
-        (config.sandbox, config.thinking, config.diagnostics, config.checks, config.mcp_tools);
-    o.config_dir = Some(config_dir);
-    o.compact_tokens = config.compact_tokens;
-    (o.compaction, o.compact_tail_tokens) = (config.compaction, config.compact_tail_tokens);
-    o.reasoning_effort = config.reasoning_effort;
-    // A person reads the replies here, as in the TUI.
-    o.answer_checkpoint = config.answer_checkpoint.unwrap_or(marv_agent::agent::DEFAULT_ANSWER_CHECKPOINT);
-    o.style = config.style.clone();
-    o.image_model = config.image_model.clone();
-    o.images = config.images;
-    o.formatter = config.formatter;
-    o.checkpoints = config.checkpoints;
-    // A fetch is asked of the person each time, as in the TUI.
-    o.web = true;
-    // Hooks from the user's own config file only (#108, #304); a project's are never run.
-    let refused;
-    (o.hooks, refused) = marv_session::hooks::session_start_hooks(root, &user_config, file.as_ref());
-    o.event_hooks = marv_session::hooks::event_hooks(&user_config, file.as_ref());
-    if let Some(refused) = refused {
-        live.publish(json!({"type": "warning", "text": refused}));
-    }
-    o.notify = config.notify.clone().map(|settings| marv_session::notify::Notifier::new(settings, false));
+    let (notice_to, changed) = (live.clone(), live.clone());
+    o.on_notice = Some(Arc::new(move |text: String| notice_to.publish(json!({"type": "notice", "text": text}))));
+    o.on_change = Some(Arc::new(move || changed.changed.notify_one()));
     let warn_to = live.clone();
     o.on_warning = Some(Arc::new(move |text: String| warn_to.publish(json!({"type": "warning", "text": text}))));
     builder.build().await.map_err(|e| format!("Couldn't create the session: {e}"))
 }
 
-/// Starts a turn on its own task; its events go to the session's log.
-fn send(served: &Arc<Served>, text: String) -> Response<Body> {
+/// `POST /sessions/{id}/messages`' body.
+#[derive(Deserialize)]
+struct Message {
+    text: String,
+    /// `{"data": "<base64>"}` each: checked and re-encoded like a paste in the TUI, and tainting like one.
+    #[serde(default)]
+    images: Vec<Image>,
+    /// What to do while a turn runs.
+    #[serde(default)]
+    when_busy: WhenBusy,
+}
+
+#[derive(Deserialize)]
+struct Image {
+    data: String,
+}
+
+#[derive(Deserialize, Default, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum WhenBusy {
+    /// 409.
+    #[default]
+    Reject,
+    /// The TUI's "send now": the running turn reads it at its next step.
+    Now,
+}
+
+fn read_images(images: &[Image]) -> Result<Vec<marv_core::ImagePart>, String> {
+    use base64::Engine as _;
+    if images.len() > MAX_IMAGES {
+        return Err(format!("At most {MAX_IMAGES} images go with a message."));
+    }
+    let read = |(n, image): (usize, &Image)| {
+        let name = format!("image {}", n + 1);
+        let bytes =
+            base64::engine::general_purpose::STANDARD.decode(&image.data).map_err(|_| format!("{name} isn't valid base64."))?;
+        marv_session::images::prepare(&bytes, &name)
+    };
+    images.iter().enumerate().map(read).collect()
+}
+
+/// Starts a turn on its own task; its events go to the session's log. While one runs, the message goes into it if the
+/// client asked for that.
+async fn send(served: &Arc<Served>, message: Message) -> Response<Body> {
+    use marv_session::session::SessionError;
+    const BUSY: &str = "A turn is running: wait for its result, interrupt it, or send \"when_busy\": \"now\".";
+    let Message { text, images, when_busy } = message;
+    if text.len() > MAX_BODY {
+        return error(StatusCode::PAYLOAD_TOO_LARGE, "The message's text is too large (1 MiB at most).");
+    }
+    // As an editor's: some providers refuse an empty message, and then every later request that carries it.
+    if text.trim().is_empty() && images.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "The message is empty.");
+    }
+    // Decoding takes a moment: off the server's threads.
+    let images = match tokio::task::spawn_blocking(move || read_images(&images)).await {
+        Ok(Ok(images)) => images,
+        Ok(Err(why)) => return error(StatusCode::BAD_REQUEST, &why),
+        Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string()),
+    };
+    let attached = images.len();
     let before = served.session.usage().totals;
-    let mut turn = match served.session.send(&text, marv_session::SendOptions::default()) {
+    let mut turn = match served.session.send(&text, marv_session::SendOptions { images, ..Default::default() }) {
         Ok(turn) => turn,
-        Err(marv_session::session::SessionError::Busy) => {
-            return error(StatusCode::CONFLICT, "A turn is running: wait for its result, or interrupt it.");
+        Err(SessionError::Busy) if when_busy == WhenBusy::Now && attached > 0 => {
+            return error(StatusCode::CONFLICT, "A running turn takes text only: send the images once it has ended.");
         }
+        Err(SessionError::Busy) if when_busy == WhenBusy::Now => {
+            return match served.session.send_now(&text) {
+                Ok(()) => {
+                    served.live.publish(json!({"type": "user", "text": text, "now": true}));
+                    full(StatusCode::ACCEPTED, json!({"accepted": true, "now": true}))
+                }
+                // Not a turn (a compaction), or it has just ended.
+                Err(e) => error(StatusCode::CONFLICT, &e.to_string()),
+            };
+        }
+        Err(SessionError::Busy) => return error(StatusCode::CONFLICT, BUSY),
         Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string()),
     };
     // Every client sees what was sent, whichever one sent it.
-    served.live.publish(json!({"type": "user", "text": text}));
+    let mut sent = json!({"type": "user", "text": text});
+    if attached > 0 {
+        sent["images"] = attached.into();
+    }
+    served.live.publish(sent);
     let served = served.clone();
     tokio::spawn(async move {
         let mut collector = Collector::default();

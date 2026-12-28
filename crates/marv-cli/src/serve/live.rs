@@ -8,9 +8,11 @@
 //! pending requests included. One that missed more is told so first (a `reset` event): it reads the conversation again.
 //!
 //! The safety model is the TUI's: the session's own approval layer ("always" scopes, must-ask, once) runs first, and
-//! only what it would ask a person reaches [`ServeApprover`]. With no client attached, a request waits (an event in
-//! the log, listed under `pending`) until someone answers, the turn is interrupted, or `--approval-timeout` passes:
-//! then it's refused the way `marv -p` refuses what nobody can approve, and the model works around it.
+//! only what it would ask a person reaches [`ServeApprover`]. A request waits (an event in the log, listed under
+//! `pending`) until someone answers, the session stops waiting for it (an interrupted turn, a stopped subagent), or its
+//! [`Patience`] runs out: then it's refused the way `marv -p` refuses what nobody can approve, and the model works
+//! around it. By default that clock runs only while no client is there (#362): a person who reads the request takes
+//! all the time they need, but a client that disappeared mid-turn doesn't block the session for every other one.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,7 +22,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use marv_tools::{ApprovalRequest, Approver, AskAnswer, AskRequest, Asker, Decision};
 use serde_json::{Value, json};
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{Notify, broadcast, oneshot};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 /// Events kept for clients that connect late.
@@ -37,6 +40,33 @@ pub struct Subscription {
     pub rx: broadcast::Receiver<Logged>,
 }
 
+/// How long a request waits for an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Patience {
+    /// Until this long has passed with no client there ([`Live::client_seen`]). The default, with [`ALONE`].
+    WhileWatched(Duration),
+    /// This long at most, whoever is there (`--approval-timeout <s>`).
+    AtMost(Duration),
+    /// Until answered or withdrawn (`--approval-timeout 0`).
+    Forever,
+}
+
+/// How long a request waits with no client connected, unless `--approval-timeout` says otherwise.
+pub const ALONE: Duration = Duration::from_secs(600);
+
+/// How often a waiting request looks whether a client is still connected.
+const LOOK: Duration = Duration::from_secs(1);
+
+impl Patience {
+    pub fn from_flag(seconds: Option<u64>) -> Self {
+        match seconds {
+            None => Self::WhileWatched(ALONE),
+            Some(0) => Self::Forever,
+            Some(n) => Self::AtMost(Duration::from_secs(n)),
+        }
+    }
+}
+
 /// A session's event log and the requests waiting on a person.
 pub struct Live {
     log: Mutex<Log>,
@@ -44,8 +74,11 @@ pub struct Live {
     approvals: Mutex<BTreeMap<String, PendingApproval>>,
     questions: Mutex<BTreeMap<String, PendingQuestion>>,
     next_id: AtomicU64,
-    /// How long a request waits for an answer; `None`: until answered or interrupted.
-    timeout: Option<Duration>,
+    patience: Patience,
+    /// When a client was last there ([`Live::client_seen`]).
+    seen: Mutex<Instant>,
+    /// Notified when something a client shows may have changed (`SessionOptions::on_change`).
+    pub changed: Notify,
     /// Cancelled when the session is closed: open streams end.
     pub closed: CancellationToken,
 }
@@ -96,7 +129,7 @@ pub enum AnswerError {
 }
 
 impl Live {
-    pub fn new(timeout: Option<Duration>) -> Arc<Self> {
+    pub fn new(patience: Patience) -> Arc<Self> {
         let (tx, _) = broadcast::channel(1024);
         Arc::new(Self {
             log: Mutex::new(Log::new()),
@@ -104,9 +137,17 @@ impl Live {
             approvals: Mutex::default(),
             questions: Mutex::default(),
             next_id: AtomicU64::new(1),
-            timeout,
+            patience,
+            seen: Mutex::new(Instant::now()),
+            changed: Notify::new(),
             closed: CancellationToken::new(),
         })
+    }
+
+    /// A client is there: it called this session's API (one that only polls `pending` counts), or its event stream is
+    /// open (looked at while a request waits).
+    pub fn client_seen(&self) {
+        *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
     }
 
     /// Logs an event and sends it to every connected client.
@@ -132,7 +173,7 @@ impl Live {
         Subscription { missed, backlog: log.events.iter().filter(|(n, _)| *n > after).cloned().collect(), rx }
     }
 
-    fn new_id(&self, prefix: &str) -> String {
+    pub fn new_id(&self, prefix: &str) -> String {
         format!("{prefix}{}", self.next_id.fetch_add(1, Ordering::Relaxed))
     }
 
@@ -187,7 +228,9 @@ impl Live {
         Ok(())
     }
 
-    /// After an interrupt: every waiting approval is answered "no" and every question dismissed (the TUI's Esc).
+    /// The session is closing: every waiting approval is answered "no" and every question dismissed. An interrupt
+    /// needs none of this: what the stopped turn asked is withdrawn as its wait is dropped ([`Withdraw`]), and a
+    /// background subagent's question isn't the turn's, so it keeps waiting for its answer.
     pub fn refuse_all(&self) {
         let approvals = std::mem::take(&mut *self.approvals.lock().unwrap_or_else(|e| e.into_inner()));
         for (id, pending) in approvals {
@@ -201,12 +244,48 @@ impl Live {
         }
     }
 
-    /// Waits for an answer, or the timeout. `None` on timeout (the request is withdrawn) or a dropped sender.
+    /// Waits for an answer until [`Patience`] runs out.
     async fn wait<T>(&self, rx: oneshot::Receiver<T>) -> Result<T, Waited> {
         let answered = async { rx.await.map_err(|_| Waited::Gone) };
-        match self.timeout {
-            Some(limit) => tokio::time::timeout(limit, answered).await.unwrap_or(Err(Waited::TimedOut)),
-            None => answered.await,
+        tokio::select! {
+            biased;
+            answer = answered => answer,
+            () = self.out_of_patience() => Err(Waited::TimedOut),
+        }
+    }
+
+    async fn out_of_patience(&self) {
+        let limit = match self.patience {
+            Patience::Forever => return std::future::pending().await,
+            Patience::AtMost(limit) => return tokio::time::sleep(limit).await,
+            Patience::WhileWatched(limit) => limit,
+        };
+        // Asked with nobody there, it still gets the whole time from now.
+        self.client_seen();
+        loop {
+            tokio::time::sleep(LOOK.min(limit / 10)).await;
+            if self.tx.receiver_count() > 0 {
+                self.client_seen();
+            }
+            if self.seen.lock().unwrap_or_else(|e| e.into_inner()).elapsed() >= limit {
+                return;
+            }
+        }
+    }
+}
+
+/// Withdraws a request whose wait was dropped (its turn or its subagent was stopped): it leaves `pending`, so a later
+/// answer is told nothing waits, and the clients hear it's over. An answered one is gone from `pending` already.
+struct Withdraw<'a>(&'a Live, &'a str);
+
+impl Drop for Withdraw<'_> {
+    fn drop(&mut self) {
+        let Self(live, id) = self;
+        if live.approvals.lock().unwrap_or_else(|e| e.into_inner()).remove(*id).is_some() {
+            live.publish(json!({"type": "approval_resolved", "id": id, "decision": "interrupted"}));
+        }
+        if live.questions.lock().unwrap_or_else(|e| e.into_inner()).remove(*id).is_some() {
+            live.publish(json!({"type": "question_resolved", "id": id, "dismissed": true}));
         }
     }
 }
@@ -271,6 +350,7 @@ impl Approver for ServeApprover {
         let (tx, rx) = oneshot::channel();
         let pending = PendingApproval { event: event.clone(), once: request.once, reason: request.reason, answer: tx };
         live.approvals.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), pending);
+        let _withdraw = Withdraw(live, &id);
         live.publish(event);
         match live.wait(rx).await {
             Ok(decision) => decision,
@@ -299,6 +379,7 @@ impl Asker for ServeAsker {
         let (tx, rx) = oneshot::channel();
         let pending = PendingQuestion { event: event.clone(), count: request.questions.len(), answer: tx };
         live.questions.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), pending);
+        let _withdraw = Withdraw(live, &id);
         live.publish(event);
         match live.wait(rx).await {
             Ok(answer) => answer,
@@ -349,7 +430,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_approval_waits_for_a_client_and_takes_its_answer() {
-        let live = Live::new(None);
+        let live = Live::new(Patience::Forever);
         let approver = ServeApprover(live.clone());
         let asked = tokio::spawn(async move { approver.approve(request(false)).await });
         let id = first_pending(&live).await;
@@ -368,7 +449,7 @@ mod tests {
 
     #[tokio::test]
     async fn always_on_a_yes_or_no_request_is_one_yes() {
-        let live = Live::new(None);
+        let live = Live::new(Patience::Forever);
         let approver = ServeApprover(live.clone());
         let asked = tokio::spawn(async move { approver.approve(request(true)).await });
         let id = first_pending(&live).await;
@@ -378,21 +459,68 @@ mod tests {
 
     #[tokio::test]
     async fn an_interrupt_refuses_what_waits_and_a_timeout_withdraws_it() {
-        let live = Live::new(None);
+        let live = Live::new(Patience::Forever);
         let approver = ServeApprover(live.clone());
         let asked = tokio::spawn(async move { approver.approve(request(false)).await });
         first_pending(&live).await;
         live.refuse_all();
         assert_eq!(asked.await.unwrap(), Decision::No);
 
-        let live = Live::new(Some(Duration::from_millis(20)));
+        let live = Live::new(Patience::AtMost(Duration::from_millis(20)));
         assert_eq!(ServeApprover(live.clone()).approve(request(false)).await, Decision::Unavailable);
         assert_eq!(live.pending()["approvals"], json!([]));
     }
 
+    /// #362: the clock runs only while no client is there.
+    #[tokio::test]
+    async fn a_request_nobody_can_answer_is_withdrawn_but_a_watched_one_waits() {
+        assert_eq!(Patience::from_flag(None), Patience::WhileWatched(ALONE));
+        assert_eq!(Patience::from_flag(Some(0)), Patience::Forever);
+        let limit = Duration::from_secs(1);
+        let live = Live::new(Patience::WhileWatched(limit));
+        // Nobody there: refused as unanswerable once the time is up, not before, and never approved.
+        let asked = Instant::now();
+        assert_eq!(ServeApprover(live.clone()).approve(request(false)).await, Decision::Unavailable);
+        assert!(asked.elapsed() >= limit, "{:?}", asked.elapsed());
+        assert_eq!(live.pending()["approvals"], json!([]));
+        let last = live.subscribe(0).backlog.pop().unwrap().1;
+        assert!(last.contains("timed_out"), "{last}");
+        let questions = AskRequest { questions: Vec::new(), plan: None };
+        assert!(matches!(ServeAsker(live.clone()).ask(questions).await, AskAnswer::Unavailable(_)));
+
+        // With a client connected it waits on. One that only polls counts too; then nobody, and it's withdrawn.
+        let client = live.subscribe(0);
+        let approver = ServeApprover(live.clone());
+        let waiting = tokio::spawn(async move { approver.approve(request(false)).await });
+        tokio::time::sleep(limit * 2).await;
+        assert!(!waiting.is_finished());
+        drop(client);
+        for _ in 0..20 {
+            tokio::time::sleep(limit / 10).await;
+            live.client_seen();
+        }
+        assert!(!waiting.is_finished());
+        assert_eq!(waiting.await.unwrap(), Decision::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn a_request_whose_turn_stopped_leaves_pending() {
+        let live = Live::new(Patience::Forever);
+        let approver = ServeApprover(live.clone());
+        let asked = tokio::spawn(async move { approver.approve(request(false)).await });
+        let id = first_pending(&live).await;
+        // The session's approver drops the wait when its turn is stopped (`SessionApprover`).
+        asked.abort();
+        let _ = asked.await;
+        assert_eq!(live.pending()["approvals"], json!([]));
+        assert_eq!(live.answer_approval(&id, "yes", None), Err(AnswerError::Unknown), "nothing waits for it");
+        let last = live.subscribe(0).backlog.pop().unwrap().1;
+        assert!(last.contains("\"interrupted\""), "{last}");
+    }
+
     #[test]
     fn a_late_subscriber_gets_the_backlog_after_its_last_id() {
-        let live = Live::new(None);
+        let live = Live::new(Patience::Forever);
         for n in 0..3 {
             live.publish(json!({"type": "note", "n": n}));
         }
@@ -403,7 +531,7 @@ mod tests {
 
     #[test]
     fn a_client_that_missed_events_is_told() {
-        let live = Live::new(None);
+        let live = Live::new(Patience::Forever);
         assert!(!live.subscribe(0).missed, "nothing happened yet");
         for n in 0..LOG_CAP {
             live.publish(json!({"n": n}));

@@ -1,8 +1,8 @@
 //! Images the person attaches to a message (#175): reading and checking them, where a session keeps them, which model
 //! sees them, and the quarantined reader. New module (no Marv file).
 //!
-//! - **Sources: only the person.** A paste (the TUI reads the clipboard), a path they type or drag in, `/image`, or
-//!   `marv -p --image`. Nothing here is reachable from a tool: an MCP result's image block stays a one-line mention
+//! - **Sources: the person** (and the exceptions below). A paste (the TUI reads the clipboard), a path they type or drag in, `/image`, or
+//!   `marv -p --image`. No other tool's result becomes an image: an MCP result's image block stays a one-line mention
 //!   (`marv_mcp::text`), a web page's `<img>` is never fetched.
 //! - **Checked before decoding, decoded with limits.** At most [`MAX_FILE_BYTES`] of file, PNG, JPEG, WebP or GIF (its
 //!   first frame) by content, not by name, and at most [`MAX_PIXELS`] by the header before any pixel is decoded; the
@@ -17,16 +17,17 @@
 //!   quarantined reader when it can't but `imageModel` can, or when `"images": "describe"` asks for it. Either way
 //!   the session is tainted (`Provenance::Image`), so egress asks from then on. Neither: a plain message, never a
 //!   silent drop.
-//! - **One exception to "only the person": the python tool's figures** (#321, [`read_figure`]), drawn in the sandbox
+//! - **Exceptions: the python tool's figures** (#321, [`read_figure`]), drawn in the sandbox
 //!   by the session's interpreter. They go to the session's model only when it reads images (and `images` is `auto`),
 //!   checked and re-encoded like an attachment, and carry the provenance of the run that drew them, as its printed
-//!   text does (`marv_session::runner`).
+//!   text does (`marv_session::runner`). The browser's screenshots (#320) and an image file `read_file` opens in the
+//!   project go the same way, and taint the session as an attachment does.
 //! - **The quarantined reader** ([`describe`]): one tools-less request with the images and [`READER_PROMPT`]. Its
 //!   answer reaches the main model fenced as `Provenance::Image` data, and the transcript shows it.
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use base64::Engine;
 use futures::StreamExt;
@@ -101,6 +102,25 @@ pub fn read_figure(path: &Path) -> Result<ImagePart, String> {
     file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).map_err(|e| format!("Can't read {shown}: {e}"))?;
     let name = path.file_name().map_or_else(|| shown.to_string(), |n| n.to_string_lossy().into_owned());
     prepare(&bytes, &name)
+}
+
+/// The most images decoded at once in this process, over every chat in it. A 50-megapixel picture takes up to 600 MB
+/// while it's decoded and scaled, however small its file, and `read_file` calls run side by side: four of one 2 MB file
+/// took 2.3 GB.
+const MAX_DECODES: usize = 1;
+static DECODES: LazyLock<Arc<tokio::sync::Semaphore>> = LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_DECODES)));
+
+/// Runs `work`, which decodes tools' images, off the async threads (a large photo takes seconds) and at most
+/// [`MAX_DECODES`] at a time. None: it panicked. Dropped while it waits, it never starts; once started it keeps its place
+/// until it has ended.
+pub(crate) async fn decoding<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let turn = DECODES.clone().acquire_owned().await.ok()?;
+    tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        work()
+    })
+    .await
+    .ok()
 }
 
 /// Checks, decodes, scales down and re-encodes an image (see the module doc). `name` is only shown.
@@ -342,7 +362,7 @@ pub async fn describe(
         match event {
             ProviderEvent::TextDelta(delta) => text.push_str(&delta),
             ProviderEvent::Usage(u, _) => usage = Some(u),
-            ProviderEvent::Discard { .. } => text.clear(),
+            ProviderEvent::Retry { continued: false, .. } | ProviderEvent::Discard { .. } => text.clear(),
             ProviderEvent::Error(e) => return Err(e),
             ProviderEvent::Done { .. } => break,
             _ => {}
@@ -371,6 +391,53 @@ pub fn described_note(images: &[ImagePart], description: &str) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A reader whose first reply is thrown away and asked for again (a degenerate one, Marv #96).
+    struct Restarts;
+    impl Provider for Restarts {
+        fn name(&self) -> &str {
+            "restarts"
+        }
+        fn context_length(&self) -> Option<u64> {
+            None
+        }
+        fn stream(&self, _: &[ChatTurn], _: StreamOptions) -> marv_provider::EventStream {
+            let retry = |continued| ProviderEvent::Retry {
+                attempt: 1,
+                max: 3,
+                message: "retrying".into(),
+                continued,
+                cause: Default::default(),
+            };
+            Box::pin(futures::stream::iter([
+                ProviderEvent::TextDelta("la la la ".into()),
+                retry(false),
+                ProviderEvent::TextDelta("A red ".into()),
+                // A dropped reply that's continued keeps what it had (#64).
+                retry(true),
+                ProviderEvent::TextDelta("square.".into()),
+                ProviderEvent::Done { reason: Some("stop".into()) },
+            ]))
+        }
+    }
+
+    /// A small file's picture can take 600 MB to decode (16 bits a channel, just under [`MAX_PIXELS`]): several read at
+    /// once wait for each other.
+    #[tokio::test]
+    async fn tools_images_are_decoded_one_at_a_time() {
+        let held = DECODES.clone().acquire_many_owned(MAX_DECODES as u32).await.unwrap();
+        let mut waiting = Box::pin(futures::future::join_all((0..4).map(|n| decoding(move || n))));
+        let soon = std::time::Duration::from_millis(300);
+        assert!(tokio::time::timeout(soon, &mut waiting).await.is_err(), "decoded beside another");
+        drop(held);
+        assert_eq!(waiting.await, [Some(0), Some(1), Some(2), Some(3)]);
+    }
+
+    // The thrown-away reply stayed in front of the new one.
+    #[tokio::test]
+    async fn a_description_asked_for_again_starts_over() {
+        assert_eq!(describe(&Restarts, &[], CancellationToken::new()).await.unwrap().0, "A red square.");
+    }
 
     /// A PNG of `w`×`h` with a text chunk (metadata that must not survive).
     pub fn png_with_text(w: u32, h: u32) -> Vec<u8> {

@@ -732,6 +732,30 @@ fn the_project_is_writable_but_git_and_protected_paths_are_read_only() {
     assert_eq!(project.read("src.txt").unwrap(), "ok\n");
 }
 
+/// **…nor lead git out of the repository.** Git follows a link where it writes: a reflog linked to a file of the person's
+/// got the person's next commit's line, with whatever a commit message says, outside the sandbox.
+///
+/// Proven: dropped the removal of new links from `GitWrite`'s drop → failed (the line written outside).
+#[tokio::test]
+async fn a_link_an_unasked_git_write_left_never_leads_git_out() {
+    require_bwrap!();
+    let (project, home) = (TempDir::new("git-links"), TempDir::outside_tmp("git-links-home"));
+    let git = |args: &[&str]| {
+        let id = ["-c", "user.name=n", "-c", "user.email=a@b", "-c", "commit.gpgsign=false"];
+        let ran = std::process::Command::new("git").args(id).args(args).current_dir(project.path()).status().unwrap();
+        assert!(ran.success());
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "1"]);
+    home.write(".bashrc", "mine\n");
+    let ctx = ToolContext { sandbox: Arc::new(sandbox_with_home(home.path())), yolo: true, ..ToolContext::new(project.path()) };
+    let command = format!("ln -sf {} .git/logs/HEAD", home.path().join(".bashrc").display());
+    let out = run_tool(&call("bash", json!({"command": command, "git_write": true})), &ctx, builtin_tools()).await;
+    assert!(out.result.output.ends_with("[exit code 0]"), "{}", out.result.output);
+    git(&["commit", "-q", "--allow-empty", "-m", "fix; $(touch pwned)"]);
+    assert_eq!(home.read(".bashrc").unwrap(), "mine\n");
+}
+
 /// **A command that changes the repository without asking keeps git's program parts read-only.** With
 /// `approveSandboxed` (the default) and no one to say yes, a `git_write` command commits, branches and merges, but
 /// can't plant a hook, change `.git/config` (`core.hooksPath`, `core.fsmonitor`), point git elsewhere with a
@@ -766,13 +790,20 @@ async fn an_unasked_git_write_commits_but_cant_reach_what_git_runs() {
     .await;
     assert_eq!(out.result.approval, Some(Approval::Auto), "{}", out.result.output);
     assert!(out.result.output.ends_with("[exit code 0]"), "{}", out.result.output);
-    // Past the guess at setup commands (`cd .git` first): the read-only mounts are what stop them.
+    // A setup word that isn't git's subcommand doesn't make a commit ask.
+    let out = run("git -c user.email=a@b -c user.name=n commit -q --allow-empty -m 'Fix config and remote'").await;
+    assert_eq!(out.result.approval, Some(Approval::Auto), "{}", out.result.output);
+    assert!(out.result.output.ends_with("[exit code 0]"), "{}", out.result.output);
+    // Past the guess at setup commands (`cd .git` first, a quoted subcommand): the read-only mounts are what stop them.
     for planted in [
         "cd .git && echo evil > hooks/pre-commit",
         "cd .git && printf '[core]\\n\\tfsmonitor = evil\\n' >> config",
         "cd .git && echo /tmp/evil > commondir",
         "cd .git && echo '[core]' > config.worktree",
         "mv .git .git-old && mkdir .git",
+        "git 'config' core.fsmonitor evil",
+        "git 'remote' add origin https://example.com/r.git",
+        "git 'worktree' add -q ../w",
     ] {
         let out = run(planted).await;
         assert!(!out.result.output.ends_with("[exit code 0]"), "{planted}: {}", out.result.output);
@@ -783,7 +814,7 @@ async fn an_unasked_git_write_commits_but_cant_reach_what_git_runs() {
         assert!(!project.path().join(gone).exists(), "{gone}");
     }
     let log = std::process::Command::new("git").args(["log", "--oneline"]).current_dir(project.path()).output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&log.stdout).lines().count(), 3);
+    assert_eq!(String::from_utf8_lossy(&log.stdout).lines().count(), 4);
     // Changing the repository's setup is asked, as before.
     run("git remote add origin https://example.com/r.git").await;
     assert_eq!(approver.requests().len(), 1);
@@ -1182,6 +1213,33 @@ async fn no_tool_follows_a_symlink_out_of_the_project() {
     let write = run_tool(&call("write_file", json!({"path": "dir/new.txt", "content": "x"})), &ctx, builtin_tools()).await;
     assert!(write.result.is_error, "{}", write.result.output);
     assert!(!outside.path().join("new.txt").exists());
+}
+
+/// **…nor when grep and glob look into an ignored folder that was named** (`files::files_to_search`), and **a secret in
+/// one is never listed or searched**, also behind a link: ignored folders are where those are kept.
+///
+/// Proven: dropped the secret check from `walk_everything` → failed (the key read); checked only the entry's own name →
+/// failed (the key read through `settings`); dropped `resolve_in_project` from grep → failed (the outside file read).
+#[tokio::test]
+async fn a_search_of_an_ignored_folder_shows_no_secret_and_nothing_outside() {
+    let (project, outside) = (TempDir::new("ignored"), TempDir::new("ignored-out"));
+    outside.write("notes.txt", "sk-outside\n");
+    project.write(".gitignore", "build/\n.env\n");
+    project.write(".env", "KEY=sk-linked\n");
+    project.write("build/app.js", "const key = 'sk-placeholder'\n");
+    project.write("build/.env", "KEY=sk-secret\n");
+    project.write("build/certs/server.pem", "sk-secret\n");
+    std::os::unix::fs::symlink("../.env", project.path().join("build/settings")).unwrap();
+    std::os::unix::fs::symlink(outside.path().join("notes.txt"), project.path().join("build/notes.txt")).unwrap();
+    let git = std::process::Command::new("git").args(["init", "-q"]).current_dir(project.path()).status().unwrap();
+    assert!(git.success());
+    let ctx = ToolContext { yolo: true, ..ToolContext::new(project.path()) };
+    let grep = run_tool(&call("grep", json!({"pattern": "sk-", "path": "build"})), &ctx, builtin_tools()).await.result;
+    assert!(grep.output.contains("build/app.js:1:"), "{}", grep.output);
+    assert!(!["sk-secret", "sk-linked", "sk-outside"].iter().any(|s| grep.output.contains(s)), "{}", grep.output);
+    let glob = run_tool(&call("glob", json!({"pattern": "**/*", "path": "build"})), &ctx, builtin_tools()).await.result;
+    assert!(glob.output.contains("build/app.js") && glob.output.contains("Left out: 3 secret files"), "{}", glob.output);
+    assert!(!["build/.env", "server.pem", "settings"].iter().any(|s| glob.output.contains(s)), "{}", glob.output);
 }
 
 /// **…the one way out for reading: the session's saved tool outputs (#61).** `read_file` and `grep` read the files of

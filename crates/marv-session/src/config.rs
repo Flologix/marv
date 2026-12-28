@@ -2171,7 +2171,7 @@ mod tests {
                 "anthropicApiKey",
                 "ANTHROPIC_API_KEY",
                 "https://api.anthropic.com/v1",
-                "claude-opus-5-5",
+                "claude-opus-5-6",
             ),
         ] {
             let f = FileConfig::from_value(&json!({"provider": id, field: "file-key", "apiKey": "sk-or"})).unwrap();

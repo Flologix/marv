@@ -19,14 +19,23 @@
 //! - marv-rs (#309): a document (PDF, .docx, .xlsx, .pptx, OpenDocument, .ipynb) comes back as its text
 //!   ([`crate::documents`]): a PDF's pages and a deck's slides with `pages: "1-5"`, the rest numbered and paged with
 //!   offset/limit like a text file. The old binary Office formats get a pointer to a converter.
+//! - marv-rs: a PNG, JPEG, WebP or GIF (by its content) goes on as a figure ([`ToolOutput::figures`]), the python
+//!   tool's route: the session sends it to a model that reads images, checked and re-encoded, and says so in the
+//!   result, or says why not (`marv_session::runner`; docs/SECURITY.md, "Images").
+
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::documents::{self, Extracted, Kind};
-use crate::files::{is_directory, looks_binary, project_path, require_regular_file, resolve_readable, with_saved_source};
+use crate::files::{
+    is_directory, is_tool_output, looks_binary, outside_project, project_path, require_regular_file, resolve_readable, root_of,
+    with_saved_source,
+};
 use crate::repair::repair_path_field;
+use crate::schema_repair::Alias;
 use crate::types::{Repaired, Tool, ToolContext, ToolError, ToolOutput};
 
 pub const DEFAULT_LIMIT: usize = 400;
@@ -72,6 +81,28 @@ impl Pages {
     }
 }
 
+/// The image type `bytes` start with, of those Marv sends to a model (`marv_session::images` checks the rest).
+fn image_type(bytes: &[u8]) -> Option<&'static str> {
+    match bytes {
+        [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n', ..] => Some("PNG"),
+        [0xFF, 0xD8, 0xFF, ..] => Some("JPEG"),
+        [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => Some("GIF"),
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some("WebP"),
+        _ => None,
+    }
+}
+
+/// Where an image really is, checked to be inside its root as it's resolved: the session opens it later without
+/// following a link, and a link inside the project to another of its files is fine.
+fn real_path(ctx: &ToolContext, absolute: &Path) -> Option<PathBuf> {
+    if is_tool_output(ctx, absolute) || outside_project(ctx, absolute) {
+        return std::fs::canonicalize(absolute).ok();
+    }
+    let root = root_of(ctx, absolute);
+    let inside = absolute.strip_prefix(root).ok()?;
+    marv_sandbox::resolve_within(root, &inside.to_string_lossy()).ok()
+}
+
 pub struct ReadFile;
 
 /// The page of `text` the model reads, and its summary. `shown` names the file in errors.
@@ -85,15 +116,17 @@ pub fn render_up_to(text: &str, offset: usize, limit: usize, shown: &str, max_ch
         return Ok(ToolOutput::ok("(empty file)", "empty"));
     }
     let body = text.strip_suffix('\n').unwrap_or(text);
-    let lines: Vec<&str> = body.split('\n').collect();
-    let total = lines.len();
+    // Counted, not collected: a slice for each line of a large file was many times its size.
+    let total = body.bytes().filter(|b| *b == b'\n').count() + 1;
     if offset > total {
         return Err(ToolError(format!("{shown} has only {total} lines; offset {offset} is past the end.")));
     }
     let end = total.min(offset + limit - 1);
     let cap = MAX_LINE_CHARS.max(LINE_BUDGET_CHARS / (end - offset + 1));
-    let mut numbered: Vec<String> = lines[offset - 1..end]
-        .iter()
+    let mut numbered: Vec<String> = body
+        .split('\n')
+        .skip(offset - 1)
+        .take(end + 1 - offset)
         .enumerate()
         .map(|(i, line)| {
             let n = offset + i;
@@ -136,7 +169,7 @@ impl Tool for ReadFile {
         "read_file"
     }
     fn description(&self) -> &str {
-        "Read a file from the project. Returns each line as its line number, →, then the line exactly as in the file (what to copy into edit_file's old_string starts after the →). Reads up to 400 lines at a time; use offset and limit to page through longer files. A line longer than 500 characters is cut short in a long read; limit=1 shows it whole. PDF, Office, OpenDocument and notebook files come back as text; pages picks PDF pages or slides."
+        "Read a file from the project. Returns each line as its line number, →, then the line exactly as in the file (what to copy into edit_file's old_string starts after the →). Reads up to 400 lines at a time; use offset and limit to page through longer files. A line longer than 500 characters is cut short in a long read; limit=1 shows it whole. PDF, Office, OpenDocument and notebook files come back as text; pages picks PDF pages or slides. If you can read images, a PNG, JPEG, WebP or GIF is shown to you."
     }
     fn schema(&self) -> Value {
         json!({
@@ -162,6 +195,16 @@ impl Tool for ReadFile {
             documents::parse_pages(&pages.text()).map_err(|e| format!("pages: {e}"))?;
         }
         Ok(())
+    }
+    fn aliases(&self) -> &'static [Alias] {
+        &[
+            Alias::Field("file_path", "path"),
+            Alias::Field("filepath", "path"),
+            Alias::Field("filename", "path"),
+            Alias::Field("file", "path"),
+            Alias::Field("start_line", "offset"),
+            Alias::LastLine("end_line"),
+        ]
     }
     fn kind(&self) -> marv_core::ToolKind {
         marv_core::ToolKind::Read
@@ -207,6 +250,12 @@ impl Tool for ReadFile {
         let bytes = tokio::fs::read(&absolute).await.map_err(|e| ToolError(format!("Couldn't read {shown}: {e}")))?;
         if looks_binary(&bytes) {
             ctx.file_versions.saw(&absolute, &bytes);
+            if let Some(kind) = image_type(&bytes) {
+                let size = marv_core::human_size(bytes.len() as u64);
+                let mut out = ToolOutput::ok(format!("Image {shown} ({kind}, {size})."), "image");
+                out.figures = real_path(ctx, &absolute).into_iter().collect();
+                return Ok(with_saved_source(ctx, &absolute, out));
+            }
             let hint = documents::legacy_office_hint(&absolute).map_or(String::new(), |to| {
                 format!(" It's an old binary Office file, which Marv can't read; converted to .{to} it can (`libreoffice --headless --convert-to {to} <file>`, if LibreOffice is installed).")
             });
@@ -394,6 +443,12 @@ mod tests {
         let link = run(&root, json!({"path": "link.txt"})).await;
         assert!(link.result.is_error && !link.result.output.contains("top secret"));
         assert_eq!(run(&root, json!({"path": "logo.png"})).await.result.output, "Binary file (7 bytes), not shown.");
+        // marv-rs: a real image is handed on as a figure, by its content and its real path.
+        root.write("pic.bin", b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR");
+        std::os::unix::fs::symlink("pic.bin", root.path().join("link.png")).unwrap();
+        let out = run(&root, json!({"path": "link.png"})).await.result;
+        assert_eq!(out.output, "Image link.png (PNG, 16 B).");
+        assert_eq!(out.figures, [std::fs::canonicalize(root.path()).unwrap().join("pic.bin")]);
         let abs = run(&root, json!({"path": root.path().join("src/a.ts").display().to_string()})).await;
         assert_eq!(abs.label, "src/a.ts"); // an absolute label is shown relative
     }

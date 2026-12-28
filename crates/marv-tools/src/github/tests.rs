@@ -354,6 +354,66 @@ async fn when_gh_auth_status_doesnt_answer_in_time_ghs_hosts_yml_decides() {
     assert!(github_available(&f.env(), &[], quick).await);
 }
 
+/// gh's yes is remembered, so a slow GitHub doesn't hold the next start; the login changing asks again.
+#[tokio::test]
+async fn a_login_seen_before_is_offered_without_waiting_for_gh() {
+    let f = Fixture::new();
+    let config = TempDir::new("gh-remembered");
+    let gh_config = f.bin.path().join("gh-config");
+    std::fs::create_dir(&gh_config).unwrap();
+    f.set("GH_CONFIG_DIR", &gh_config.display().to_string());
+    f.set("GH_TOKEN", "ghp_secret");
+    let offered = |timeout| github_remembered(f.env(), &[], timeout, config.path());
+    assert!(offered(AUTH_CHECK).await);
+    let file = config.path().join("gh-auth.json");
+    assert!(!std::fs::read_to_string(&file).unwrap().contains("ghp_secret"));
+    let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&file).unwrap().permissions());
+    assert_eq!(mode & 0o777, 0o600);
+
+    // Without the memory: no answer in time, and no hosts.yml to go by, so not offered.
+    f.set("FAKE_GH_HANG", "1");
+    let slow = Duration::from_secs(20);
+    let quick = Duration::from_millis(200);
+    let from = std::time::Instant::now();
+    assert!(offered(slow).await);
+    assert!(from.elapsed() < Duration::from_secs(5), "waited for gh");
+    // gh inside the project is never taken, remembered or not.
+    let only = [&f.env()[..], &[("PATH".into(), f.bin.path().display().to_string())]].concat();
+    assert!(!github_remembered(only, &[f.bin.path().to_path_buf()], quick, config.path()).await);
+
+    // Another token, another login, or a day later: gh is asked.
+    f.set("GH_TOKEN", "ghp_other");
+    assert!(!offered(quick).await);
+    f.set("GH_TOKEN", "ghp_secret");
+    assert!(offered(quick).await);
+    let hosts = gh_config.join("hosts.yml");
+    std::fs::write(&hosts, "{}\n").unwrap();
+    assert!(!offered(quick).await);
+    std::fs::remove_file(&hosts).unwrap();
+    assert!(offered(quick).await);
+    let mut entry: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    entry["at"] = json!(entry["at"].as_u64().unwrap() - 25 * 60 * 60);
+    std::fs::write(&file, entry.to_string()).unwrap();
+    assert!(!offered(quick).await);
+}
+
+/// The start that used the memory has gh asked behind it: a login that no longer works is gone at the next one.
+#[tokio::test]
+async fn a_remembered_login_that_ended_is_forgotten_for_the_next_start() {
+    let f = Fixture::new();
+    let config = TempDir::new("gh-forgotten");
+    assert!(github_remembered(f.env(), &[], AUTH_CHECK, config.path()).await);
+    f.set("FAKE_GH_LOGGED_IN", "0");
+    assert!(github_remembered(f.env(), &[], AUTH_CHECK, config.path()).await, "the last answer");
+    for _ in 0..200 {
+        if !config.path().join("gh-auth.json").exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!github_remembered(f.env(), &[], AUTH_CHECK, config.path()).await);
+}
+
 #[test]
 fn marv_github_off_hides_it() {
     assert!(github_wanted(None));

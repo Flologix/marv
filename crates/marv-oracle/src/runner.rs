@@ -314,6 +314,7 @@ pub fn canonical_request(body: &str) -> String {
         tools.iter_mut().filter_map(|t| t.pointer_mut("/function/description")).for_each(unword);
         tools.iter_mut().filter(|t| t.pointer("/function/name") == Some(&json!("process"))).for_each(unserve);
         tools.iter_mut().filter(|t| t.pointer("/function/name") == Some(&json!("agent"))).for_each(unbackground);
+        tools.iter_mut().filter(|t| t.pointer("/function/name") == Some(&json!("grep"))).for_each(uncontext);
     }
     strip_cache_control(&mut value);
     // marv-rs (#63 review) merges Marv's notes into a trailing user message instead of sending a second one: compare
@@ -395,7 +396,7 @@ pub const MARV_RS_TOOLS: &[&str] = &[
 /// oracle drops them from both sides before comparing, so the rest of the prompt is still checked byte for byte. The
 /// raw requests (the prefix rule) keep them.
 pub const MARV_RS_SECTIONS: &[&str] =
-    &["# Your situation", "# Working in the code", "# Fixing bugs", "# Replies", "# Ending a turn"];
+    &["# Your situation", "# Working in the code", "# Fixing bugs", "# Working with the user", "# Replies", "# Ending a turn"];
 
 /// Blocks marv-rs adds without a heading of their own, by their first line: each is dropped from the blank line
 /// before it to the next blank line. #268's access facts (`marv_session::prompt::ACCESS_HEADING`: keep them in step),
@@ -448,6 +449,32 @@ pub const MARV_RS_TEXT: &[(&str, &str)] = &[
     (", browser,", ","),
     // `codemod` (#326), after grep (and `code`, where offered) in the tool list the prompt names.
     (", codemod,", ","),
+    // read_file shows an image to a model that reads images (`marv_tools::read_file`).
+    (" If you can read images, a PNG, JPEG, WebP or GIF is shown to you.", ""),
+    // The sandbox, which the access facts describe (`marv_session::prompt`'s `PROJECT_SANDBOX`, Linux's), and the tests,
+    // which are the test tool's where it's offered (`BASH_FOR_TESTS`).
+    (
+        "Commands run in a sandbox (\"Your access\" above): /tmp is private to this chat and keeps its files from one command to the next.",
+        "Commands run in a sandbox: only the project folder is writable, the home folder is an empty stand-in (toolchains like ~/.bun, git config and ~/.marv/skills show through, read-only; Marv's own config, sessions and trajectories in ~/.marv, and everything else there, aren't visible, so a file missing under ~ may well exist), and there's no network unless you set network: true.",
+    ),
+    (
+        "run shell commands with bash. For a long file",
+        "run shell commands with bash, e.g. the tests after a change. For a long file",
+    ),
+    // How long and how listed a reply is, which `# Replies` says.
+    (
+        "rendered as Markdown in a terminal. Use `backticks` for",
+        "rendered as Markdown in a terminal. Keep them concise and structured: short paragraphs, bullet or numbered lists for several items, `backticks` for",
+    ),
+    // Uncommitted work and worktree agents (`marv_session::prompt::AGENTS_UNCOMMITTED`).
+    (
+        " A worktree starts from the last commit (HEAD), without uncommitted changes: if an agent needs them, ask the user before committing, or do that part yourself.",
+        " A worktree starts from the last commit (HEAD): commit first if the agents need your uncommitted changes.",
+    ),
+    // A subagent's batching and how-you-checked-it sentences (`marv_session::prompt`'s `SUBAGENT_BATCHING` and
+    // `SUBAGENT_CHECKED`), which Marv doesn't have.
+    (" Send independent calls together in one reply: reads, greps and globs sent together run at the same time.", ""),
+    (" If you changed something, say how you checked it (the command and what it showed), or plainly that you didn't.", ""),
     // #314: `notebook_edit`, after write_file in the tool list the prompt names.
     (", notebook_edit,", ","),
     // `wake_me` (#327), after wait in the tool list the prompt names (where the session offers it).
@@ -502,6 +529,13 @@ fn unfence_content(content: &mut Value) {
 fn unbackground(tool: &mut Value) {
     if let Some(properties) = tool.pointer_mut("/function/parameters/properties").and_then(Value::as_object_mut) {
         properties.remove("run_in_background");
+    }
+}
+
+/// Takes marv-rs's `context` (`marv_tools::grep`) out of the grep tool's schema, as Marv's has none.
+fn uncontext(tool: &mut Value) {
+    if let Some(properties) = tool.pointer_mut("/function/parameters/properties").and_then(Value::as_object_mut) {
+        properties.remove("context");
     }
 }
 

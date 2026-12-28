@@ -16,6 +16,11 @@
 //! - [`RepairMode::Builtin`] only: `null` for an optional field (left out) and fields the schema doesn't name
 //!   (dropped, unless `additionalProperties` allows them).
 //!
+//! - marv-rs: another agent's name for a field ([`Alias`], a tool's own table in `Tool::aliases`): `file_path` for
+//!   `path`, `old_str` for `old_string`. Dropped, a required one failed the call with a step lost, and an optional one
+//!   ran something else (`grep`'s `include`: the whole project searched). [`rename_fields`] runs first, so what's left
+//!   is repaired under its real name.
+//!
 //! A schema with `anyOf`, `oneOf` or `allOf`, or without a `type`, isn't read: what it wants isn't one thing. No
 //! full validator: the tool's own parse (serde) or the MCP server still decides.
 //!
@@ -49,15 +54,78 @@ pub fn repair_args(schema: &Value, args: Value, mode: RepairMode) -> (Value, Vec
     (value, fixes)
 }
 
-/// The `Marv:` note for the repairs [`repair_args`] listed; None when there were none.
-pub fn repair_note(fixes: &[String]) -> Option<String> {
+/// The `Marv:` note for the repairs [`repair_args`] and [`rename_fields`] listed; None when there were none. `ran`:
+/// false for a call whose arguments still didn't parse, which mustn't read as repaired.
+pub fn repair_note(fixes: &[String], ran: bool) -> Option<String> {
     if fixes.is_empty() {
         return None;
     }
-    Some(format!(
-        "Marv: the arguments didn't match the tool's schema and were repaired before the call: {}. Send them as the schema says next time.",
-        fixes.join("; ")
-    ))
+    let fixes = fixes.join("; ");
+    Some(if ran {
+        format!(
+            "Marv: the arguments didn't match the tool's schema and were repaired before the call: {fixes}. Send them as the schema says next time."
+        )
+    } else {
+        format!("Marv: the call wasn't run. Its arguments didn't match the tool's schema: {fixes}. Send them as the schema says.")
+    })
+}
+
+/// Another agent's name for one of a tool's fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Alias {
+    /// `(theirs, ours)`: the same value under another name.
+    Field(&'static str, &'static str),
+    /// read_file's last line, where Marv's schema has `offset` and how many lines (`limit`).
+    LastLine(&'static str),
+}
+
+/// `args` with other agents' field names replaced by the schema's, and what was renamed. Only where that leaves one
+/// reading: the name isn't in the schema, the real field is absent, no second alias stands for it, and the value is of
+/// its type (or repairs to it).
+///
+/// `strict` (every tool that isn't a read): nothing is renamed while a field stays that neither the schema nor the
+/// table knows. It would be dropped, and the call, which fails today for the missing field, would then do something
+/// else than asked: a `write_file` with `mode: "append"` replaces the file, a command with `cwd` runs in the root.
+pub fn rename_fields(schema: &Value, args: Value, aliases: &[Alias], strict: bool) -> (Value, Vec<String>) {
+    let Some(properties) = schema.get("properties").and_then(Value::as_object) else { return (args, Vec::new()) };
+    let Value::Object(sent) = &args else { return (args, Vec::new()) };
+    let fits = |field: &str, value: &Value| {
+        properties.get(field).and_then(Value::as_object).is_some_and(|s| {
+            types_of(s).is_some_and(|types| types.iter().any(|t| is_type(t, value)) || coerce(s, &types, value).is_some())
+        })
+    };
+    let mut object = sent.clone();
+    let mut fixes = Vec::new();
+    for alias in aliases {
+        let Alias::Field(theirs, ours) = *alias else { continue };
+        let rival = |a: &Alias| matches!(a, Alias::Field(name, to) if *to == ours && *name != theirs && sent.contains_key(*name));
+        let Some(value) = sent.get(theirs).filter(|_| !properties.contains_key(theirs)) else { continue };
+        if sent.contains_key(ours) || aliases.iter().any(rival) || !fits(ours, value) {
+            continue;
+        }
+        object.remove(theirs);
+        object.insert(ours.into(), value.clone());
+        fixes.push(format!("\"{theirs}\" was read as \"{ours}\""));
+    }
+    for alias in aliases {
+        let Alias::LastLine(theirs) = *alias else { continue };
+        let line = |v: &Value| v.as_u64().or_else(|| v.as_str()?.parse().ok()).filter(|n| *n > 0);
+        let first = object.get("offset").map_or(Some(1), line);
+        let last = object.get(theirs).and_then(line);
+        if let (Some(first), Some(last)) = (first, last)
+            && last >= first
+            && !object.contains_key("limit")
+            && !properties.contains_key(theirs)
+        {
+            object.remove(theirs);
+            object.insert("limit".into(), (last - first + 1).into());
+            fixes.push(format!("\"{theirs}\" was read as \"limit\": {}", last - first + 1));
+        }
+    }
+    if strict && object.keys().any(|name| !properties.contains_key(name)) {
+        return (args, Vec::new());
+    }
+    (Value::Object(object), fixes)
 }
 
 /// `args` without the optional top-level fields sent as `""` (#265). On the Responses API a model fills every field
@@ -388,7 +456,7 @@ mod tests {
             let (got, fixes) = repair_args(&grep_like(), input.clone(), RepairMode::Builtin);
             assert_eq!(got, input);
             assert!(fixes.is_empty(), "{input}: {fixes:?}");
-            assert_eq!(repair_note(&fixes), None);
+            assert_eq!(repair_note(&fixes, true), None);
         }
     }
 
@@ -464,11 +532,59 @@ mod tests {
 
     #[test]
     fn the_note_lists_every_repair() {
-        let note = repair_note(&["a".into(), "b".into()]).unwrap();
+        let note = repair_note(&["a".into(), "b".into()], true).unwrap();
         assert_eq!(
             note,
             "Marv: the arguments didn't match the tool's schema and were repaired before the call: a; b. Send them as the schema says next time."
         );
+    }
+
+    #[test]
+    fn a_failed_calls_note_doesnt_say_it_was_repaired() {
+        let note = repair_note(&["a".into()], false).unwrap();
+        assert_eq!(
+            note,
+            "Marv: the call wasn't run. Its arguments didn't match the tool's schema: a. Send them as the schema says."
+        );
+    }
+
+    #[test]
+    fn another_agents_field_names_are_renamed_only_with_one_reading() {
+        let schema = json!({"type": "object", "properties": {"path": {"type": "string"}, "offset": {"type": "integer"},
+            "limit": {"type": "integer"}}, "required": ["path"], "additionalProperties": false});
+        let aliases = [
+            Alias::Field("file_path", "path"),
+            Alias::Field("file", "path"),
+            Alias::Field("start_line", "offset"),
+            Alias::LastLine("end_line"),
+        ];
+        let rename = |args: Value, strict| rename_fields(&schema, args, &aliases, strict);
+        assert_eq!(
+            rename(json!({"file_path": "a.rs", "start_line": 800, "end_line": "850"}), true),
+            (
+                json!({"path": "a.rs", "offset": 800, "limit": 51}),
+                vec![
+                    "\"file_path\" was read as \"path\"".into(),
+                    "\"start_line\" was read as \"offset\"".into(),
+                    "\"end_line\" was read as \"limit\": 51".into()
+                ]
+            )
+        );
+        assert_eq!(rename(json!({"path": "a", "end_line": 20}), true).0, json!({"path": "a", "limit": 20}));
+        for left in [
+            json!({"path": "a", "file_path": "b"}),             // the real one is there
+            json!({"file": "a", "file_path": "b"}),             // two for one field
+            json!({"file_path": 3}),                            // another type
+            json!({"path": "a", "limit": 5, "end_line": 9}),    // limit is there
+            json!({"path": "a", "offset": 10, "end_line": 9}),  // no lines
+            json!({"path": "a", "offset": 10, "end_line": -1}), // not a line
+        ] {
+            assert_eq!(rename(left.clone(), false), (left, vec![]));
+        }
+        // A field nobody knows: a read goes on without it, anything else isn't guessed at.
+        let extra = json!({"file_path": "a", "mode": "append"});
+        assert_eq!(rename(extra.clone(), false).0, json!({"path": "a", "mode": "append"}));
+        assert_eq!(rename(extra.clone(), true), (extra, vec![]));
     }
 
     #[test]

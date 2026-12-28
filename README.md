@@ -82,7 +82,7 @@ Download `install.sh` to pass it options:
 
 ```sh
 sh install.sh --prefix /opt/marv       # into /opt/marv/bin instead of ~/.local/bin
-sh install.sh --version v0.21.0        # a given release instead of the latest
+sh install.sh --version v0.22.0        # a given release instead of the latest
 sh install.sh --from target/release/marv   # a binary you built yourself
 sh install.sh --uninstall              # remove it again
 ```
@@ -175,6 +175,7 @@ A company gateway, [LiteLLM](https://docs.litellm.ai/docs/simple_proxy), vLLM, l
 - `key`: `env:NAME` reads it from that environment variable; `command:...` runs a command on your machine once per Marv process and uses the first line it prints (a password manager, `gcloud auth print-access-token`); anything else is the key itself. Leave it out for a server that takes none. It's sent as `Authorization: Bearer …`, only to `baseUrl`. Sandboxed commands never see it, and commands that run outside the sandbox don't get variables whose names look like keys (`…_KEY`, `…_TOKEN`), so give your variable such a name.
 - `headers`, `extraBody`: added to every request.
 - `models`: what `/model` lists. Without it, Marv reads the endpoint's `GET /models`, and you can always type a model id into `/model`.
+- `contextLength`: the model's context window in tokens, which Marv compacts the conversation to fit. Without it, Marv uses what `GET /models` says (vLLM, llama.cpp, LM Studio, LiteLLM and OpenRouter each have a field for it); set it when your server's list doesn't.
 
 As with `hooks`, providers are read only from your own `~/.marv/config.json`. A project's `.marv/config.json` can't add one or point one elsewhere. A LiteLLM proxy for a quick start: `litellm --model anthropic/claude-sonnet-5.5 --alias claude-sonnet`, then the `litellm` entry above.
 
@@ -439,13 +440,13 @@ An agent type is a Markdown file, in the same format as Claude Code's agent file
 name: code-reviewer
 description: Reviews a change for bugs and missing tests. Use after implementing a task, before merging it.
 tools: read_file, grep, glob, bash   # optional; Claude Code names (Read, Grep, Edit…) work too
-model: inherit                       # optional; or a model id on the same provider
+model: inherit                       # optional; or a model id on the same provider; haiku, sonnet, opus: see below
 ---
 
 You are a careful code reviewer. Read the diff, then the code around it…
 ```
 
-Put it in `.marv/agents/<name>.md` (this project) or `~/.marv/agents/<name>.md` (all projects); there are also two built-in agents: `general-purpose`, with every tool, and `explore`, which can only read and search (`read_file`, `grep`, `glob`, `web_fetch`, `web_search`; no edits, no `bash`, no mesh tools, even in yolo) and is the one Marv uses for searches. A file with the same name replaces a built-in one, so `.marv/agents/explore.md` with `model: <a cheaper model>` runs searches on that model (built-ins use the session's model). Keep such a replacement read-only: the agent tool tells the model that `explore` only reads and searches, whatever the file gives it. A subagent starts with a fresh conversation that holds only the task it was given, and never gets the `agent`, `memory` or `plan` tools. Only names and descriptions go into the system prompt, so write descriptions that say when to use the agent. A reference like `superpowers:code-reviewer` finds `code-reviewer`, so skills written for Claude Code work unchanged. `/agents` lists what loaded, and why any file didn't.
+Put it in `.marv/agents/<name>.md` (this project) or `~/.marv/agents/<name>.md` (all projects); there are also two built-in agents: `general-purpose`, with every tool, and `explore`, which can only read and search (`read_file`, `grep`, `glob`, `web_fetch`, `web_search`; no edits, no `bash`, no mesh tools, even in yolo) and is the one Marv uses for searches. A file with the same name replaces a built-in one, so `.marv/agents/explore.md` with `model: <a cheaper model>` runs searches on that model (built-ins use the session's model). `model: haiku`, `sonnet` or `opus`, as Claude Code writes them, is the newest model of that family when the session runs on Claude (an Anthropic key, or an `anthropic/…` model on OpenRouter); on any other model, or when the session's model is of that family already, it's the session's model. Keep such a replacement read-only: the agent tool tells the model that `explore` only reads and searches, whatever the file gives it. A subagent starts with a fresh conversation that holds only the task it was given, and never gets the `agent`, `memory` or `plan` tools. Only names and descriptions go into the system prompt, so write descriptions that say when to use the agent. A reference like `superpowers:code-reviewer` finds `code-reviewer`, so skills written for Claude Code work unchanged. `/agents` lists what loaded, and why any file didn't.
 
 ## Output styles
 
@@ -464,7 +465,7 @@ keep-coding-instructions: true
 Answer in one short paragraph. No lists unless asked.
 ```
 
-Put them in `~/.marv/styles/<name>.md` (yours, for every project) or `.marv/styles/<name>.md` (the project's; like its skills, used only once you `/trust` the project). Without `keep-coding-instructions: true`, a style replaces the coding parts of Marv's instructions (who Marv is, how it reads code, how it fixes bugs); the sandbox and safety instructions stay whatever the style.
+Put them in `~/.marv/styles/<name>.md` (yours, for every project) or `.marv/styles/<name>.md` (the project's; like its skills, used only once you `/trust` the project). Without `keep-coding-instructions: true`, a style replaces the coding parts of Marv's instructions (who Marv is, how it reads code, how it fixes bugs). Either way the style wins over Marv's usual tone, length and way of reporting; the sandbox and safety instructions stay whatever the style.
 
 ## Checks
 
@@ -490,7 +491,7 @@ Every turn that changes files gets two snapshots: one just before its first chan
 
 `/undo` takes the newest turn not yet undone and shows each file it changed with its diff: restored, deleted (the turn created it) or recreated (the turn deleted it). Files you edited since the turn ended are marked; they're restored too. Nothing is written before you say yes. Before writing, Marv takes one more snapshot, so an undo can itself be undone by hand (`git checkout <sha> -- file`, the sha from `git log refs/marv/checkpoints/<session>`). `/undo` again goes one more turn back. The conversation isn't rewound: the model is told what was undone at the start of your next message.
 
-What `/undo` can't put back: files git ignores (`.env`, `node_modules/`, build output; they're listed as "not restored"), anything outside the project folder, and anything a command did outside files (a database, a server, a push). Changes you make yourself while a turn runs count as that turn's. A repository's clean filters (git-lfs) run when Marv snapshots, as they do on your `git status`. At a session's first turn, refs older than 14 days beyond the 20 newest sessions are deleted; git's own gc collects their objects later. `/checkpoints off` (config `checkpoints`) turns it all off.
+What `/undo` can't put back: files git ignores (`.env`, `node_modules/`, build output; they're listed as "not restored"), anything outside the project folder, and anything a command did outside files (a database, a server, a push). Changes you make yourself while a turn runs count as that turn's. A repository's clean filters (git-lfs) run when Marv snapshots, as they do on your `git status`. At a session's first turn, refs older than 14 days beyond the 20 newest sessions are deleted; git's own gc collects their objects later. `/checkpoints off` (config `checkpoints`) turns it all off. In your home folder itself (unless it's a git repository) there are no snapshots: Marv would have to copy everything in it.
 
 ## Rewind
 
@@ -726,16 +727,16 @@ Read first: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) (the crates and how t
 ### Releasing
 
 1. Move `CHANGELOG.md`'s entries under the new version (patch for fixes, minor for features or anything breaking while below 1.0), and bump `version` under `[workspace.package]` in `Cargo.toml` to match (a version can only be published once).
-2. Tag and push: `git tag v0.21.0 && git push origin v0.21.0`. The release workflow (`.github/workflows/release.yml`) builds static musl binaries for Linux x86_64 and aarch64 and native ones for macOS arm64 and x86_64, tests the installer and the npm packages against them, and creates the GitHub release with `marv-<target>.tar.gz`, `SHA256SUMS`, `install.sh`, and the npm packages as `.tgz` files. Run it by hand (workflow_dispatch) for a dry run without the release.
+2. Tag and push: `git tag v0.22.0 && git push origin v0.22.0`. The release workflow (`.github/workflows/release.yml`) builds static musl binaries for Linux x86_64 and aarch64 and native ones for macOS arm64 and x86_64, tests the installer and the npm packages against them, and creates the GitHub release with `marv-<target>.tar.gz`, `SHA256SUMS`, `install.sh`, and the npm packages as `.tgz` files. Run it by hand (workflow_dispatch) for a dry run without the release.
 3. Publish the npm packages by hand (npm wants your 2FA), platform packages first, since the launcher names them:
 
 ```sh
-gh release download v0.21.0 -p 'flologixai-marv-*.tgz' -D npm
-npm publish ./npm/flologixai-marv-linux-x64-0.21.0.tgz --access public
-npm publish ./npm/flologixai-marv-linux-arm64-0.21.0.tgz --access public
-npm publish ./npm/flologixai-marv-darwin-arm64-0.21.0.tgz --access public
-npm publish ./npm/flologixai-marv-darwin-x64-0.21.0.tgz --access public
-npm publish ./npm/flologixai-marv-0.21.0.tgz --access public
+gh release download v0.22.0 -p 'flologixai-marv-*.tgz' -D npm
+npm publish ./npm/flologixai-marv-linux-x64-0.22.0.tgz --access public
+npm publish ./npm/flologixai-marv-linux-arm64-0.22.0.tgz --access public
+npm publish ./npm/flologixai-marv-darwin-arm64-0.22.0.tgz --access public
+npm publish ./npm/flologixai-marv-darwin-x64-0.22.0.tgz --access public
+npm publish ./npm/flologixai-marv-0.22.0.tgz --access public
 ```
 
 `packaging/npm/build.sh` builds those packages from the release's tarballs, if you need them again.

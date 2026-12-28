@@ -95,8 +95,6 @@ use tokio_util::sync::CancellationToken;
 
 /// How long the MCP servers get to shut down on the way out.
 const MCP_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
-/// Background processes get SIGTERM, then SIGKILL after 2 s (Marv #51).
-const PROCESSES_STOP_TIMEOUT: Duration = Duration::from_millis(2500);
 /// How long Herdr gets to hear that Marv left the pane.
 const HERDR_RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
 const WORKING: &str = "Marv is working: stop the current turn (Esc) before resuming another session.";
@@ -1481,6 +1479,7 @@ impl Bridge {
         init.log_trajectories = config.trajectories;
         init.worktrees_dir = Some(s.config_dir.join("worktrees").join(project_key(&s.root)));
         init.tool_output_dir = Some(s.config_dir.join(marv_tools::output::TOOL_OUTPUT_DIR));
+        init.model_cache = Some(marv_session::model_cache::ModelCache::new(&s.config_dir));
         init.file_locks_dir = Some(s.config_dir.join(marv_tools::file_lock::LOCK_FOLDER));
         init.checkpoints = config.checkpoints;
         init.checkpoints_dir = Some(s.config_dir.join("checkpoints").join(project_key(&s.root)));
@@ -4064,15 +4063,17 @@ pub async fn run(
     // Where a door's program (gh, herdr) is never taken from: the project and the sandbox's writable folders.
     let door_outside: Vec<PathBuf> =
         std::iter::once(root.clone()).chain(writable.iter().cloned()).chain(added.iter().cloned()).collect();
-    // Whether to offer the github tool (#47): asked of gh once, alongside the rest of startup, since the tool list is
-    // fixed for the session. At most 2 s (gh auth status asks GitHub; offline it falls back to gh's hosts.yml). gh is
+    // Whether to offer the github tool (#47): decided once, alongside the rest of startup, since the tool list is
+    // fixed for the session. gh's yes from the last day answers at once (the first frame waits for this); otherwise gh is
+    // asked, at most 2 s (gh auth status asks GitHub; offline it falls back to gh's hosts.yml). gh is
     // never taken from the project or a sandbox-writable folder (only an absolute PATH entry outside them).
     let github_check = {
         let wanted = marv_tools::github::github_wanted(env.get("MARV_GITHUB").map(String::as_str));
         let pairs: Vec<(String, String)> = env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         let outside = door_outside.clone();
+        let config_dir = config_dir.clone();
         tokio::spawn(async move {
-            wanted && marv_tools::github::github_available(&pairs, &outside, marv_tools::github::AUTH_CHECK).await
+            wanted && marv_tools::github::github_remembered(pairs, &outside, marv_tools::github::AUTH_CHECK, &config_dir).await
         })
     };
     let hidden = marv_sandbox::home::hidden_path_folders(
@@ -4231,14 +4232,14 @@ pub async fn run(
     // No wake-up from here on (the App's flush did this already, unless it failed first), then stop a turn still
     // running: its tools mustn't outlive the UI.
     bridge.close_mesh();
-    bridge.session().interrupt();
-    // Background processes stop with Marv (#51): SIGTERM, then SIGKILL after 2 s; their sandboxes also die with Marv
-    // if it's killed harder (bwrap's --die-with-parent).
-    let _ = tokio::time::timeout(PROCESSES_STOP_TIMEOUT, bridge.session().stop_processes()).await;
+    // Subagents too, which commit what they changed in their worktrees. Background processes stop with Marv (#51):
+    // SIGTERM, then SIGKILL after 2 s; their sandboxes also die with Marv if it's killed harder (bwrap's
+    // --die-with-parent). The user's sessionEnd hooks run.
+    let session = bridge.session();
+    let hurry = quit.signal().is_some();
     // Let servers shut down cleanly, but don't hang on one that won't.
-    {
-        let _ = tokio::time::timeout(MCP_CLOSE_TIMEOUT, tokio::spawn(async move { mcp.close().await })).await;
-    }
+    let servers = tokio::time::timeout(MCP_CLOSE_TIMEOUT, tokio::spawn(async move { mcp.close().await }));
+    let _ = tokio::join!(session.close_on_exit(hurry), servers);
     // Herdr stops showing an agent in this pane; no waiting on a Herdr that doesn't answer.
     if let Some(herdr) = herdr {
         let _ = tokio::time::timeout(HERDR_RELEASE_TIMEOUT, herdr.release()).await;

@@ -49,7 +49,9 @@ mod test_fs;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-pub use backend::{Prepared, PrivateEnv, PrivateInput, SandboxBackend, SandboxCommand, backend, kill_group, wait_exited};
+pub use backend::{
+    Prepared, PrivateEnv, PrivateInput, SandboxBackend, SandboxCommand, backend, kill_group, still_running, wait_exited,
+};
 pub use bwrap::{Bwrap, MESH_SOCKET, SandboxOptions, sandbox_args, sandbox_available};
 pub use fs::{EntryKind, FileKind, FsProbe, RealFs};
 pub use home::home_project;

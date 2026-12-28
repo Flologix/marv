@@ -48,6 +48,12 @@ fn the_oracles_reworded_text_matches_what_marv_rs_sends() {
     assert_eq!(marv_oracle::runner::MARV_RS_BLOCKS, [marv_session::prompt::ACCESS_HEADING]);
     let bash = system_prompt(&PromptInput { tools: vec!["read_file".into(), "bash".into()], ..Default::default() });
     assert!(bash.contains(&format!("\n\n{}\n", marv_session::prompt::ACCESS_HEADING)), "{bash}");
+    // The sections it drops whole, each under the heading marv-rs sends.
+    let edits = system_prompt(&PromptInput { tools: vec!["edit_file".into(), "bash".into()], ..Default::default() });
+    for heading in marv_oracle::runner::MARV_RS_SECTIONS {
+        assert_eq!(edits.matches(&format!("\n\n{heading}\n\n")).count(), 1, "{heading}");
+    }
+    assert!(marv_oracle::runner::MARV_RS_SECTIONS.contains(&"# Working with the user"));
     // #305: `ask_user`, named between plan and agent (the built-in order); #323/#324: `wait` and `notify` taken out
     // before it (the pairs just before the last).
     // #329: `db` is offered only where a connection is configured (none in the oracle's scenarios).
@@ -60,6 +66,22 @@ fn the_oracles_reworded_text_matches_what_marv_rs_sends() {
     // #321: `python`, named after bash.
     let (python_listed, _) = MARV_RS_TEXT[10];
     assert!(python_listed == ", bash, python," && asks.contains(python_listed), "{asks}");
+    // read_file's sentence about images, at the end of its description.
+    let images = MARV_RS_TEXT.iter().find(|(ours, _)| ours.starts_with(" If you can read images")).expect("read_file's pair");
+    let read_file = marv_tools::tool_specs().iter().find(|s| s.name == "read_file").unwrap();
+    assert!(read_file.description.ends_with(images.0) && images.1.is_empty(), "{}", read_file.description);
+    // The sandbox once, the tests by the test tool, and no "commit first": Marv's sentences are back, as recorded.
+    let recorded = include_str!("../../../tests/oracle/scenarios/text-loop/expect/requests.jsonl");
+    for (start, prompt) in [
+        ("Commands run in a sandbox (", &asks),
+        ("run shell commands with bash.", &asks),
+        ("rendered as Markdown", &asks),
+        (" A worktree starts", &agents),
+    ] {
+        let (ours, marvs) = MARV_RS_TEXT.iter().find(|(ours, _)| ours.starts_with(start)).expect(start);
+        assert!(prompt.contains(ours) || cfg!(target_os = "macos"), "MARV_RS_TEXT's \"{start}\" isn't the prompt's:\n{prompt}");
+        assert!(recorded.contains(marvs), "{start}: not Marv's text");
+    }
     // #314: notebook_edit, named after write_file.
     let notebook = MARV_RS_TEXT.iter().find(|(ours, _)| *ours == ", notebook_edit,").expect("notebook_edit's pair");
     assert!(asks.contains(", write_file, notebook_edit, test, bash,") && asks.contains(notebook.0), "{asks}");
@@ -88,6 +110,10 @@ fn the_oracles_reworded_text_matches_what_marv_rs_sends() {
     assert!(asks.contains(send_listed), "MARV_RS_TEXT[n - 6] isn't how the prompt names send_to_agent last:\n{asks}");
     let (cues, nothing) = MARV_RS_TEXT[n - 5];
     assert!(cues == marv_session::prompt::AGENTS_DIVERGENCE && nothing.is_empty() && agents.contains(cues));
+    // A subagent's two sentences.
+    for ours in [marv_session::prompt::SUBAGENT_BATCHING, marv_session::prompt::SUBAGENT_CHECKED] {
+        assert!(MARV_RS_TEXT.contains(&(ours, "")), "MARV_RS_TEXT lacks the subagent's sentence:{ours}");
+    }
     let (sentence, nothing) = MARV_RS_TEXT[n - 4];
     assert!(sentence == marv_tools::agent::DIVERGENCE_SENTENCE && nothing.is_empty());
     assert!(marv_tools::agent::AGENT_DESCRIPTION.contains(sentence));

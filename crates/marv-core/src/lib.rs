@@ -216,7 +216,7 @@ pub enum ProviderEvent {
 /// Why a provider retries a request.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RetryCause {
-    /// The connection dropped or failed, the server answered a temporary error, or the stream broke off.
+    /// The connection dropped or failed, or the stream broke off.
     #[default]
     Dropped,
     /// Marv #88: the stream went silent (no bytes at all) for longer than the idle timeout.
@@ -224,6 +224,17 @@ pub enum RetryCause {
     /// Marv #96: the reply degenerated (whitespace, or one short piece over and over) and was thrown away;
     /// `discarded` is how many bytes of text and reasoning that attempt had streamed.
     Degenerate { discarded: u64 },
+    /// marv-rs: the provider answered 429, too many requests.
+    Throttled,
+    /// marv-rs: the provider answered another temporary error (502, 503, 504; Anthropic's 529).
+    Unavailable { status: u16 },
+}
+
+impl RetryCause {
+    /// Why an HTTP `status` is retried.
+    pub fn of_status(status: u16) -> Self {
+        if status == 429 { Self::Throttled } else { Self::Unavailable { status } }
+    }
 }
 
 /// Whether the model may call tools on a request. `None` is used for the

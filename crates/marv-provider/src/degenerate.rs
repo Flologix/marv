@@ -15,7 +15,8 @@
 //!   (the GLM stream's 7,341) don't hide it. Real prose or code is never 99% whitespace over 16 KB.
 //! - Tool-call arguments aren't looked at: a file being written may well repeat itself.
 //! - The tail is checked once per [`CHECK_EVERY`] new bytes, so a long healthy reply costs next to nothing.
-//! - A text loop that repeats a longer passage is the agent loop's job (`detect_text_repetition`).
+//! - A loop that repeats a longer passage, in the text or the reasoning, is the agent loop's job
+//!   (`detect_text_repetition`, `detect_block_repetition`).
 
 use marv_core::ProviderEvent;
 

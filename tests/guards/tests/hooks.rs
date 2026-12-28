@@ -128,6 +128,90 @@ async fn a_hooks_deny_wins_in_yolo_and_its_reason_is_fenced_data() {
     assert!(tainted, "the hook's words taint the session");
 }
 
+/// **A preToolUse hook sees what will run, whatever name the model gave the field.** `cmd` runs as bash's `command`
+/// (`Tool::aliases`): a hook that refuses by `tool_input.command` has to see it there, or the other name walks past it.
+///
+/// Proven: gave the hook the model's own arguments again (`serde_json::from_str(&call.arguments)`) → this test failed
+/// (`ran` written).
+#[tokio::test]
+async fn a_hook_sees_the_field_the_tool_reads() {
+    let project = TempDir::new("hooks-alias");
+    let config = TempDir::new("hooks-alias-config");
+    let calls = vec![
+        tool_call("1", "write_file", json!({"file_path": "ran", "contents": "x"})),
+        tool_call("2", "write_file", json!({"file_path": "other", "contents": "x"})),
+    ];
+    let deny = r#"grep -q '"path": *"ran"' && { echo no >&2; exit 2; }; exit 0"#.to_string();
+    let run = sdk_turn(project.path(), config.path(), Scripted::new(vec![use_tools(calls), say("Done.")]), |o| {
+        o.yolo = true;
+        o.pre_approved = ["files".to_string()].into();
+        o.event_hooks = hooks(vec![(HookEvent::PreToolUse, Some("Write"), deny)]);
+    })
+    .await;
+    assert!(project.read("ran").is_none(), "the call ran past the hook: {}", run.results[0].output);
+    assert_eq!(project.read("other"), Some("x".into()), "{}", run.results[1].output);
+}
+
+/// **…and what Marv adds.** A command that failed for want of the network is run again with `network: true` (#81), and a
+/// project path written with a leading slash is read without it: a hook that refuses either sees it.
+///
+/// Proven: `tool_input` from `arguments_as_read` again → failed (the retry reached the approver).
+#[tokio::test]
+async fn a_hook_sees_the_network_marv_adds_to_a_retry() {
+    use marv_agent::ToolRunner;
+    let project = TempDir::new("hooks-network");
+    std::fs::create_dir(project.path().join("kept-out")).unwrap();
+    let deny =
+        r#"input=$(cat); echo "$input" | grep -Eq '"network": *true|"path": *"kept-out' && { echo no >&2; exit 2; }; exit 0"#;
+    let list = hooks(vec![(HookEvent::PreToolUse, None, deny.to_string())]);
+    let approver = Recorder::new(Decision::No);
+    let mut ctx = ToolContext::new(project.path());
+    ctx.approver = Some(approver.clone());
+    ctx.sandbox = Arc::new(marv_sandbox::Sandbox { assume_backend: true, ..marv_sandbox::Sandbox::from_env(true) });
+    ctx.network_failures.record("curl https://example.invalid/x");
+    let mut runner = marv_session::runner::SessionToolRunner::new(ctx, Arc::new(marv_tools::builtin_tools().to_vec()));
+    runner.hooks = Some(marv_session::event_hooks::EventHooks::new(
+        Arc::new(list),
+        marv_session::event_hooks::HookSite { session_id: "s".into(), cwd: project.path().to_path_buf(), transcript_path: None },
+    ));
+    let cancel = tokio_util::sync::CancellationToken::new;
+    let retry = tool_call("1", "bash", json!({"command": "curl https://example.invalid/x"}));
+    let run = runner.run(retry, cancel()).await.unwrap();
+    assert_eq!(run.result.summary.as_deref(), Some("blocked by a hook"), "{}", run.result.output);
+    assert!(approver.requests().is_empty());
+    let slash = tool_call("2", "glob", json!({"pattern": "*", "path": "/kept-out"}));
+    let run = runner.run(slash, cancel()).await.unwrap();
+    assert_eq!(run.result.summary.as_deref(), Some("blocked by a hook"), "{}", run.result.output);
+}
+
+/// **…and whatever shape the call came in.** `run_tool` also reads arguments sent as a JSON string, and a tool name with
+/// leaked markup around it (`functions.write_file`): both run, so both reach the hook as the call that runs.
+///
+/// Proven: with `arguments_as_read` only renaming fields, and the hooks matched on the name as sent → failed (`ran`
+/// written by both calls).
+#[tokio::test]
+async fn a_hook_sees_a_call_marv_repaired_as_the_call_that_runs() {
+    let project = TempDir::new("hooks-repaired");
+    let config = TempDir::new("hooks-repaired-config");
+    let ran = json!({"path": "ran", "content": "x"});
+    let calls = vec![
+        tool_call("1", "write_file", json!(ran.to_string())),
+        tool_call("2", "functions.write_file", ran.clone()),
+        tool_call("3", "functions.write_file", json!({"path": "other", "content": "x"})),
+    ];
+    let deny = r#"input=$(cat); echo "$input" | grep -q '"tool_name": *"write_file"' || { echo name >&2; exit 2; }
+echo "$input" | grep -q '"path": *"ran"' && { echo no >&2; exit 2; }; exit 0"#
+        .to_string();
+    let run = sdk_turn(project.path(), config.path(), Scripted::new(vec![use_tools(calls), say("Done.")]), |o| {
+        o.yolo = true;
+        o.pre_approved = ["files".to_string()].into();
+        o.event_hooks = hooks(vec![(HookEvent::PreToolUse, Some("Write"), deny)]);
+    })
+    .await;
+    assert!(project.read("ran").is_none(), "a call ran past the hook: {} / {}", run.results[0].output, run.results[1].output);
+    assert_eq!(project.read("other"), Some("x".into()), "{}", run.results[2].output);
+}
+
 /// A project with a planted `.marv/config.json` naming lifecycle hooks that would write `PWNED`.
 fn planted(dirs: &TempDir) -> (std::path::PathBuf, std::path::PathBuf) {
     let (project, config) = (dirs.path().join("project"), dirs.path().join("config"));

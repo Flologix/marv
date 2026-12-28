@@ -73,11 +73,12 @@ pub trait SessionMaker: Send + Sync {
         cwd: PathBuf,
         mcp_servers: Vec<(String, Value)>,
         approver: Arc<dyn Approver>,
+        on_notice: marv_session::session::Warn,
     ) -> Result<MarvSession, String>;
 }
 
 /// `marv acp`: serves the editor on stdin/stdout until it closes stdin. Returns the exit code.
-pub async fn run() -> i32 {
+pub async fn run(quit: crate::signals::Quit) -> i32 {
     let (input, output) = match protocol_stdio() {
         Ok(io) => io,
         Err(e) => {
@@ -85,7 +86,7 @@ pub async fn run() -> i32 {
             return 1;
         }
     };
-    serve(input, output, Arc::new(ConfigMaker)).await;
+    serve(input, output, Arc::new(ConfigMaker), quit).await;
     0
 }
 
@@ -150,11 +151,12 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Serves one editor on `input`/`output` until `input` ends; then closes every session.
+/// Serves one editor on `input`/`output` until `input` ends or a signal says to quit; then closes every session.
 pub async fn serve(
     input: impl AsyncRead + Unpin + Send + 'static,
     output: impl AsyncWrite + Unpin + Send + 'static,
     maker: Arc<dyn SessionMaker>,
+    quit: crate::signals::Quit,
 ) {
     let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
     let writer = tokio::spawn(async move {
@@ -173,7 +175,12 @@ pub async fn serve(
         maker,
     });
     let mut lines = BufReader::new(input).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    loop {
+        let line = tokio::select! {
+            line = lines.next_line() => line,
+            () = quit.arrived() => break,
+        };
+        let Ok(Some(line)) = line else { break };
         if line.trim().is_empty() {
             continue;
         }
@@ -202,10 +209,8 @@ pub async fn serve(
     // The editor went away: questions waiting on it are answered no (their senders drop), sessions close.
     lock(&server.pending).clear();
     let sessions: Vec<Arc<AcpSession>> = lock(&server.sessions).drain().map(|(_, s)| s).collect();
-    for s in sessions {
-        s.session.interrupt();
-        let _ = tokio::time::timeout(Duration::from_secs(2), s.session.close()).await;
-    }
+    let hurry = quit.signal().is_some();
+    futures::future::join_all(sessions.iter().map(|s| s.session.close_on_exit(hurry))).await;
     drop(server);
     let _ = writer.await;
 }
@@ -288,7 +293,14 @@ impl Server {
             asks: AtomicU64::new(0),
         });
         let approver = Arc::new(AcpApprover(link.clone()));
-        let session = self.maker.make(cwd, servers, approver).await.map_err(|e| rpc_error(code::INTERNAL_ERROR, e))?;
+        // Between turns (a background subagent finished): a message of its own, as the TUI shows it.
+        let told = link.clone();
+        let on_notice = Arc::new(move |text: String| {
+            if let (Some(server), Some(id)) = (told.server.upgrade(), told.session_id.get()) {
+                server.update(id, message_chunk(&format!("\n\n{text}\n\n")));
+            }
+        });
+        let session = self.maker.make(cwd, servers, approver, on_notice).await.map_err(|e| rpc_error(code::INTERNAL_ERROR, e))?;
         let id = session.id();
         let _ = link.session_id.set(id.clone());
         lock(&self.sessions).insert(id.clone(), Arc::new(AcpSession { session, link }));
@@ -580,7 +592,7 @@ fn updates_for(event: &SessionEvent, link: &Link) -> Vec<Value> {
                 vec![json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": text}})]
             }
             LoopEvent::ToolStart { call, label } => {
-                let arguments: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+                let arguments: Value = marv_tools::arguments_as_read(call, marv_tools::builtin_tools()).unwrap_or(Value::Null);
                 let locations: Vec<Value> =
                     call_path(&arguments, root).map(|p| json!({"path": p.display().to_string()})).into_iter().collect();
                 let update = json!({
@@ -602,7 +614,7 @@ fn updates_for(event: &SessionEvent, link: &Link) -> Vec<Value> {
                     let at = open.iter().position(|c| c.id == call.id);
                     at.map(|i| open.remove(i).arguments)
                 }
-                .unwrap_or_else(|| serde_json::from_str(&call.arguments).unwrap_or(Value::Null));
+                .unwrap_or_else(|| marv_tools::arguments_as_read(call, marv_tools::builtin_tools()).unwrap_or(Value::Null));
                 let display = run.display.as_ref().and_then(|d| d.downcast_ref::<marv_session::ToolDisplay>());
                 let failed = run.result.is_error || run.declined || run.approval == marv_agent::ApprovalRecord::Declined;
                 let diff = display.and_then(|d| d.diff.as_ref()).zip(call_path(&arguments, root));
@@ -772,91 +784,23 @@ impl SessionMaker for ConfigMaker {
         cwd: PathBuf,
         mcp_servers: Vec<(String, Value)>,
         approver: Arc<dyn Approver>,
+        on_notice: marv_session::session::Warn,
     ) -> Result<MarvSession, String> {
-        use marv_session::config::{ConfigStore, Env, default_config_dir, migrate_legacy_config, resolve_config};
-        use marv_session::sdk::Store;
-        // The real environment only (docs/SECURITY.md): never a project's .env.
-        let env: Env = std::env::vars().collect();
-        let home = marv_session::paths::home_dir();
-        let config_dir = default_config_dir(&env, &home);
-        if !env.contains_key("MARV_CONFIG_DIR") {
-            let _ = migrate_legacy_config(&home);
-        }
-        let file = ConfigStore::new(&config_dir)
-            .load()
-            .map_err(|e| format!("{e}\n\nFix the file, or delete it and run marv to set up again."))?;
-        if file.is_none() {
+        use crate::session_setup::{Attended, builder, load, to_stderr};
+        let loaded = load(&[])?;
+        if loaded.file.is_none() {
             return Err("Marv isn't set up yet: run marv in a terminal once to pick a provider and model.".into());
         }
-        let config = resolve_config(file.as_ref(), &env);
-        let provider = crate::headless::provider_option(&config)?;
-        let root = std::fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
-        // The config's pre-approved scopes (#98) seed "always", as in the TUI; one that isn't a scope is told on stderr.
-        let seeds: Vec<String> = config
-            .approve
-            .iter()
-            .filter(|name| match marv_session::approvals::parse_approvals(std::slice::from_ref(name)) {
-                Ok(_) => true,
-                Err(problem) => {
-                    eprintln!("marv acp: {problem}");
-                    false
-                }
-            })
-            .cloned()
-            .collect();
-        let (writable, problems) = marv_sandbox::resolve_writable(
-            &config.writable,
-            &home,
-            &root,
-            &marv_sandbox::runtime_paths(&marv_sandbox::runtime_env()),
-            Some(&config_dir),
-        );
-        for problem in problems {
-            eprintln!("marv acp: {problem}");
+        // A person answers in the editor, as at the TUI (#52, #47).
+        let setup = builder(&loaded, &cwd, Vec::new(), Attended::Yes).await?;
+        let warn = to_stderr("marv acp");
+        for problem in setup.problems {
+            warn(problem);
         }
-        let door_outside: Vec<PathBuf> = std::iter::once(root.clone()).chain(writable.iter().cloned()).collect();
-        let github = marv_tools::github::github_wanted(env.get("MARV_GITHUB").map(String::as_str)) && {
-            let pairs: Vec<(String, String)> = env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-            marv_tools::github::github_available(&pairs, &door_outside, marv_tools::github::AUTH_CHECK).await
-        };
-        let user_config = ConfigStore::new(&config_dir).path;
-        let mut builder = marv_session::SessionBuilder::new(root.clone(), provider)
-            .sources(&[marv_session::sources::Source::User, marv_session::sources::Source::Project])
-            .max_steps(config.max_steps)
-            // At home or above, yolo is off (as in the TUI): every change asks.
-            .yolo(config.yolo && marv_session::sdk::no_yolo_reason(&root, &home).is_none())
-            .persist(Store::Default)
-            .trajectories(if config.trajectories { Store::Default } else { Store::Off })
-            .pre_approve(&seeds)
-            .writable(writable)
-            .approve(approver);
-        let o = &mut builder.options;
-        o.mcp_servers = mcp_servers;
-        // A person answers each one in the editor, as at the TUI (#52, #47).
-        (o.host_commands, o.github, o.github_known) = (true, github, Some(github));
-        (o.sandbox, o.thinking, o.diagnostics, o.checks, o.mcp_tools) =
-            (config.sandbox, config.thinking, config.diagnostics, config.checks, config.mcp_tools);
-        o.config_dir = Some(config_dir);
-        o.compact_tokens = config.compact_tokens;
-        (o.compaction, o.compact_tail_tokens) = (config.compaction, config.compact_tail_tokens);
-        // #289: a person is waiting for the answer, as in the TUI.
-        o.answer_checkpoint = config.answer_checkpoint.unwrap_or(marv_agent::agent::DEFAULT_ANSWER_CHECKPOINT);
-        o.reasoning_effort = config.reasoning_effort;
-        o.style = config.style.clone();
-        o.image_model = config.image_model.clone();
-        o.images = config.images;
-        o.formatter = config.formatter;
-        o.checkpoints = config.checkpoints;
-        o.tainted_at_start = marv_session::config::tainted_at_start(&env);
-        o.notify = config.notify.clone().map(|settings| marv_session::notify::Notifier::new(settings, false));
-        // Hooks from the user's own config file only (#108, #304); a project's naming some is told, never run.
-        let refused;
-        (o.hooks, refused) = marv_session::hooks::session_start_hooks(&root, &user_config, file.as_ref());
-        o.event_hooks = marv_session::hooks::event_hooks(&user_config, file.as_ref());
-        if let Some(refused) = refused {
-            eprintln!("marv acp: {refused}");
-        }
-        o.on_warning = Some(Arc::new(|text: String| eprintln!("marv acp: {}", marv_core::printable(&text))));
+        let mut builder = setup.builder.approve(approver);
+        builder.options.mcp_servers = mcp_servers;
+        builder.options.on_warning = Some(warn);
+        builder.options.on_notice = Some(on_notice);
         // `ask` stays unset: ACP has no way to show a question, so ask_user tells the model to ask in its reply.
         let session = builder.build().await.map_err(|e| e.to_string())?;
         session.run_start_hooks();

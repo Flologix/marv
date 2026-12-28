@@ -111,6 +111,8 @@ pub fn is_read_only_command(command: &str) -> bool {
                 // Wrappers that run another command: only their reading forms.
                 "env" => words.all(|w| w.starts_with('-') || is_assignment(w)),
                 "command" => words.next().is_some_and(|w| w == "-v" || w == "-V"),
+                // `sed -n '1,80p' file` is how a command reads part of a file; without -n it may be an edit script.
+                "sed" => part.contains(" -n") && !part.contains(" -i") && !part.contains("--in-place"),
                 "sort" => !part.contains(" -o") && !part.contains("--output"),
                 _ => READERS.contains(&head),
             }
@@ -274,6 +276,7 @@ mod tests {
             "git status",
             "git log -3",
             "find . -name '*.rs'",
+            "sed -n '1,80p' src/a.rs",
             "env",
             "env | grep PATH",
             "command -v tokei",
@@ -286,6 +289,8 @@ mod tests {
             "echo x > file",
             "git checkout main",
             "find . -delete",
+            "sed -i s/a/b/ x",
+            "sed -n -i '1,3p' x",
             "ls && rm -rf build",
             "pip install -r requirements.txt",
             "env CI=1 npm install",

@@ -46,15 +46,15 @@ pub fn random_hex() -> String {
 }
 
 /// Writes `content` to `path` privately and atomically. Writes to one path from this process are queued.
-pub async fn write_private(path: &Path, content: &str) -> std::io::Result<()> {
-    write_queued(path, content, None).await
+pub async fn write_private(path: &Path, content: impl Into<String>) -> std::io::Result<()> {
+    write_queued(path, content.into(), None).await
 }
 
 /// [`write_private`], creating folders only below `anchor`, which must exist (it is never created): a write that
 /// lands after its folder was removed (a session's last save, after a test removed its temp folder) fails instead of
 /// making the folders again. Each folder below it is made one level at a time, never recursively.
-pub async fn write_private_under(anchor: &Path, path: &Path, content: &str) -> std::io::Result<()> {
-    write_queued(path, content, Some(anchor)).await
+pub async fn write_private_under(anchor: &Path, path: &Path, content: impl Into<String>) -> std::io::Result<()> {
+    write_queued(path, content.into(), Some(anchor)).await
 }
 
 /// [`write_private`] for code that isn't async (the config file): not queued, so the last of two at once wins.
@@ -62,12 +62,11 @@ pub fn write_private_now(path: &Path, content: &str) -> std::io::Result<()> {
     write(path, content, None)
 }
 
-async fn write_queued(path: &Path, content: &str, anchor: Option<&Path>) -> std::io::Result<()> {
+async fn write_queued(path: &Path, content: String, anchor: Option<&Path>) -> std::io::Result<()> {
     let lock = QUEUES.lock().unwrap_or_else(|e| e.into_inner()).entry(path.to_path_buf()).or_default().clone();
     let result = {
         let _held = lock.lock().await;
         let path = path.to_path_buf();
-        let content = content.to_string();
         let anchor = anchor.map(Path::to_path_buf);
         tokio::task::spawn_blocking(move || write(&path, &content, anchor.as_deref())).await.map_err(std::io::Error::other)?
     };

@@ -310,3 +310,45 @@ fn a_project_config_cant_define_secrets() {
     assert!(run.sent.contains("There's no one to give secrets here"), "{}\n{}", run.sent, run.stderr);
     assert!(run.sent.contains("MARV_SECRET_FLY_TOKEN") && !run.sent.contains(FLY), "{}", run.sent);
 }
+
+/// **A timeout's list of what still ran holds no secret, not even part of one.** The shell expands
+/// `$MARV_SECRET_<NAME>` into a program's arguments, which `/proc` shows; the list cuts each command line at 100
+/// characters, and here the cut falls inside the value, which the redaction of the finished result wouldn't recognise.
+///
+/// Proven: dropped `redact_running` from bash's sandboxed run → failed (the result held the token's start).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_timeouts_still_running_list_holds_no_part_of_a_secret() {
+    let root = TempDir::new("user-secrets-timeout");
+    for sandbox in sandboxes() {
+        let ctx =
+            ToolContext { sandbox, approver: Some(Recorder::new(Decision::Yes)), ..with_fly(ToolContext::new(root.path())) };
+        let pad = "x".repeat(60);
+        let command = format!("bash -c 'sleep 30; :' {pad} \"$MARV_SECRET_FLY_TOKEN\"");
+        let out = run_tool(&call("bash", json!({"command": command, "timeout": 1})), &ctx, builtin_tools()).await;
+        let output = out.result.output;
+        assert!(output.contains("still running when the time ran out") && output.contains("- bash -c sleep 30"), "{output}");
+        assert!(!output.contains(&FLY[..6]), "{output}");
+    }
+}
+
+/// …nor a secret with two spaces in a row (a passphrase): the list shows a command line with its spaces and line breaks
+/// made one space, and done before the redaction, the value isn't the one Marv knows any more.
+///
+/// Proven: collapsed the spaces in `marv_sandbox::still_running` again → failed (the passphrase shown).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_timeouts_still_running_list_holds_no_secret_with_wide_spaces() {
+    let root = TempDir::new("user-secrets-timeout-spaces");
+    for sandbox in sandboxes() {
+        let store = SecretStore::default();
+        store.insert("PASSPHRASE", "correct  horse  battery").unwrap();
+        let approver = Some(Recorder::new(Decision::Yes) as Arc<dyn marv_tools::Approver>);
+        let ctx = ToolContext { sandbox, approver, user_secrets: Arc::new(store), ..ToolContext::new(root.path()) };
+        let command = "bash -c 'sleep 30; :' x \"$MARV_SECRET_PASSPHRASE\"";
+        let out = run_tool(&call("bash", json!({"command": command, "timeout": 1})), &ctx, builtin_tools()).await;
+        let output = out.result.output;
+        assert!(output.contains("- bash -c sleep 30"), "{output}");
+        assert!(!output.contains("battery"), "{output}");
+    }
+}

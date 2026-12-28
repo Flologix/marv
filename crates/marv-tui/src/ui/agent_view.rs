@@ -152,7 +152,7 @@ impl AgentLog {
             }
             UiEvent::ToolLoop { continued } => self.system(
                 if *continued {
-                    "✻ The same tool call kept getting the same result: answered with a note instead."
+                    "✻ The same tool call kept getting the same result: Marv told it so."
                 } else {
                     "Stopped: still repeating the same tool call."
                 },

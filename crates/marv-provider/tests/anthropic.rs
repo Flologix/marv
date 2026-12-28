@@ -177,7 +177,8 @@ async fn overloaded_529_is_retried_honouring_retry_after() {
     let started = std::time::Instant::now();
     let events = collect(&provider, &hi()).await;
     assert_eq!(server.count("/v1/messages"), marv_provider::retry::MAX_ATTEMPTS as usize);
-    assert!(events.iter().any(|e| matches!(e, ProviderEvent::Retry { .. })));
+    let overloaded = "Anthropic: the provider is unavailable (529), retrying (1/2)…";
+    assert!(events.iter().any(|e| matches!(e, ProviderEvent::Retry { message, .. } if message == overloaded)), "{events:?}");
     assert!(error(&events).unwrap().contains("overloaded"), "{events:?}");
     assert!(started.elapsed() < std::time::Duration::from_secs(5), "retry-after scaled by the test timing");
 

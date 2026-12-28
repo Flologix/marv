@@ -33,6 +33,7 @@ mod plan;
 mod plugin_cmd;
 mod schedule_cmd;
 mod serve;
+mod session_setup;
 mod signals;
 mod tui;
 mod update;
@@ -193,7 +194,7 @@ async fn run_mode(cli: Cli, mode: Mode, quit: signals::Quit) -> i32 {
             }
         },
         Mode::MeshLs => mesh_cmd::ls().await,
-        Mode::Acp => acp::run().await,
+        Mode::Acp => acp::run(quit).await,
         Mode::Server(options) => serve::run(options, quit).await,
         Mode::Update { check } => update::run(check).await,
         Mode::Login { email } => plan::run_login(email).await,

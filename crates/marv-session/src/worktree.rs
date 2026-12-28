@@ -15,9 +15,16 @@
 //! dir (never `git worktree prune`, which would drop the user's other worktrees) and keeps the branch (deleted if it
 //! has no commits). Commits are unsigned: a pinentry prompt can't show in the TUI and would block every subagent.
 //!
+//! marv-rs: a Marv that's killed can't do any of that, and the changes stayed behind, uncommitted, with nobody told. So
+//! while a subagent works, a [`record`] lies beside its folder, locked; the next session in the project finishes the
+//! ones nobody holds ([`recover`]).
+//!
 //! Known limits: split-index and reftable repositories fail safe (git errors, the folder is kept).
 
 use std::collections::HashSet;
+use std::fs::File;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use marv_tools::ToolError;
@@ -90,19 +97,30 @@ async fn git(cwd: &Path, args: &[&str], pinned: &[(String, String)]) -> (bool, S
 /// through that folder's `commondir` file even when `GIT_COMMON_DIR` is set, follows its HEAD, and, in a repository
 /// with per-worktree config, reads its `config.worktree`, where a filter could run a program. The sandbox shows that
 /// folder read-only; this is the second layer.
-async fn commit_git_dir(wt: &Worktree) -> std::io::Result<PathBuf> {
-    let dir = std::env::temp_dir().join(format!("marv-commit-{}", marv_fs::random_hex()));
-    tokio::fs::create_dir(&dir).await?;
-    let filled = async {
-        tokio::fs::write(dir.join("HEAD"), format!("ref: refs/heads/{}\n", wt.branch)).await?;
-        tokio::fs::write(dir.join("commondir"), format!("{}\n", wt.git_dir.display())).await?;
-        tokio::fs::copy(wt.admin_dir.join("index"), dir.join("index")).await
-    };
-    if let Err(err) = filled.await {
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-        return Err(err);
+async fn commit_git_dir(wt: &Worktree) -> std::io::Result<CommitGitDir> {
+    let made = CommitGitDir(std::env::temp_dir().join(format!("marv-commit-{}", marv_fs::random_hex())));
+    let dir = &made.0;
+    std::fs::create_dir(dir)?;
+    tokio::fs::write(dir.join("HEAD"), format!("ref: refs/heads/{}\n", wt.branch)).await?;
+    tokio::fs::write(dir.join("commondir"), format!("{}\n", wt.git_dir.display())).await?;
+    let index = wt.admin_dir.join("index");
+    tokio::fs::copy(&index, dir.join("index")).await?;
+    // The copy keeps the index's own time, as the checkpoint store's does: git compares whole seconds, and reads a
+    // file again only when it's no older than the index. With a newer copy, a same-size change in the second of the
+    // checkout looked unchanged and wasn't committed.
+    let modified = tokio::fs::metadata(&index).await?.modified()?;
+    File::options().write(true).open(dir.join("index"))?.set_modified(modified)?;
+    Ok(made)
+}
+
+/// [`commit_git_dir`]'s folder, removed when dropped: also when closing cuts a recovery short, which left it in the temp
+/// folder. A few small files, so not worth a thread.
+struct CommitGitDir(PathBuf);
+
+impl Drop for CommitGitDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
-    Ok(dir)
 }
 
 /// Another git repository inside the worktree (e.g. in a submodule's folder): when git looks into it, it uses that
@@ -191,6 +209,76 @@ pub async fn create_worktree(root: &Path, base_dir: &Path, description: &str) ->
     Ok(Worktree { dir, branch, base: repo.base, repo: root.to_path_buf(), git_dir, admin_dir, prefix: repo.prefix, work_dir })
 }
 
+/// What [`recover`] can't work out from the project and the folder's name.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Record {
+    base: String,
+    description: String,
+}
+
+/// `<worktree>.json`, beside the folder: outside what its subagent's sandbox can write.
+fn record_file(dir: &Path) -> PathBuf {
+    dir.with_extension("json")
+}
+
+/// Says that a subagent works in `wt`, for as long as the returned file is open: its lock goes with the process, however
+/// that ends. [`finish_worktree`] removes it.
+pub fn record(wt: &Worktree, description: &str) -> std::io::Result<File> {
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(record_file(&wt.dir))?;
+    file.try_lock()?;
+    let record = Record { base: wt.base.clone(), description: description.into() };
+    file.write_all(serde_json::to_string(&record)?.as_bytes())?;
+    Ok(file)
+}
+
+/// Finishes the worktrees in `base_dir` whose Marv is gone ([`finish_worktree`], as interrupted). `tell` gets a line for
+/// each that had changes, as soon as it's done: this may be stopped before the next. `root`: the project, whose repository
+/// they're of.
+///
+/// A record is only trusted for the commit's message and where the branch started: the branch is the folder's name, and
+/// git's folders come from the project itself (never from the worktree's `.git`, which its subagent could write).
+pub async fn recover(root: &Path, base_dir: &Path, tell: &(dyn Fn(String) + Send + Sync)) {
+    let Ok(entries) = std::fs::read_dir(base_dir) else { return };
+    for file in entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "json")) {
+        let opened = std::fs::OpenOptions::new().read(true).custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits()).open(&file);
+        let Ok(held) = opened else { continue };
+        if held.try_lock().is_err() {
+            continue; // its subagent is at work
+        }
+        let dir = file.with_extension("");
+        let name = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let Ok(record) = serde_json::from_reader::<_, Record>(&held) else { continue };
+        if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            || record.base.is_empty()
+            || !record.base.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            continue;
+        }
+        if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            let _ = std::fs::remove_file(&file);
+            continue;
+        }
+        let (ok, common) = git(root, &["rev-parse", "--git-common-dir"], &[]).await;
+        let Some(git_dir) = ok.then(|| root.join(common)).and_then(|dir| dir.canonicalize().ok()) else { return };
+        let wt = Worktree {
+            branch: format!("marv/{name}"),
+            base: record.base,
+            repo: root.to_path_buf(),
+            admin_dir: git_dir.join("worktrees").join(&name),
+            git_dir,
+            prefix: String::new(),
+            work_dir: dir.clone(),
+            dir,
+        };
+        let line = finish_worktree(&wt, &record.description, true).await;
+        if !line.starts_with("No changes") {
+            // The model wrote the description.
+            let what = marv_core::printable(&record.description);
+            tell(format!("Marv ended while a subagent was working ({what}). {line}"));
+        }
+    }
+}
+
 /// Commits everything in the worktree to its branch, unless it holds another repository ([`nested_repo`]). Returns
 /// why it couldn't, or `None`.
 async fn commit_changes(wt: &Worktree, message: &str) -> Option<String> {
@@ -198,9 +286,7 @@ async fn commit_changes(wt: &Worktree, message: &str) -> Option<String> {
         Ok(dir) => dir,
         Err(err) => return Some(format!("couldn't read the worktree's index ({err}).")),
     };
-    let problem = commit_with(wt, &git_dir, message).await;
-    let _ = tokio::fs::remove_dir_all(&git_dir).await;
-    problem
+    commit_with(wt, &git_dir.0, message).await
 }
 
 async fn commit_with(wt: &Worktree, git_dir: &Path, message: &str) -> Option<String> {
@@ -230,11 +316,15 @@ async fn commit_with(wt: &Worktree, git_dir: &Path, message: &str) -> Option<Str
     if !ok {
         return Some(format!("couldn't stage the changes ({out})."));
     }
-    // Unsigned, even if the repository signs commits: the full-screen UI can't host a pinentry prompt, and every
-    // parallel subagent would wait on it. The parent's merge can sign.
-    let (ok, out) = git(&wt.dir, &["-c", "commit.gpgSign=false", "commit", "-q", "-m", message], &pinned).await;
-    if !ok {
-        return Some(format!("couldn't commit the changes ({out})."));
+    // Already on the branch when Marv ended after the commit: the worktree's index, from before it, says "changed".
+    let (committed, _) = run(&["diff-index", "--cached", "--quiet", "HEAD", "--"]).await;
+    if !committed {
+        // Unsigned, even if the repository signs commits: the full-screen UI can't host a pinentry prompt, and every
+        // parallel subagent would wait on it. The parent's merge can sign.
+        let (ok, out) = git(&wt.dir, &["-c", "commit.gpgSign=false", "commit", "-q", "-m", message], &pinned).await;
+        if !ok {
+            return Some(format!("couldn't commit the changes ({out})."));
+        }
     }
     if !run(&["status", "--porcelain"]).await.1.is_empty() {
         return Some("some changes couldn't be committed.".into());
@@ -256,7 +346,10 @@ async fn remove(path: &Path) -> bool {
 pub async fn finish_worktree(wt: &Worktree, description: &str, interrupted: bool) -> String {
     let keep = |why: String| format!("Branch {}: {why} The changes are still in {}.", wt.branch, wt.dir.display());
     let message = format!("marv: {description}{}", if interrupted { " (interrupted)" } else { "" });
-    if let Some(problem) = commit_changes(wt, &message).await {
+    let problem = commit_changes(wt, &message).await;
+    // Before the folder goes: with it half removed, `recover` would commit the removal.
+    let _ = tokio::fs::remove_file(record_file(&wt.dir)).await;
+    if let Some(problem) = problem {
         return keep(problem);
     }
     let range = format!("{}..{}", wt.base, wt.branch);
@@ -464,6 +557,23 @@ pub(crate) mod tests {
         assert!(!pwned.exists());
     }
 
+    // Leaving Marv waits only so long: it could end after the commit, before the record went. The next session then had
+    // nothing to commit, said the changes couldn't be, and left the folder behind for good.
+    #[tokio::test]
+    async fn a_worktree_whose_marv_ended_right_after_the_commit_is_finished_not_failed() {
+        let (repo, trees) = setup();
+        let wt = create_worktree(&repo.0, &trees.0, "Late").await.unwrap();
+        record(&wt, "Late").unwrap().unlock().unwrap();
+        write(wt.dir.join("b.txt"), "bee\n");
+        assert_eq!(commit_changes(&wt, "marv: Late (interrupted)").await, None);
+        let said = std::sync::Mutex::new(String::new());
+        recover(&repo.0, &trees.0, &|line| said.lock().unwrap().push_str(&line)).await;
+        let said = said.into_inner().unwrap();
+        assert!(said.contains("1 commit on"), "{said}");
+        assert!(!wt.dir.exists());
+        assert_eq!(sh_git(&repo.0, &["show", &format!("{}:b.txt", wt.branch)]), "bee");
+    }
+
     #[tokio::test]
     async fn a_nested_repository_isnt_committed_automatically() {
         let (repo, trees) = setup();
@@ -599,6 +709,50 @@ pub(crate) mod tests {
         assert!(finish_worktree(&wt, "Ignored", false).await.contains("1 commit"));
         assert_eq!(sh_git(&repo.0, &["show", &format!("{}:keep.env", wt.branch)]), "secret=1");
         assert_eq!(sh_git(&repo.0, &["show", &format!("{}:a.txt", wt.branch)]), "two");
+    }
+
+    #[tokio::test]
+    async fn a_same_size_change_in_the_second_of_the_checkout_is_committed() {
+        let (repo, trees) = setup();
+        sh_git(&repo.0, &["config", "core.trustctime", "false"]);
+        let wt = create_worktree(&repo.0, &trees.0, "Racy").await.unwrap();
+        let file = wt.dir.join("a.txt");
+        // The checkout, the change and the index in one second, and the commit in a later one.
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+        let at_checkout = |path: &Path| File::options().write(true).open(path).unwrap().set_modified(then).unwrap();
+        at_checkout(&file);
+        sh_git(&wt.dir, &["update-index", "--refresh"]);
+        write(file.clone(), "two\n");
+        at_checkout(&file);
+        at_checkout(&wt.admin_dir.join("index"));
+        assert!(finish_worktree(&wt, "Racy", false).await.contains("1 commit"));
+        assert_eq!(sh_git(&repo.0, &["show", &format!("{}:a.txt", wt.branch)]), "two");
+    }
+
+    #[tokio::test]
+    async fn a_commit_cut_short_leaves_no_folder_in_the_temp_folder() {
+        let (repo, trees) = setup();
+        let wt = create_worktree(&repo.0, &trees.0, "Cut").await.unwrap();
+        // git opens it and waits for a writer that never comes.
+        assert!(std::process::Command::new("mkfifo").arg(wt.dir.join(".gitignore")).status().unwrap().success());
+        let ours = || {
+            let made = std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().map(|e| e.path());
+            made.filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("marv-commit-")))
+                .filter(|p| std::fs::read_to_string(p.join("commondir")).is_ok_and(|to| Path::new(to.trim()) == wt.git_dir))
+                .count()
+        };
+        {
+            let mut commit = std::pin::pin!(finish_worktree(&wt, "Cut", false));
+            for _ in 0..400 {
+                let soon = std::time::Duration::from_millis(10);
+                assert!(tokio::time::timeout(soon, &mut commit).await.is_err(), "it ended");
+                if ours() == 1 {
+                    break;
+                }
+            }
+            assert_eq!(ours(), 1);
+        }
+        assert_eq!(ours(), 0);
     }
 
     #[tokio::test]
