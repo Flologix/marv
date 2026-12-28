@@ -333,14 +333,14 @@ mod tests {
     async fn a_slow_holder_keeps_its_lock_fresh_so_it_isnt_taken_over_as_stale() {
         let tmp = dir();
         let path = tmp.path().join("f.json");
-        let options = LockOptions::stale(Duration::from_millis(120));
+        let options = LockOptions::stale(Duration::from_millis(900));
         let order = Arc::new(Mutex::new(Vec::new()));
         let slow = {
             let (path, order) = (path.clone(), order.clone());
             tokio::spawn(async move {
                 with_file_lock(&path, options, || async {
                     order.lock().unwrap().push("slow in");
-                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
                     order.lock().unwrap().push("slow out");
                 })
                 .await
@@ -441,20 +441,23 @@ mod tests {
 
     #[test]
     fn several_processes_with_crashed_holders_never_hold_at_once() {
+        // The crashed holders' locks are a minute old, so they're taken over at once whatever `stale` is. It's how long a
+        // live process may be stopped before it looks dead: at 150 ms (Marv's) a busy CI Mac did that to one.
         let tmp = dir();
         let path = tmp.path().join("f.json");
         let children: Vec<_> = (0..4)
             .map(|_| {
                 std::process::Command::new(std::env::current_exe().unwrap())
                     .args(["file_lock::tests::file_lock_contender_child", "--exact", "--ignored", "--quiet"])
-                    .env(CONTENDER, format!("{} 16 150", path.display()))
-                    .stdout(std::process::Stdio::null())
+                    .env(CONTENDER, format!("{} 16 2000", path.display()))
+                    .stdout(std::process::Stdio::piped())
                     .spawn()
                     .unwrap()
             })
             .collect();
-        for mut child in children {
-            assert!(child.wait().unwrap().success());
+        for child in children {
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
         }
         assert!(!with_suffix(&path, ".holder").exists());
         assert!(!with_suffix(&path, ".lock.takeover").exists());
