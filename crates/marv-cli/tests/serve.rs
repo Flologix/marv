@@ -31,7 +31,17 @@ impl Dirs {
 
 impl Drop for Dirs {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        // A git the killed server had started (the checkpoints' first gc) goes on for a moment, and made its folders again
+        // after they were removed: gone when they stay gone.
+        let mut gone = 0;
+        for _ in 0..100 {
+            let _ = std::fs::remove_dir_all(&self.0);
+            std::thread::sleep(Duration::from_millis(20));
+            gone = if self.0.exists() { 0 } else { gone + 1 };
+            if gone == 5 {
+                break;
+            }
+        }
     }
 }
 

@@ -160,9 +160,9 @@ async fn a_hook_sees_the_field_the_tool_reads() {
 async fn a_hook_sees_the_network_marv_adds_to_a_retry() {
     use marv_agent::ToolRunner;
     let project = TempDir::new("hooks-network");
-    std::fs::create_dir(project.path().join("private")).unwrap();
+    std::fs::create_dir(project.path().join("kept-out")).unwrap();
     let deny =
-        r#"input=$(cat); echo "$input" | grep -Eq '"network": *true|"path": *"private' && { echo no >&2; exit 2; }; exit 0"#;
+        r#"input=$(cat); echo "$input" | grep -Eq '"network": *true|"path": *"kept-out' && { echo no >&2; exit 2; }; exit 0"#;
     let list = hooks(vec![(HookEvent::PreToolUse, None, deny.to_string())]);
     let approver = Recorder::new(Decision::No);
     let mut ctx = ToolContext::new(project.path());
@@ -179,7 +179,7 @@ async fn a_hook_sees_the_network_marv_adds_to_a_retry() {
     let run = runner.run(retry, cancel()).await.unwrap();
     assert_eq!(run.result.summary.as_deref(), Some("blocked by a hook"), "{}", run.result.output);
     assert!(approver.requests().is_empty());
-    let slash = tool_call("2", "glob", json!({"pattern": "*", "path": "/private"}));
+    let slash = tool_call("2", "glob", json!({"pattern": "*", "path": "/kept-out"}));
     let run = runner.run(slash, cancel()).await.unwrap();
     assert_eq!(run.result.summary.as_deref(), Some("blocked by a hook"), "{}", run.result.output);
 }

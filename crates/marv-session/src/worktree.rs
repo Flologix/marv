@@ -97,25 +97,30 @@ async fn git(cwd: &Path, args: &[&str], pinned: &[(String, String)]) -> (bool, S
 /// through that folder's `commondir` file even when `GIT_COMMON_DIR` is set, follows its HEAD, and, in a repository
 /// with per-worktree config, reads its `config.worktree`, where a filter could run a program. The sandbox shows that
 /// folder read-only; this is the second layer.
-async fn commit_git_dir(wt: &Worktree) -> std::io::Result<PathBuf> {
-    let dir = std::env::temp_dir().join(format!("marv-commit-{}", marv_fs::random_hex()));
-    tokio::fs::create_dir(&dir).await?;
-    let filled = async {
-        tokio::fs::write(dir.join("HEAD"), format!("ref: refs/heads/{}\n", wt.branch)).await?;
-        tokio::fs::write(dir.join("commondir"), format!("{}\n", wt.git_dir.display())).await?;
-        let index = wt.admin_dir.join("index");
-        tokio::fs::copy(&index, dir.join("index")).await?;
-        // The copy keeps the index's own time, as the checkpoint store's does: git compares whole seconds, and reads a
-        // file again only when it's no older than the index. With a newer copy, a same-size change in the second of the
-        // checkout looked unchanged and wasn't committed.
-        let modified = tokio::fs::metadata(&index).await?.modified()?;
-        File::options().write(true).open(dir.join("index"))?.set_modified(modified)
-    };
-    if let Err(err) = filled.await {
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-        return Err(err);
+async fn commit_git_dir(wt: &Worktree) -> std::io::Result<CommitGitDir> {
+    let made = CommitGitDir(std::env::temp_dir().join(format!("marv-commit-{}", marv_fs::random_hex())));
+    let dir = &made.0;
+    std::fs::create_dir(dir)?;
+    tokio::fs::write(dir.join("HEAD"), format!("ref: refs/heads/{}\n", wt.branch)).await?;
+    tokio::fs::write(dir.join("commondir"), format!("{}\n", wt.git_dir.display())).await?;
+    let index = wt.admin_dir.join("index");
+    tokio::fs::copy(&index, dir.join("index")).await?;
+    // The copy keeps the index's own time, as the checkpoint store's does: git compares whole seconds, and reads a
+    // file again only when it's no older than the index. With a newer copy, a same-size change in the second of the
+    // checkout looked unchanged and wasn't committed.
+    let modified = tokio::fs::metadata(&index).await?.modified()?;
+    File::options().write(true).open(dir.join("index"))?.set_modified(modified)?;
+    Ok(made)
+}
+
+/// [`commit_git_dir`]'s folder, removed when dropped: also when closing cuts a recovery short, which left it in the temp
+/// folder. A few small files, so not worth a thread.
+struct CommitGitDir(PathBuf);
+
+impl Drop for CommitGitDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
-    Ok(dir)
 }
 
 /// Another git repository inside the worktree (e.g. in a submodule's folder): when git looks into it, it uses that
@@ -281,9 +286,7 @@ async fn commit_changes(wt: &Worktree, message: &str) -> Option<String> {
         Ok(dir) => dir,
         Err(err) => return Some(format!("couldn't read the worktree's index ({err}).")),
     };
-    let problem = commit_with(wt, &git_dir, message).await;
-    let _ = tokio::fs::remove_dir_all(&git_dir).await;
-    problem
+    commit_with(wt, &git_dir.0, message).await
 }
 
 async fn commit_with(wt: &Worktree, git_dir: &Path, message: &str) -> Option<String> {
@@ -724,6 +727,32 @@ pub(crate) mod tests {
         at_checkout(&wt.admin_dir.join("index"));
         assert!(finish_worktree(&wt, "Racy", false).await.contains("1 commit"));
         assert_eq!(sh_git(&repo.0, &["show", &format!("{}:a.txt", wt.branch)]), "two");
+    }
+
+    #[tokio::test]
+    async fn a_commit_cut_short_leaves_no_folder_in_the_temp_folder() {
+        let (repo, trees) = setup();
+        let wt = create_worktree(&repo.0, &trees.0, "Cut").await.unwrap();
+        // git opens it and waits for a writer that never comes.
+        assert!(std::process::Command::new("mkfifo").arg(wt.dir.join(".gitignore")).status().unwrap().success());
+        let ours = || {
+            let made = std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().map(|e| e.path());
+            made.filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("marv-commit-")))
+                .filter(|p| std::fs::read_to_string(p.join("commondir")).is_ok_and(|to| Path::new(to.trim()) == wt.git_dir))
+                .count()
+        };
+        {
+            let mut commit = std::pin::pin!(finish_worktree(&wt, "Cut", false));
+            for _ in 0..400 {
+                let soon = std::time::Duration::from_millis(10);
+                assert!(tokio::time::timeout(soon, &mut commit).await.is_err(), "it ended");
+                if ours() == 1 {
+                    break;
+                }
+            }
+            assert_eq!(ours(), 1);
+        }
+        assert_eq!(ours(), 0);
     }
 
     #[tokio::test]
