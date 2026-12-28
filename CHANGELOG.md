@@ -6,6 +6,114 @@ What counts as Marv's public API: the `marv` command's flags, subcommands and sl
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-28
+
+Any model, longer tasks: tool calls that open models write as text now run, Marv recovers from dropped connections and full context windows, and he says what he checked. It also closes a way out of the Linux sandbox.
+
+### Security
+
+- **A command that ran without asking could leave a link in `.git` that led git out of the project** (Linux, with yolo or `approveSandboxed`; versions 0.16.1 to 0.21.0). Your next commit outside the sandbox then added a line, with the commit's message in it, to the file the link pointed at, such as `~/.bashrc`. New links in `.git` are now removed when such a command ends. Please update.
+
+### Added
+
+- Tool calls that an open-weight model writes as text (Qwen, Qwen-Coder, GLM, DeepSeek, Kimi, gpt-oss and Hermes formats) now run as tool calls, with the usual approvals, on servers without a matching tool parser. Text that only shows a call, such as a fenced example or a file the model repeats, doesn't run.
+- `contextLength` on a `providers` entry sets the model's context window when the server's list doesn't say it.
+- Claude Opus 5.6, Sonnet 5.6 and Fable 5.2, with their prices. Opus 5.6 is the default with an Anthropic key.
+- Reasoning that goes round in circles is stopped and asked again with less effort, instead of running to the output limit. Repeated blocks of several sentences in a reply are caught too.
+- A long-running subagent compacts its own conversation, and goes on when the provider says a request is too long, instead of failing with its work unreported.
+- `model: haiku`, `sonnet` or `opus` in an agent file is the newest model of that family when the session runs on Claude (an Anthropic key, or an `anthropic/` model on OpenRouter). It used to be ignored.
+- If Marv is killed while a subagent works in a worktree, the next session in that project commits its changes to its branch and tells you which.
+- `read_file` shows a PNG, JPEG, WebP or GIF in the project to a model that reads images, so it can check a screenshot, a mock-up or a chart itself. Like any image, it makes later network calls ask.
+- A command that times out names the programs that were still running (Linux).
+- Grep takes `context` (0-10) to show the lines around each match.
+- `marv serve` and `marv acp` say when a background subagent finishes between turns; `marv serve` lists the running ones and can stop one.
+- `marv serve`: images with a message, and `"when_busy": "now"` to send a message into the running turn.
+- `marv serve`: switch mode, model and thinking on a live session, compact it, see and undo the last turn's file changes, and read its usage.
+
+### Changed
+
+- With OpenRouter, a model you've used before starts at once instead of waiting up to 3 s for the model list. The list is still read and corrects what was kept.
+- Marv reuses its connection to the provider between steps instead of opening a new one for each request.
+- A reply that announces its next step but does nothing is continued up to three times a turn when real work happened in between, not just once.
+- The snapshot for `/undo` and the check before an edit start while the model is still writing the call, so the first change of a turn waits less.
+- A busy turn on a slow disk writes only the newest state of the conversation, and copies it less.
+- No undo snapshots of your home folder itself (unless it's a git repository), or of a folder too big to list. They could cost up to two minutes a turn.
+- `sessionEnd` hooks run after Marv has stopped and saved everything, so a slow hook can't keep it from saving.
+- Field names other coding agents use (`file_path`, `old_str`, `cmd`, `include`, `start_line`…) are read as Marv's own, with a note, instead of being dropped.
+- Bash output and process logs leave out colour codes and progress-bar redraws, so a long download or training run no longer pushes the error out of what the model sees.
+- When grep finds more matches than it shows, it names the files that hold the rest, with their counts.
+- Grep is about twice as fast on a large project (30,000 files: 0.6 s to 0.26 s), and Esc and other tool calls no longer wait while it checks the files.
+- Marv has more of a voice. He works out what you're after and takes the obvious reading, explains things in everyday words if you don't write like a programmer, says what he checked and what he only inferred, and mentions a problem he notices without fixing it unasked.
+- Marv replies in the language you write in; code, comments and commit messages keep the project's.
+- Asked which model he runs on, Marv points you to `/model` instead of guessing.
+- Marv is told to use the `test`, `code` and `codemod` tools for the jobs they were made for, rather than bash and grep.
+- Subagents are told to send independent reads together, and to say in their report how they checked a change or that they didn't.
+- `marv acp` and `marv serve` build their sessions as the terminal does: the github tool, commands on the host (asked each time), `approveSandboxed`, `MARV_TAINTED`, and folders above your home folder (yolo off).
+- Marv no longer waits for GitHub at every start: a `gh` login seen within the last day is used at once and checked again in the background.
+- **A conversation can be open in one Marv at a time.** `marv -c` in a second terminal used to open the same conversation, and the two overwrote each other's turns. The second one is now told which process has it, and to `/fork` there for a copy.
+
+### Fixed
+
+- A `<think>` block at the start of a reply is shown as reasoning instead of the answer, and is no longer sent back with every request.
+- `reasoning_content` is sent back to the server it came from. DeepSeek and Kimi document refusing the next step of a tool-using turn without it.
+- After a /model switch, another provider's reasoning blocks are no longer sent as OpenRouter's `reasoning_details`.
+- Servers that send `null` for unused stream fields, or tool arguments as an object, no longer end every reply with "the stream ended early".
+- Parallel tool calls that a server sends under one index are no longer merged into one broken call.
+- `/think` works with Ollama. Marv sent `think: false` to every local model; one that lists the `thinking` capability now reasons when `/think` is on (the default), with room for a longer reply.
+- With a custom provider (vLLM, llama.cpp, LM Studio, LiteLLM), Marv reads the context window from the server's model list, so the usage bar works and long sessions are compacted before the server refuses them.
+- On a small vLLM server, Marv remembers the window a refusal names instead of having every step refused once.
+- A newer Claude model is no longer priced as an older one with a similar name, and Sonnet 5.5's cache reads are estimated at $0.10 per million tokens, not $0.20.
+- A rate limit or a provider outage is said as such ("rate limited (429)", "the provider is unavailable (503)") instead of "connection lost".
+- A model that keeps sending the same failing edit, or the same read-only command such as `cat`, is now told so and stopped if it carries on. Before, it could repeat forever.
+- Read loops over three or more calls, or with a different number of calls per step, are now noticed, and Marv's note gives the real number of repeats.
+- Waiting on a slow build or CI run no longer counts as a loop. Repeated `wait` calls and looks at a process's logs always run, and Marv only steps in after 20 identical results.
+- After you say "try again now", a background agent reports, or the conversation is compacted, Marv no longer refuses a call because it failed or repeated earlier.
+- "all tests pass" is now questioned when the only command after the edit was something like `git diff`, or when the last run failed.
+- Leaving the TUI left a running subagent's changes uncommitted in its worktree, and didn't run `sessionEnd` hooks.
+- `marv acp` closes its sessions when it gets a SIGTERM.
+- A subagent on another Claude model showed no cost with an Anthropic key.
+- A conversation that couldn't be saved as Marv exits is now said.
+- `edit_file` with `replace_all` gave every match the first match's indentation; each now keeps its own.
+- `edit_file` put added lines at the wrong indentation when `old_string` was one line copied with too little of it. It now re-indents them, or refuses when it can't tell.
+- A commit whose message or path contains a word like "config", "remote" or "init" no longer asks for approval in yolo, and `marv -p` no longer refuses it.
+- A `preToolUse` hook now sees the arguments of a call whose JSON Marv had to repair; before, it saw none.
+- Grep and glob on a folder git ignores (`node_modules/react`, `target`) said there was nothing there without looking. Named by path, such a folder is now searched, with secret files left out.
+- A grep pattern ending in `$` never matched in files with Windows line endings.
+- Grep said "No matches." when its glob matched no file, or when the pattern contained a `\n` and could never match. It now says which.
+- An output style (`/style explain` or your own) now has the last word on tone and length; Marv's general reply rules used to follow it and could overrule it.
+- In a session started in your home folder, Marv was told both that he could read your files and that the home folder was empty. He now hears only what the sandbox really does.
+- Marv's instructions no longer forbid the merge they ask for when a worktree agent finishes; he still asks before committing your own uncommitted changes.
+- `marv serve`: a question or approval nobody is there to answer no longer blocks its session for ever, and one whose turn was stopped leaves the pending list (#362).
+- `marv serve`: interrupting a turn no longer refuses a background subagent's question.
+- A long, healthy turn is no longer stopped as a loop when the model checks `git status` between files, sleeps before each look at a log, or polls a CI check that is still pending.
+- A `preToolUse` hook that denies a call can't be walked past by a call with a garbled tool name or its arguments sent as a string.
+- A subagent's change of the same length as the text it replaced, made in the second its worktree was created, could be left out of its commit.
+- `marv serve` refuses to resume a conversation whose session is still closing, instead of opening it twice.
+- A conversation resumed right after closing the Marv it was open in could be missing its last messages, and the next save then dropped them from disk.
+- A message to a running subagent now brings the main agent's taint with it: after the main agent read a web page and passed its words on, the subagent still counted as clean.
+- A tool call shown on a page with characters that don't show in it, quoted by the model without them, stays text.
+- An image description the provider threw away and wrote again no longer keeps the thrown-away text.
+- A search with a very large pattern no longer takes gigabytes of memory, searches running side by side share their threads, and Stop works inside a large file.
+- Several large images read at once are decoded one after the other, not together (2.3 GB at the peak before).
+- `read_file` on a large file of very short lines no longer takes many times the file's size in memory.
+- A `preToolUse` hook sees a call as it will run, including the `network: true` Marv adds when it retries a command that failed without the network.
+- **A tool that crashes no longer takes the turn down.** `glob` on a symlinked folder or a submodule crashed and ended the whole run. It now lists what's inside, and any tool that crashes is a failed call the model can work around.
+- **`read_file` can't flood the conversation.** One read of a wide file (a CSV, a JSONL log) could return 250k tokens; a page now ends at 60,000 characters and says where to go on. Files over 100 MB are refused with a pointer to bash instead of being loaded whole.
+- **The end of a very long command output is kept.** Past 2 MB, bash dropped everything after, including a test run's summary. It now keeps the start and the end.
+- **`grep` says when it skipped a file for its size** (over 1 MB) instead of just "No matches.", and searches such a file when it's named.
+- **Browser screenshots no longer fail with "File exists"** after the browser was reopened in a session.
+- **Compaction no longer loses the start of its summary** when the connection drops while it's being written. The summary replaces the conversation, so what was lost was gone.
+- **Messages from other agents survive Esc.** Stopping a turn while its checks ran threw away the messages it had just read; they now wait for the next turn.
+- **Anthropic: a dropped connection no longer loses a tool call** the model had already finished asking for, and a reply that filled the context window counts as cut off instead of finished.
+- **Stopping during parallel tool calls keeps the results of those that had finished** instead of telling the model they were interrupted.
+- **Marv says so when a conversation can't be saved** (a full disk, a folder it can't write to) instead of failing silently.
+- **Saving a setting keeps the rest of `config.json`.** Keys this version doesn't know were removed, a crash mid-write could leave a broken file, and a `config.json` that is a link keeps being one.
+- `/resume` no longer stops the current conversation's subagents, browser and language servers when it turns out it can't switch.
+- **MCP servers over HTTP: text is no longer damaged** when an answer that streams in is cut in the middle of a character. A stream that ends without its answer now fails the call at once instead of hanging until the timeout.
+- **An MCP server that writes a lot to stderr without newlines** no longer fills Marv's memory.
+- **`marv serve`: a client that reconnects is told when it missed events.** The stream starts with a `reset` event when what it missed is no longer kept, or when the session was resumed since. Event ids now keep growing across a resume, so an old one can't be mistaken for a new one.
+- **Tools installed with mise work in the sandbox when only mise's shims are on your `PATH`.** The sandbox hides `~/.config/mise`, so a shim failed ("No version is set for shim: node") or the system's version ran instead of yours, and the model spent calls exporting `PATH`. Marv now puts the tools' own folders on the sandbox's `PATH`.
+
 ## [0.21.0] - 2026-12-17
 
 Steadier habits and a calmer screen: Claude Code's working rules in the system prompt, one key to pick up a turn a crash cut off, and reads and searches folded into one line.
@@ -601,7 +709,8 @@ The first public release, on npm as `@flologixai/marv`.
 - The SDK: `createSession()` from `@flologixai/marv/sdk` runs Marv from code, without the UI.
 - Evals: `bun run eval` runs real models on small tasks with hidden checks.
 
-[Unreleased]: https://github.com/Flologix/marv/compare/v0.16.5...HEAD
+[Unreleased]: https://github.com/Flologix/marv/compare/v0.22.0...HEAD
+[0.22.0]: https://github.com/Flologix/marv/compare/v0.21.0...v0.22.0
 [0.16.5]: https://github.com/Flologix/marv/compare/v0.16.4...v0.16.5
 [0.16.4]: https://github.com/Flologix/marv/compare/v0.16.3...v0.16.4
 [0.16.3]: https://github.com/Flologix/marv/compare/v0.16.2...v0.16.3
